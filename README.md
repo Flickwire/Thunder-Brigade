@@ -51,8 +51,21 @@ Import your copy in desktop mode, then use *Add a Non-Steam Game* and pick
 | Right stick click | Change view | Menu / View | Pause / finish mission |
 
 Any controller Steam knows works, and can be remapped. Mouse and stick aim add
-together, so binding gyro to *mouse* works alongside the sticks. With a keyboard,
-press P in a mission to see the keys.
+together, so binding gyro to *mouse* works alongside the sticks.
+
+### Keyboard and mouse
+
+| Control | Action | Control | Action |
+| --- | --- | --- | --- |
+| W A S D | Thrust and strafe | Space / Ctrl | Hover up / down |
+| Mouse | Aim | Tab | Sensors on / off |
+| Left / right button | Fire / precise aim | T | Next target |
+| Q / E, or 1 to 6 | Select weapon | F5 to F8 | Wingman commands |
+| I | Change view | P / F | Pause / finish mission |
+
+### Windows
+
+There's no Windows version yet: it has only been built and tried on Linux.
 
 ## What works
 

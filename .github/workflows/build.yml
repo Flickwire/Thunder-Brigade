@@ -29,4 +29,7 @@ jobs:
       - if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" thunder-brigade-linux-x86_64.tar.gz --title "Thunder Brigade $GITHUB_REF_NAME" --notes "Unofficial native Linux build. You need your own copy of the game; see the README."
+        # The release may already exist, if it was made on the website.
+        run: |
+          gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --title "Thunder Brigade $GITHUB_REF_NAME" --notes "Unofficial native Linux build. You need your own copy of the game; see the README."
+          gh release upload "$GITHUB_REF_NAME" thunder-brigade-linux-x86_64.tar.gz --clobber
