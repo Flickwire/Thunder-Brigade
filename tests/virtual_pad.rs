@@ -1,5 +1,5 @@
 //! Drives the real SDL gamepad path with a virtual controller.
-use hoverfront::input::{PadState, read_pad, steam_handle};
+use thunder_brigade::input::{PadState, read_pad, steam_handle};
 use sdl3_sys::{gamepad::*, joystick::*};
 
 #[test]

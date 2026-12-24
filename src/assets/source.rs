@@ -146,7 +146,7 @@ pub mod tests {
         img.chunks(2048).flat_map(|c| [&[0u8; 16][..], c, &[0u8; 288][..]].concat()).collect()
     }
     pub fn temp(name: &str, data: &[u8]) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("hoverfront-{}-{name}", std::process::id()));
+        let p = std::env::temp_dir().join(format!("thunder-brigade-{}-{name}", std::process::id()));
         fs::write(&p, data).unwrap();
         p
     }
@@ -176,6 +176,6 @@ pub mod tests {
                 for n in names { let _ = s.read(&n); }
             }
         }
-        let _ = fs::remove_file(std::env::temp_dir().join(format!("hoverfront-{}-fuzz.iso", std::process::id())));
+        let _ = fs::remove_file(std::env::temp_dir().join(format!("thunder-brigade-{}-fuzz.iso", std::process::id())));
     }
 }

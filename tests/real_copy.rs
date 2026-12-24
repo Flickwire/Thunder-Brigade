@@ -1,0 +1,94 @@
+//! Checks against a real copy. Skipped unless these point at one:
+//! THUNDER_BRIGADE_GAME (installed folder) and THUNDER_BRIGADE_SETUP (ZOOM installer).
+use thunder_brigade::assets::{audio, cach::Archive, image, inno, model::Model, planet::Planet, scenario::Scenario, source::Source};
+use std::path::Path;
+
+fn game() -> Option<Source> { std::env::var_os("THUNDER_BRIGADE_GAME").map(|p| Source::open(Path::new(&p)).unwrap()) }
+
+#[test]
+fn everything_decodes() {
+    let Some(s) = game() else { return };
+    let files: Vec<String> = s.list().map(|f| f.0.to_string()).collect();
+    let of = |ext: &str| files.iter().filter(move |f| f.ends_with(ext)).cloned().collect::<Vec<_>>();
+    for f in of(".lcs") { Planet::parse(s.read(&f).unwrap()).unwrap_or_else(|e| panic!("{f}: {e}")); }
+    for f in of(".sce") { Scenario::parse(&s.read(&f).unwrap()).unwrap_or_else(|e| panic!("{f}: {e}")); }
+    for f in of(".wav") { assert!(audio::wav(&s.read(&f).unwrap()).unwrap_or_else(|e| panic!("{f}: {e}")).samples.len() > 1000); }
+    let a = |n: &str| Archive::parse(s.read(n).unwrap()).unwrap();
+    let m = a("3dmodels.dat");
+    for n in m.names.keys().filter(|n| *n != "Header Block") { Model::parse(&m, n).unwrap_or_else(|e| panic!("{n}: {e}")); }
+    let m = a("sound.dat");
+    for n in m.names.keys() { audio::effect(m.named(n).unwrap()).unwrap_or_else(|e| panic!("{n}: {e}")); }
+    let m = a("wrapper.dat");
+    for n in m.names.keys().filter(|n| !n.starts_with("HyperText") && !n.ends_with("Font") && *n != "LaserDot") { image::frames(m.named(n).unwrap()).unwrap_or_else(|e| panic!("{n}: {e}")); }
+}
+
+#[test]
+fn installer_matches_the_installed_folder() {
+    let (Some(s), Some(setup)) = (game(), std::env::var_os("THUNDER_BRIGADE_SETUP")) else { return };
+    let out = std::env::temp_dir().join(format!("thunder-brigade-setup-{}", std::process::id()));
+    let n = inno::unpack(Path::new(&setup), &out, |_| {}).unwrap();
+    let t = Source::open(&out).unwrap();
+    assert!(n >= 600);
+    for (f, _) in s.list().filter(|f| !f.0.ends_with(".exe")) { assert!(t.read(f).is_ok_and(|d| d == s.read(f).unwrap()), "{f}"); }
+    std::fs::remove_dir_all(out).unwrap();
+}
+
+/// The drawn gauges must cover the original sprites, give or take edge pixels.
+#[test]
+fn gauges_match_the_original_sprites() {
+    let Some(s) = game() else { return };
+    let a = Archive::parse(s.read("sprites.dat").unwrap()).unwrap();
+    for name in ["rdr_frame", "rdr_center", "rdr_arrow", "rdr_blob", "throttle", "stat_frame", "spd_lids", "nrg_lids", "lock", "missile_lock", "map_frame", "wep1_tag", "wep2_tag", "wep3_tag", "wep4_tag"] { // not the crosshair: ours is moved a pixel, to centre it on the gun line
+        for (f, b) in thunder_brigade::assets::ui::sprite(a.named(name).unwrap()).unwrap().iter().enumerate() {
+            let Some(g) = thunder_brigade::assets::gauges::draw(name, f, 1) else { continue };
+            let at = |b: &thunder_brigade::assets::ui::Bitmap, x: i32, y: i32| { let (x, y) = (x - b.x, y - b.y); if x < 0 || y < 0 || x as usize >= b.w || y as usize >= b.h { 0.0 } else { b.rgba[(y as usize * b.w + x as usize) * 4 + 3] as f32 / 255.0 } };
+            // Distance of one pixel is tolerated in either direction.
+            let near = |b: &_, x: i32, y: i32| (-1..=1).flat_map(|i| (-1..=1).map(move |j| (i, j))).map(|(i, j)| at(b, x + i, y + j)).fold(0.0, f32::max);
+            let (mut area, mut miss) = (0.0, 0.0);
+            for y in b.y - 6..b.y + b.h as i32 + 6 { for x in b.x - 6..b.x + b.w as i32 + 6 {
+                let (o, n) = (at(b, x, y), at(&g, x, y));
+                area += o;
+                if o > 0.5 && near(&g, x, y) < 0.3 { miss += 1.0; }
+                if n > 0.6 && near(b, x, y) < 0.5 { miss += 1.0; }
+            } }
+            assert!(miss <= 3.0 + area * 0.03, "{name} {f}: {miss} of {area} pixels are out of place");
+        }
+    }
+}
+
+/// Every mission's logic must be understood, and ten minutes must run cleanly.
+#[test]
+fn every_mission_runs() {
+    use thunder_brigade::{input::Intent, sim::{DT, Standing, World}, terrain::Terrain};
+    let Some(s) = game() else { return };
+    let list: Vec<String> = s.list().map(|f| f.0.to_string()).filter(|f| f.ends_with(".sce")).collect();
+    let verbose = std::env::var_os("THUNDER_BRIGADE_VERBOSE").is_some();
+    std::thread::scope(|t| for part in list.chunks(list.len().div_ceil(2)) { let s = &s; t.spawn(move || for f in part {
+        let m = Scenario::parse(&s.read(f).unwrap()).unwrap();
+        let p = Planet::parse(s.read(&format!("planets/{}.lcs", m.terrain)).unwrap()).unwrap();
+        let mut w = World::new(Terrain::from_planet(&p), m, 2, Standing::default());
+        assert!(w.unsupported().is_empty(), "{f}: {:?}", w.unsupported());
+        let (n, now) = (w.units.len(), std::time::Instant::now());
+        w.units[0].full = 1e9; w.units[0].core = 1e9;
+        for _ in 0..(600.0 / DT) as usize { w.step(&Intent::default()); }
+        assert!(w.units.iter().all(|u| u.pos.is_finite()), "{f}");
+        if verbose { println!("{f}: {n} units, {} left, {} lost, won {} {:?} at {:.0}s, {:.1}s to run", w.units.len(), w.wrecks.len(), w.accomplished, w.outcome, w.time, now.elapsed().as_secs_f32()); }
+    }); });
+}
+
+/// The original CD must give the same game as the installed release.
+#[test]
+fn original_disc_matches_the_installed_folder() {
+    use thunder_brigade::assets::cd;
+    let (Some(have), Some(img)) = (game(), std::env::var_os("THUNDER_BRIGADE_CD")) else { return };
+    let out = std::env::temp_dir().join(format!("thunder-brigade-cd-{}", std::process::id()));
+    let disc = Source::open(img.as_ref()).unwrap();
+    assert!(cd::is_original(&disc));
+    let (files, tracks) = cd::unpack(&disc, &out, |_, _| ()).unwrap();
+    let got = Source::open(&out).unwrap();
+    let differ: Vec<String> = got.list().filter(|f| !f.0.starts_with("music/")).filter(|f| have.read(f.0).unwrap() != got.read(f.0).unwrap()).map(|f| f.0.to_string()).collect();
+    std::fs::remove_dir_all(&out).unwrap();
+    assert_eq!((files, tracks), (570, 9));
+    // Two editor maps and one art archive were revised between releases.
+    assert_eq!(differ, ["planets/flonares.dat", "planets/venetrop.dat", "wrapper.dat"]);
+}

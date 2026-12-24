@@ -75,3 +75,31 @@ north. `Dir` is a compass bearing in degrees.
 
 Close-up ground textures, model animation, part placement for some buildings,
 map icons, water level, and `FadeDistance` units.
+
+## Sounds (`sound.dat`)
+
+27-byte header: u8 stereo, u8 16-bit, u8 looped, u32 frames, u32 sample rate,
+unknown bytes, f32 distance at offset 22. Samples follow. 8-bit ones are unsigned.
+
+Speech in `Voiceover` is WAV: PCM or Microsoft ADPCM.
+
+## Pictures (`Wrapper.dat`)
+
+36-byte header with u32 width and height, position (12, 16), depth and frame count
+(24). From offset 37, 16 bytes a frame: u32 width, height, size, offset. A frame is
+raw BGRA or BGR, a JPEG, or a Photoshop file whose alpha is inverted.
+
+## Original CD
+
+A mixed-mode disc: data in track 1 and music in tracks 2 to 10. The game is in
+`data1.cab`, an InstallShield 5 cabinet (`ISc(`, version 0x01000004).
+
+- u32 at 12: descriptor offset. In the descriptor: u32 file table offset at 12,
+  directory count at 28, file count at 40.
+- File table: a u32 offset for each directory name, then for each file record.
+- File record: u32 name, u32 directory, u16 flags (4 compressed, 8 unused), u32
+  size, u32 stored size, and u32 data offset at 38.
+- Compressed data is a run of (u16 length, raw deflate stream) chunks.
+
+Without a table of contents, music tracks can be found by the silence of about two
+seconds or more before each one.

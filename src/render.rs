@@ -1,7 +1,7 @@
 //! OpenGL 3.3 renderer.
 use glam::{Mat4, Vec3, Vec4, vec3, vec4};
 use glow::HasContext;
-use hoverfront::{assets::{jpeg::Image, model::Model}, terrain::{CELL, Terrain}};
+use thunder_brigade::{assets::{jpeg::Image, model::Model}, terrain::{CELL, Terrain}};
 use std::collections::HashMap;
 
 const HEAD: &str = "#version 330 core\n";

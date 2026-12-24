@@ -1,5 +1,5 @@
 //! HUD sprites (`sprites.dat`) and fonts (`Wrapper.dat`), packed in an atlas.
-use super::cach::Archive;
+use super::{cach::Archive, image, scale};
 use std::collections::HashMap;
 
 pub struct Bitmap { pub x: i32, pub y: i32, pub w: usize, pub h: usize, pub rgba: Vec<u8> }
@@ -55,34 +55,53 @@ pub struct Frame { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub uv: [f32;
 pub struct Atlas { pub size: usize, pub rgba: Vec<u8>, frames: HashMap<String, Vec<Frame>>, pub white: [f32; 2] }
 
 impl Atlas {
-    pub fn load(sprites: &Archive, wrapper: &Archive) -> Result<Self, String> {
+    /// `s` is how many screen pixels one original pixel covers, rounded up.
+    pub fn load(sprites: &Archive, wrapper: &Archive, s: usize) -> Result<Self, String> {
         let mut all = vec![];
         for name in sprites.names.keys().filter(|n| !matches!(n.as_str(), "Header Block" | "touch_pads" | "regen")) {
             all.push((name.clone(), sprite(sprites.named(name)?).map_err(|e| format!("{name}: {e}"))?));
         }
         for name in ["SmallHudFont", "BigHudFont", "NumHudFont", "ChatFont"] { all.push((name.into(), font(wrapper.named(name)?)?)); }
-        Self::pack(all, 2048)
+        Self::build(all, s)
     }
 
-    fn pack(all: Vec<(String, Vec<Bitmap>)>, size: usize) -> Result<Self, String> {
-        let mut order: Vec<(usize, usize)> = all.iter().enumerate().flat_map(|(i, a)| (0..a.1.len()).map(move |k| (i, k))).collect();
-        order.sort_by_key(|&(i, k)| std::cmp::Reverse(all[i].1[k].h));
+    /// Interface pictures, with the fonts to go over them.
+    pub fn pictures(wrapper: &Archive, names: &[&str], s: usize) -> Result<Self, String> {
+        let mut all = vec![];
+        for name in names { all.push((name.to_string(), image::frames(wrapper.named(name)?).map_err(|e| format!("{name}: {e}"))?)); }
+        for name in ["SmallHudFont", "BigHudFont"] { all.push((name.into(), font(wrapper.named(name)?)?)); }
+        Self::build(all, s)
+    }
+
+    fn build(all: Vec<(String, Vec<Bitmap>)>, s: usize) -> Result<Self, String> {
+        // Explosions are blurry and drawn at any size, so they gain nothing.
+        let all: Vec<_> = all.into_iter().map(|(n, v)| {
+            let s = if matches!(n.as_str(), "RExplosion" | "building_explosion" | "plasma" | "ground") { 1 } else { s.clamp(1, 6) };
+            let v: Vec<Bitmap> = v.iter().enumerate().map(|(i, b)| scale::enlarge(&n, i, b, s)).collect();
+            (n, s, v)
+        }).collect();
+        [2048, 4096, 8192].into_iter().find_map(|size| Self::pack(&all, size)).ok_or_else(|| "interface art doesn't fit the atlas".into())
+    }
+
+    fn pack(all: &[(String, usize, Vec<Bitmap>)], size: usize) -> Option<Self> {
+        let mut order: Vec<(usize, usize)> = all.iter().enumerate().flat_map(|(i, a)| (0..a.2.len()).map(move |k| (i, k))).collect();
+        order.sort_by_key(|&(i, k)| std::cmp::Reverse(all[i].2[k].h));
         let mut rgba = vec![0; size * size * 4];
         rgba[..4].fill(255);
-        let mut frames: Vec<Vec<Frame>> = all.iter().map(|a| vec![Frame::default(); a.1.len()]).collect();
+        let mut frames: Vec<Vec<Frame>> = all.iter().map(|a| vec![Frame::default(); a.2.len()]).collect();
         let (mut x, mut y, mut row) = (4, 0, 0);
         for (i, k) in order {
-            let b = &all[i].1[k];
+            let (b, z) = (&all[i].2[k], all[i].1 as f32);
             if b.w == 0 || b.h == 0 { continue; }
             if x + b.w + 2 > size { x = 0; y += row + 2; row = 0; }
-            if y + b.h > size || b.w > size { return Err("interface art doesn't fit the atlas".into()); }
+            if y + b.h > size || b.w > size { return None; }
             for r in 0..b.h { let to = ((y + r) * size + x) * 4; rgba[to..to + b.w * 4].copy_from_slice(&b.rgba[r * b.w * 4..][..b.w * 4]); }
             let s = size as f32;
-            frames[i][k] = Frame { x: b.x as f32, y: b.y as f32, w: b.w as f32, h: b.h as f32, uv: [x as f32 / s, y as f32 / s, (x + b.w) as f32 / s, (y + b.h) as f32 / s] };
+            frames[i][k] = Frame { x: b.x as f32, y: b.y as f32, w: b.w as f32 / z, h: b.h as f32 / z, uv: [x as f32 / s, y as f32 / s, (x + b.w) as f32 / s, (y + b.h) as f32 / s] };
             x += b.w + 2;
             row = row.max(b.h);
         }
-        Ok(Self { size, rgba, white: [0.5 / size as f32; 2], frames: all.into_iter().map(|a| a.0).zip(frames).collect() })
+        Some(Self { size, rgba, white: [0.5 / size as f32; 2], frames: all.iter().map(|a| a.0.clone()).zip(frames).collect() })
     }
 
     pub fn frames(&self, name: &str) -> &[Frame] { self.frames.get(name).map_or(&[], |f| f) }

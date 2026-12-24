@@ -9,3 +9,9 @@
 *.iso
 *.exe
 *.ppm
+*.bin
+*.cue
+*.img
+*.wav
+*.ogg
+*.cab

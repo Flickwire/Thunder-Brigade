@@ -1,35 +1,43 @@
 mod hud;
+mod menu;
+mod mixer;
 mod render;
 
 use glam::{Mat4, Vec2, Vec3, Vec4, vec2, vec3, vec4};
-use hoverfront::{
-    assets::{cach::Archive, jpeg::Tables, model::Model, planet::Planet, scenario::Scenario, source::Source, survey, ui::Atlas},
+use thunder_brigade::{
+    assets::{cach::Archive, cd, inno, jpeg::Tables, model::Model, planet::Planet, scenario::{Page, Scenario}, source::Source, survey, ui::Atlas},
     input::{Intent, PadState, read_pad, steam_handle},
-    sim::{BlastKind, Class, DT, Event, Outcome, WEAPONS, World, forward, right},
+    sim::{BlastKind, Class, Command, DT, Event, Outcome, MISSILE, RAIL, Score, Standing, WEAPONS, World, forward, right},
     terrain::Terrain,
 };
+use menu::{Career, Choice, Kind, Start};
+use mixer::Audio;
 use render::{Batch, Camera, Renderer, Scene, look, perspective};
-use sdl3::{event::{Event as Sdl, WindowEvent}, gamepad::Gamepad, keyboard::{Keycode, Scancode}, mouse::MouseButton};
+use sdl3::{event::{Event as Sdl, WindowEvent}, gamepad::Gamepad, keyboard::{Keycode, Scancode}, mouse::MouseButton, video::{GLContext, Window}};
 use std::{fs, path::PathBuf, time::Instant};
 
-const HELP: &str = "hoverfront: a native engine that plays from your own copy of the game
+const HELP: &str = "thunder-brigade: a native engine that plays from your own copy of the game
 
-  hoverfront import <folder or disc image>   remember where your copy is
-  hoverfront missions                        list the missions in it
-  hoverfront play [mission] [--window]       play (default: Instant Action)
-  hoverfront survey                          show which files are understood
+  thunder-brigade import <file or folder>         set up your copy: the ZOOM installer, an
+                                             image of the original CD, or an installed folder
+  thunder-brigade missions                        list the missions in it
+  thunder-brigade [--window]                      open the main menu
+  thunder-brigade play <mission> [--window]       go straight to a mission
+                  [--difficulty 0-4]         0 easiest, 2 normal, 4 hardest
+  thunder-brigade survey                          show which files are understood
 
-Developer options for play: --shot <file.ppm> --frames <n> --auto --chase";
+Developer options for play: --shot <file.ppm> --frames <n> --auto --chase
+  --clip <frames.ppm> --clip-sound <sound.f32>";
 
 type Res<T> = Result<T, String>;
 
 fn config() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")).join("hoverfront/source")
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")).join("thunder-brigade/source")
 }
 
 fn open_copy() -> Res<Source> {
-    let p = fs::read_to_string(config()).map_err(|_| "No game copy set yet. Run: hoverfront import <folder or disc image>")?;
+    let p = fs::read_to_string(config()).map_err(|_| "No game copy set yet. Run: thunder-brigade import <installer, CD image or folder>")?;
     Source::open(p.trim_end_matches('\n').as_ref()).map_err(|e| format!("Can't open your copy at {}: {e}", p.trim()))
 }
 
@@ -41,21 +49,60 @@ fn main() {
         Some("survey") => open_copy().map(|s| print!("{}", survey::report(&survey::run(&s)))),
         Some("play") => play(&args[1..]),
         None => play(&[]),
+        Some(a) if a == "--window" => play(&args),
         _ => { println!("{HELP}"); Ok(()) }
     };
     if let Err(e) = r { eprintln!("{e}"); std::process::exit(1); }
 }
 
 fn import(p: Option<&String>) -> Res<()> {
-    let p = fs::canonicalize(p.ok_or("Give the folder or disc image to import")?).map_err(|e| e.to_string())?;
+    let mut p = fs::canonicalize(p.ok_or("Give the installer, folder or disc image to import")?).map_err(|e| e.to_string())?;
+    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cue")) { p = cue(&p)?; }
+    if inno::is_installer(&p) || Source::open(&p).is_ok_and(|s| cd::is_original(&s)) { p = unpack(&p)?; }
     let s = Source::open(&p).map_err(|e| e.to_string())?;
     let planets = s.list().filter(|f| f.0.ends_with(".lcs")).count();
     if planets == 0 { return Err("No planets found there. Install the game first, then import the installed folder.".into()); }
     let c = config();
     fs::create_dir_all(c.parent().unwrap()).map_err(|e| e.to_string())?;
     fs::write(&c, format!("{}\n", p.to_str().ok_or("path is not valid UTF-8")?)).map_err(|e| e.to_string())?;
-    println!("Ready: {planets} planets, {} missions. Nothing was copied.", missions(&s).len());
+    println!("Ready: {planets} planets, {} missions.", missions(&s).len());
     Ok(())
+}
+
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")).join("thunder-brigade")
+}
+
+/// The image that a cue sheet describes.
+fn cue(p: &std::path::Path) -> Res<PathBuf> {
+    let t = fs::read(p).map_err(|e| e.to_string())?;
+    let t = String::from_utf8_lossy(&t);
+    let name = t.lines().find_map(|l| l.trim().strip_prefix("FILE")?.split('"').nth(1)).ok_or("this cue sheet doesn't name an image")?;
+    Ok(p.with_file_name(std::path::Path::new(name).file_name().ok_or("this cue sheet doesn't name an image")?))
+}
+
+/// Unpacks an installer or CD into the user's data folder. The old copy is only
+/// replaced once the new one is complete.
+fn unpack(installer: &std::path::Path) -> Res<PathBuf> {
+    let base = data_dir();
+    let (new, done) = (base.join("game.part"), base.join("game"));
+    let text = |e: std::io::Error| e.to_string();
+    if new.exists() { fs::remove_dir_all(&new).map_err(text)?; }
+    fs::create_dir_all(&new).map_err(text)?;
+    let mut shown = (String::new(), 0);
+    let mut show = |what: &str, f: f32| { let n = (what.to_string(), (f * 100.0) as u32); if n != shown { eprint!("{}\r{what} {}%", if n.0 != shown.0 && !shown.0.is_empty() { "\n" } else { "" }, n.1); shown = n; } };
+    let r = if inno::is_installer(installer) { inno::unpack(installer, &new, |f| show("Unpacking", f)).map(|_| None) }
+        else { Source::open(installer).map_err(text).and_then(|s| cd::unpack(&s, &new, &mut show)).map(|n| Some(n.1)) };
+    eprintln!();
+    match r {
+        Err(e) => { let _ = fs::remove_dir_all(&new); return Err(e); }
+        Ok(Some(0)) => println!("No music found: it's in the CD's audio tracks, so it needs a raw image (.bin or .img) of the whole disc."),
+        _ => {}
+    }
+    if done.exists() { fs::remove_dir_all(&done).map_err(text)?; }
+    fs::rename(&new, &done).map_err(text)?;
+    Ok(done)
 }
 
 fn missions(s: &Source) -> Vec<String> { s.list().filter(|f| f.0.ends_with(".sce") && !f.0.starts_with("multi")).map(|f| f.0.trim_end_matches(".sce").to_string()).collect() }
@@ -74,173 +121,276 @@ fn parts(kind: &str, wreck: bool) -> Vec<String> {
     vec![format!("{base}{}", if wreck { "-Wreck" } else { "" })]
 }
 
+/// The window, sound output and controller, which outlast any one screen.
+pub struct Shell {
+    pub window: Window, pub video: sdl3::VideoSubsystem, pub pads: sdl3::GamepadSubsystem, pub events: sdl3::EventPump, pub sdl: sdl3::Sdl,
+    pub pad: Option<Gamepad>, _speaker: Option<sdl3::audio::AudioStreamWithCallback<mixer::Out>>,
+    /// For taking a picture of a menu.
+    pub shot: Option<String>,
+}
+
+impl Shell {
+    fn open(sound: &Audio, windowed: bool, offline: bool) -> Res<Self> {
+        let err = |e: sdl3::Error| e.to_string();
+        // Lets Steam's own controller layer stay in charge of the pads it manages.
+        sdl3::hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "0");
+        let sdl = sdl3::init().map_err(err)?;
+        let video = sdl.video().map_err(err)?;
+        let attr = video.gl_attr();
+        attr.set_context_profile(sdl3::video::GLProfile::Core);
+        attr.set_context_version(3, 3);
+        attr.set_depth_size(24);
+        let mut b = video.window("Thunder Brigade", 1280, 720);
+        b.opengl().resizable().high_pixel_density();
+        if !windowed && !offline { b.fullscreen(); }
+        let window = b.build().map_err(|e| e.to_string())?;
+        // A machine without working sound can still play.
+        let speaker = if offline { None } else { sdl.audio().and_then(|a| {
+            let spec = sdl3::audio::AudioSpec { freq: Some(mixer::RATE as i32), channels: Some(2), format: Some(sdl3::audio::AudioFormat::f32_sys()) };
+            let s = a.open_playback_stream(&spec, mixer::Out(sound.mixer.clone(), vec![]))?;
+            s.resume()?;
+            Ok(s)
+        }).map_err(|e| eprintln!("No sound: {e}")).ok() };
+        Ok(Self { window, pads: sdl.gamepad().map_err(err)?, events: sdl.event_pump().map_err(err)?, video, sdl, pad: None, _speaker: speaker, shot: None })
+    }
+    /// A fresh context for each screen, so dropping it frees all it loaded.
+    fn context(&self) -> Res<GLContext> {
+        let c = self.window.gl_create_context().map_err(|e| e.to_string())?;
+        let _ = self.video.gl_set_swap_interval(sdl3::video::SwapInterval::VSync);
+        Ok(c)
+    }
+    fn gl(&self) -> glow::Context {
+        // SAFETY: only called straight after `context`, which makes one current.
+        unsafe { glow::Context::from_loader_function(|n| self.video.gl_get_proc_address(n).map_or(std::ptr::null(), |f| f as *const _)) }
+    }
+}
+
+fn track(src: &Source, n: u32) -> Option<Vec<u8>> { ["ogg", "wav"].iter().find_map(|e| src.read(&format!("music/track{n:02}.{e}")).ok()) }
+
 fn play(args: &[String]) -> Res<()> {
     let flag = |f: &str| args.iter().any(|a| a == f);
     let value = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1));
-    let want = args.first().filter(|a| !a.starts_with("--")).map_or("instant action".into(), |a| a.to_ascii_lowercase());
     let src = open_copy()?;
-    let mission = missions(&src).into_iter().find(|m| m.contains(&want)).ok_or(format!("No mission matches '{want}'. Try: hoverfront missions"))?;
+    let read = |p: &str| src.read(p).map_err(|e| e.to_string());
+    let sound = Audio::load(&Archive::parse(read("sound.dat")?)?);
+    let mut sh = Shell::open(&sound, flag("--window"), value("--shot").is_some() || value("--clip").is_some())?;
+    // Naming a mission goes straight to it.
+    if let Some(want) = args.first().filter(|a| !a.starts_with("--")).map(|a| a.to_ascii_lowercase()) {
+        let mission = missions(&src).into_iter().find(|m| m.contains(&want)).ok_or(format!("No mission matches '{want}'. Try: thunder-brigade missions"))?;
+        let difficulty = value("--difficulty").map_or(Ok(2), |v| v.parse().ok().filter(|d| *d < 5).ok_or("--difficulty takes 0 to 4"))?;
+        return battle(&mut sh, &src, &sound, &mission, difficulty, Standing::default(), args).map(|_| ());
+    }
+    let wrapper = Archive::parse(read("wrapper.dat")?)?;
+    let mut career = Career::load()?;
+    let mut at = Start::Main;
+    sh.shot = value("--shot").cloned();
+    if let Some(m) = value("--brief") { let (s, pages) = menu::briefing(&src, m)?; at = Start::Debrief { title: menu::short(m), art: s.backdrop, pages }; } else if flag("--campaign") { at = Start::List(true); }
+    loop {
+        let Choice::Play { mission, kind, difficulty } = menu::run(&mut sh, &src, &wrapper, &sound, &mut career, at)? else { return Ok(()) };
+        let standing = if matches!(kind, Kind::Campaign(_)) { career.standing() } else { Standing::default() };
+        let end = battle(&mut sh, &src, &sound, &mission, difficulty, standing, &[])?;
+        at = match (end, kind) {
+            (End::Quit, _) => return Ok(()),
+            (End::Won(score, awards), Kind::Campaign(i)) => {
+                career.won(i, &score, &awards);
+                career.save()?;
+                let s = Scenario::parse(&read(&format!("{mission}.sce"))?)?;
+                let mut pages = s.debriefing;
+                pages.extend(awards.into_iter().filter(|a| !a.2.is_empty()).map(|a| Page { text: a.2, ..Default::default() }));
+                if pages.is_empty() { Start::List(true) } else { Start::Debrief { title: menu::short(&mission), art: s.end_backdrop, pages } }
+            }
+            (_, Kind::Campaign(_)) => Start::List(true),
+            (_, Kind::Single) if mission.starts_with("single") && !mission.ends_with("instant action") => Start::List(false),
+            _ => Start::Main,
+        };
+    }
+}
+
+/// How a battle was left: a win carries its score, and (rank, medal, text) awards.
+enum End { Quit, Left, Won(Score, Vec<(String, String, String)>) }
+
+fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty: usize, standing: Standing, args: &[String]) -> Res<End> {
+    let flag = |f: &str| args.iter().any(|a| a == f);
+    let value = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1));
     let read = |p: &str| src.read(p).map_err(|e| e.to_string());
     let sce = Scenario::parse(&read(&format!("{mission}.sce"))?)?;
     let planet = Planet::parse(read(&format!("planets/{}.lcs", sce.terrain))?)?;
     let models = Archive::parse(read("3dmodels.dat")?)?;
     let sky = Tables::default().decode(&read(&format!("planets/{}", sce.sky))?)?.ok_or("empty sky image")?;
-    let atlas = Atlas::load(&Archive::parse(read("sprites.dat")?)?, &Archive::parse(read("wrapper.dat")?)?)?;
-    let start = || World::new(Terrain::from_planet(&planet), sce.clone());
+    let start = || World::new(Terrain::from_planet(&planet), sce.clone(), difficulty, standing.clone());
     let mut world = start();
-    let gaps = world.unsupported();
-    if !gaps.is_empty() { eprintln!("Mission logic not supported yet: {}", gaps.join(", ")); }
-
-    let err = |e: sdl3::Error| e.to_string();
-    // Lets Steam's own controller layer stay in charge of the pads it manages.
-    sdl3::hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "0");
-    let sdl = sdl3::init().map_err(err)?;
-    let video = sdl.video().map_err(err)?;
-    let pads = sdl.gamepad().map_err(err)?;
-    let attr = video.gl_attr();
-    attr.set_context_profile(sdl3::video::GLProfile::Core);
-    attr.set_context_version(3, 3);
-    attr.set_depth_size(24);
-    let mut b = video.window("Hoverfront", 1280, 720);
-    b.opengl().resizable().high_pixel_density();
-    if !flag("--window") && value("--shot").is_none() { b.fullscreen(); }
-    let window = b.build().map_err(|e| e.to_string())?;
-    let _ctx = window.gl_create_context().map_err(err)?;
-    let _ = video.gl_set_swap_interval(sdl3::video::SwapInterval::VSync);
-    // SAFETY: the context created above is current on this thread.
-    let gl = unsafe { glow::Context::from_loader_function(|n| video.gl_get_proc_address(n).map_or(std::ptr::null(), |f| f as *const _)) };
-    let mut r = Renderer::new(gl)?;
+    sound.music(track(src, sce.tracks.first().copied().unwrap_or(2)));
+    let offline = value("--shot").is_some() || value("--clip").is_some();
+    let _ctx = sh.context()?;
+    let atlas = Atlas::load(&Archive::parse(read("sprites.dat")?)?, &Archive::parse(read("wrapper.dat")?)?, sh.window.size_in_pixels().1.div_ceil(480) as usize)?;
+    let mut clip = value("--clip").map(fs::File::create).transpose().map_err(|e| e.to_string())?;
+    let mut clip_sound = value("--clip-sound").map(fs::File::create).transpose().map_err(|e| e.to_string())?;
+    let mut r = Renderer::new(sh.gl())?;
     r.set_terrain(&world.terrain)?;
     r.set_sky(&sky)?;
     r.set_atlas(atlas.size, &atlas.rgba)?;
-    for u in &world.units { for wreck in [false, true] { for name in parts(&u.kind, wreck) {
+    for u in std::iter::once(&sce.player).chain(&sce.units) { for wreck in [false, true] { for name in parts(&u.kind, wreck) {
         if r.has_model(&name) || !models.names.contains_key(&name) { continue; }
         r.add_model(&name, &Model::parse(&models, &name).map_err(|e| format!("{name}: {e}"))?)?;
     } } }
     let fog = Vec3::from_array(sce.fog.map(|c| c as f32 / 255.0));
     let scene = Scene { fog, far: 5200.0, light: if fog.length() < 0.6 { 0.8 } else { 1.0 } };
 
-    let mut pad: Option<Gamepad> = None;
-    let (mut was, mut paused, mut chase) = (PadState::default(), false, flag("--chase"));
+    let (mut was, mut paused, mut chase) = (sh.pad.as_ref().map(read_pad).unwrap_or_default(), false, flag("--chase"));
     let mut briefing = (tidy(&sce.description), 10.0f32);
     let (mut primary, mut secondary) = ((String::new(), 0.0f32), (String::new(), 0.0f32));
     let (mut shake, mut acc, mut last) = (0.0f32, 0.0f32, Instant::now());
     let frames: u32 = value("--frames").and_then(|v| v.parse().ok()).unwrap_or(120);
     let mut frame = 0;
-    let mut events = sdl.event_pump().map_err(err)?;
     let mut keys = Intent::default();
     let mut prompt_pad = false;
-    sdl.mouse().set_relative_mouse_mode(&window, true);
+    sh.sdl.mouse().set_relative_mouse_mode(&sh.window, true);
 
     loop {
         let mut toggle = false;
-        let mut restart = false;
-        for e in events.poll_iter() {
+        let (mut restart, mut leave) = (false, false);
+        let (mut finish, mut sensors, mut command) = (false, false, None);
+        for e in sh.events.poll_iter() {
             match e {
-                Sdl::Quit { .. } => return Ok(()),
+                Sdl::Quit { .. } => return Ok(End::Quit),
                 Sdl::KeyDown { keycode: Some(k), repeat: false, .. } => { prompt_pad = false; match k {
-                    Keycode::Escape if paused => return Ok(()),
+                    Keycode::Escape if paused || world.outcome != Outcome::Playing => leave = true,
                     Keycode::Escape | Keycode::P => toggle = true,
                     Keycode::R => restart = paused || world.outcome != Outcome::Playing,
                     Keycode::I | Keycode::V => chase = !chase,
                     Keycode::T => keys.next_target = true,
+                    Keycode::F => finish = true,
+                    Keycode::Tab => sensors = true,
+                    Keycode::F5 | Keycode::F6 | Keycode::F7 | Keycode::F8 => command = [Keycode::F5, Keycode::F6, Keycode::F7, Keycode::F8].iter().position(|&n| n == k),
                     Keycode::Q => keys.weapon_step = -1,
                     Keycode::E => keys.weapon_step = 1,
-                    Keycode::_1 | Keycode::_2 | Keycode::_3 | Keycode::_4 => {
-                        // The original's numbers: rockets, rail gun, missiles, plasma.
-                        let want = [Keycode::_1, Keycode::_2, Keycode::_3, Keycode::_4].iter().position(|&n| n == k);
+                    Keycode::_1 | Keycode::_2 | Keycode::_3 | Keycode::_4 | Keycode::_5 | Keycode::_6 => {
+                        // The original's numbers, one for each kind of weapon.
+                        let want = [Keycode::_1, Keycode::_2, Keycode::_3, Keycode::_4, Keycode::_5, Keycode::_6].iter().position(|&n| n == k);
                         let p = world.player();
                         if let Some(i) = p.weapons.iter().position(|&w| Some(w) == want) { keys.weapon_step = i as i32 - p.slot as i32; }
                     }
                     _ => {}
                 } }
                 Sdl::MouseMotion { xrel, yrel, .. } if !paused => keys.aim_delta += vec2(xrel, -yrel) * 0.0022,
-                Sdl::GamepadAdded { which, .. } if pad.is_none() => {
-                    pad = pads.open(which).ok();
-                    if let Some(p) = &pad { eprintln!("Controller: {}{}", p.name().unwrap_or_default(), if steam_handle(p) != 0 { " (through Steam Input)" } else { "" }); }
+                Sdl::GamepadAdded { which, .. } if sh.pad.is_none() => {
+                    sh.pad = sh.pads.open(which).ok();
+                    if let Some(p) = &sh.pad { eprintln!("Controller: {}{}", p.name().unwrap_or_default(), if steam_handle(p) != 0 { " (through Steam Input)" } else { "" }); }
                 }
-                Sdl::GamepadRemoved { which, .. } if pad.as_ref().and_then(|p| p.id().ok()) == Some(which) => {
-                    pad = pads.gamepads().ok().and_then(|l| l.into_iter().find(|i| *i != which)).and_then(|i| pads.open(i).ok());
+                Sdl::GamepadRemoved { which, .. } if sh.pad.as_ref().and_then(|p| p.id().ok()) == Some(which) => {
+                    sh.pad = sh.pads.gamepads().ok().and_then(|l| l.into_iter().find(|i| *i != which)).and_then(|i| sh.pads.open(i).ok());
                     toggle = !paused;
                 }
                 // Also covers opening the Steam overlay.
-                Sdl::Window { win_event: WindowEvent::FocusLost, .. } if value("--shot").is_none() => toggle = !paused,
+                Sdl::Window { win_event: WindowEvent::FocusLost, .. } if !offline => toggle = !paused,
                 _ => {}
             }
         }
-        let k = events.keyboard_state();
+        let k = sh.events.keyboard_state();
         let down = |s| k.is_scancode_pressed(s) as i32 as f32;
         keys.drive = vec2(down(Scancode::D) - down(Scancode::A), down(Scancode::W) - down(Scancode::S)).clamp_length_max(1.0);
         keys.aim_rate = vec2(down(Scancode::Right) - down(Scancode::Left), down(Scancode::Up) - down(Scancode::Down));
         keys.lift = down(Scancode::Space) - down(Scancode::LCtrl);
-        let mouse = events.mouse_state();
+        let mouse = sh.events.mouse_state();
         keys.fire = mouse.is_mouse_button_pressed(MouseButton::Left);
         keys.precise = mouse.is_mouse_button_pressed(MouseButton::Right);
 
         let mut intent = keys;
-        if let Some(p) = &pad {
+        if let Some(p) = &sh.pad {
             let now = read_pad(p);
             if now != PadState::default() { prompt_pad = true; }
             intent = intent.merge(now.intent(&was));
             toggle |= now.pause && !was.pause;
             if now.camera && !was.camera { chase = !chase; }
             restart |= now.restart && !was.restart && (paused || world.outcome != Outcome::Playing);
+            sensors |= now.sensors && !was.sensors;
+            finish |= now.restart && !was.restart && !paused;
+            command = command.or((0..4).find(|&i| now.dpad[i] && !was.dpad[i]));
+            leave |= now.descend && !was.descend && (paused || world.outcome != Outcome::Playing);
             was = now;
         }
+        if leave { return Ok(if world.outcome == Outcome::Won { End::Won(world.score(), world.awards().iter().map(|b| (b.rank.clone(), b.medal.clone(), b.text.clone())).collect()) } else { End::Left }); }
         if flag("--auto") { intent = autopilot(&world); }
         (keys.aim_delta, keys.next_target, keys.weapon_step) = (Vec2::ZERO, false, 0);
-        if toggle { paused = !paused; sdl.mouse().set_relative_mouse_mode(&window, !paused); }
-        if restart { world = start(); paused = false; (briefing.1, primary.1, secondary.1) = (0.0, 0.0, 0.0); sdl.mouse().set_relative_mouse_mode(&window, true); }
+        if toggle { paused = !paused; sound.pause(paused); sh.sdl.mouse().set_relative_mouse_mode(&sh.window, !paused); }
+        if restart { world = start(); paused = false; sound.pause(false); sound.say(None); (briefing.1, primary.1, secondary.1) = (0.0, 0.0, 0.0); sh.sdl.mouse().set_relative_mouse_mode(&sh.window, true); }
 
-        let dt = if value("--shot").is_some() { 1.0 / 60.0 } else { last.elapsed().as_secs_f32().min(0.1) };
+        let dt = if offline { 1.0 / 30.0 } else { last.elapsed().as_secs_f32().min(0.1) };
         last = Instant::now();
         if !paused { acc += dt; }
-        while acc >= DT {
-            acc -= DT;
-            for e in world.step(&intent) {
+        let mut happened = vec![];
+        if finish && !paused { happened = world.finish(); }
+        if sensors && !paused { world.active_sensors = !world.active_sensors; secondary = (format!("Sensors {}", if world.active_sensors { "active" } else { "passive" }), 2.5); }
+        if let Some(i) = command && !paused {
+            world.command = [Command::FireAtWill, Command::GroupFire, Command::CoverMe, Command::CeaseFire][i];
+            world.orders.clear();
+            secondary = (format!("Wingmen: {}", world.command.label()), 2.5);
+            sound.play("WrapperMenuSelect", 0.5);
+        }
+        while acc >= DT || !happened.is_empty() {
+            if happened.is_empty() { acc -= DT; happened = world.step(&intent); }
+            let (ear, yaw) = (world.player().pos, world.player().yaw);
+            for e in std::mem::take(&mut happened) {
                 let rumble = match &e {
-                    Event::PlayerFired(w) => if WEAPONS[*w].cooldown > 1.0 { (0.5, 0.3, 120) } else { (0.0, 0.25, 50) },
-                    Event::PlayerHit(d) => { shake = (shake + d / 40.0).min(1.0); ((0.3 + d / 60.0).min(1.0), 0.4, 180) }
+                    Event::Fired(w) => { sound.play(WEAPONS[*w].sound, 0.8); if WEAPONS[*w].cooldown > 1.0 { (0.5, 0.3, 120) } else { (0.0, 0.25, 50) } }
+                    Event::Sound(n, at) => { sound.play_at(n, *at, ear, yaw); continue }
+                    Event::Notice(t) => { secondary = (t.clone(), 4.0); continue }
+                    Event::Accomplished => (0.3, 0.3, 250),
+                    Event::Hurt(d) => { shake = (shake + d / 40.0).min(1.0); ((0.3 + d / 60.0).min(1.0), 0.4, 180) }
                     Event::Killed(_) => (0.4, 0.0, 200),
-                    Event::Message(m) => { primary = (tidy(m), 5.0); continue }
-                    Event::Selected(n) => { secondary = (format!("{n} selected"), 2.5); (0.0, 0.12, 30) }
+                    Event::Message(m, voice) => { if !m.is_empty() { primary = (tidy(m), 7.0); } if !voice.is_empty() { sound.say(read(&format!("voiceover/{voice}")).ok()); } continue }
+                    Event::Selected(n) => { secondary = (format!("{n} selected"), 2.5); sound.play("WrapperWeaponSel2", 0.5); (0.0, 0.12, 30) }
                     Event::Ended(_) => (0.8, 0.8, 500),
                 };
-                if let Some(p) = &mut pad { let _ = p.set_rumble((rumble.0 * 65535.0) as u16, (rumble.1 * 65535.0) as u16, rumble.2); }
+                if let Some(p) = &mut sh.pad { let _ = p.set_rumble((rumble.0 * 65535.0) as u16, (rumble.1 * 65535.0) as u16, rumble.2); }
             }
             intent = intent.held_only();
         }
+        let p = world.player();
+        sound.engine((world.outcome == Outcome::Playing).then(|| (p.vel.length() / p.top_speed.max(1.0)).min(1.2)));
         shake = (shake - dt * 2.5).max(0.0);
         for t in [&mut briefing.1, &mut primary.1, &mut secondary.1] { *t -= dt; }
 
-        let size = window.size_in_pixels();
+        let size = sh.window.size_in_pixels();
         let cam = camera(&world, size, chase, shake, intent.precise);
         let mut items = vec![];
-        for (list, wreck) in [(&world.units, false), (&world.wrecks, true)] {
+        for (list, wreck) in [(&world.units, false), (&world.wrecks, true), (&world.ruins, true)] {
             for (i, u) in list.iter().enumerate() {
                 if (wreck && u.class == Class::Vehicle) || (!wreck && i == 0 && !chase) { continue; }
                 let bank = if u.class == Class::Vehicle { -u.vel.dot(right(u.yaw)) * 0.004 } else { 0.0 };
-                let m = Mat4::from_translation(u.pos) * Mat4::from_rotation_y(u.yaw) * Mat4::from_rotation_x(if u.class == Class::Vehicle { u.pitch } else { 0.0 }) * Mat4::from_rotation_z(bank.clamp(-0.4, 0.4));
+                // Transports come down out of the sky.
+                let m = Mat4::from_translation(u.pos + Vec3::Y * u.arriving * u.arriving * 4.0) * Mat4::from_rotation_y(u.yaw) * Mat4::from_rotation_x(if u.class == Class::Vehicle { u.pitch } else { 0.0 }) * Mat4::from_rotation_z(bank.clamp(-0.4, 0.4));
                 items.extend(parts(&u.kind, wreck).into_iter().map(|n| (n, m)));
             }
         }
         let on = |m: &'_ (String, f32)| m.1 > 0.0 && !m.0.is_empty();
         let screen = hud::draw(&atlas, &hud::View {
             world: &world, cam: &cam, size, paused, pad: prompt_pad,
+            hint: (world.accomplished && world.outcome == Outcome::Playing).then_some(if prompt_pad { "Mission objectives met. Press View to finish" } else { "Mission objectives met. Press F to finish" }),
             briefing: on(&briefing).then_some(&briefing.0), primary: on(&primary).then_some(&primary.0), secondary: on(&secondary).then_some(&secondary.0),
         });
         r.draw(size, &cam, &scene, &items, &effects(&world, &cam, &atlas), &screen);
         frame += 1;
+        if let Some(c) = &mut clip {
+            use std::io::Write;
+            c.write_all(&r.capture(size)).map_err(|e| e.to_string())?;
+            if let Some(s) = &mut clip_sound {
+                let mut b = vec![0.0f32; mixer::RATE as usize / 30 * 2];
+                sound.mixer.lock().unwrap().mix(&mut b);
+                s.write_all(&b.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
+            }
+            if frame >= frames { return Ok(End::Quit); }
+        }
         if let Some(f) = value("--shot") && frame >= frames {
             fs::write(f, r.capture(size)).map_err(|e| e.to_string())?;
-            return Ok(());
+            return Ok(End::Quit);
         }
-        window.gl_swap_window();
+        sh.window.gl_swap_window();
     }
 }
 
 /// Mission text carries a few escapes and tags meant for other screens.
-fn tidy(s: &str) -> String { s.replace("<br>", " ").replace("\\n", " ").replace("\\/", "/").trim().into() }
+fn tidy(s: &str) -> String { s.replace("<br>", " ").replace("\\n", " ").replace("\\/", "/").replace("\\\"", "\"").trim().into() }
 
 /// Test driver: chases the current target, else the waypoint, else ahead.
 fn autopilot(w: &World) -> Intent {
@@ -249,7 +399,10 @@ fn autopilot(w: &World) -> Intent {
     let to = foe.map(|u| u.centre()).or(w.waypoint).map_or(forward(p.yaw, 0.0), |t| t - p.centre());
     let err = to.dot(right(p.yaw)).atan2(to.dot(forward(p.yaw, 0.0)));
     let pitch = (to.y / to.length().max(1.0)).asin() - p.pitch;
-    Intent { drive: vec2(0.0, if to.length() > 250.0 { 1.0 } else { 0.0 }), aim_rate: vec2((err * 3.0).clamp(-1.0, 1.0), (pitch * 3.0).clamp(-1.0, 1.0)), fire: foe.is_some() && err.abs() < 0.05 && to.length() < 900.0, ..Default::default() }
+    let far = to.length();
+    let slot = p.weapons.iter().position(|&k| k == if far > 380.0 { MISSILE } else { RAIL }).unwrap_or(p.slot);
+    let side = if foe.is_some() && far < 420.0 { if (w.time * 0.45).sin() > 0.0 { 0.8 } else { -0.8 } } else { 0.0 };
+    Intent { weapon_step: if foe.is_some() && p.cooldown <= 0.0 { slot as i32 - p.slot as i32 } else { 0 }, drive: vec2(side, if far > 260.0 { 1.0 } else if far < 140.0 { -0.5 } else { 0.25 }).clamp_length_max(1.0), aim_rate: vec2((err * 3.0).clamp(-1.0, 1.0), (pitch * 3.0).clamp(-1.0, 1.0)), fire: foe.is_some() && err.abs() < 0.05 && to.length() < 900.0, ..Default::default() }
 }
 
 fn camera(w: &World, size: (u32, u32), chase: bool, shake: f32, precise: bool) -> Camera {
@@ -275,10 +428,20 @@ fn effects(w: &World, cam: &Camera, a: &Atlas) -> Batch {
     let mut b = Batch::new(a.white);
     let (r, u) = (cam.view.row(0).truncate(), cam.view.row(1).truncate());
     for s in &w.shots {
-        let (len, wide, c) = match s.weapon { 0 => (14.0, 0.6, vec4(1.0, 0.8, 0.4, 0.9)), 1 => (40.0, 0.35, vec4(0.5, 0.9, 1.0, 0.9)), 2 => (22.0, 0.9, vec4(1.0, 0.55, 0.2, 0.9)), _ => (18.0, 3.0, vec4(0.5, 1.0, 0.4, 0.8)) };
+        let (len, wide, c): (f32, f32, Vec4) = match s.weapon { 0 => (14.0, 0.6, vec4(1.0, 0.8, 0.4, 0.9)), 1 => (40.0, 0.35, vec4(0.5, 0.9, 1.0, 0.9)), 2 => (22.0, 0.9, vec4(1.0, 0.55, 0.2, 0.9)), _ => (18.0, 3.0, vec4(0.5, 1.0, 0.4, 0.8)) };
         let d = s.vel.normalize();
+        // Tracers start clear of the camera, or they would fill the view.
+        let len = len.min(((s.pos - cam.eye).dot(d) - 25.0).max(0.0));
+        if len == 0.0 { continue; }
         let side = d.cross(cam.eye - s.pos).normalize_or(r) * wide;
         b.quad([s.pos + side, s.pos - side, s.pos - side * 0.2 - d * len, s.pos + side * 0.2 - d * len], c);
+    }
+    for m in &w.mines { let s = 2.0 + (w.time * 6.0).sin() * 0.4; b.quad([m.pos + r * s, m.pos + u * s, m.pos - r * s, m.pos - u * s], vec4(1.0, 0.35, 0.15, 0.9)); }
+    for s in &w.strikes {
+        // The long-range missile falls on its mark in the last seconds.
+        let at = s.pos + Vec3::Y * s.eta * 260.0 + (s.from - s.pos).normalize_or_zero() * s.eta * 160.0;
+        if s.eta < 4.0 { b.quad([at + r * 3.0, at + u * 40.0 + r, at + u * 40.0 - r, at - r * 3.0], vec4(1.0, 0.7, 0.3, 0.9)); }
+        b.quad([s.pos + r * 0.8, s.pos + r * 0.8 + u * 60.0, s.pos - r * 0.8 + u * 60.0, s.pos - r * 0.8], vec4(1.0, 0.1, 0.1, 0.5));
     }
     for x in &w.blasts {
         let f = a.frames(match x.kind { BlastKind::Hit => "RExplosion", BlastKind::Ground => "ground", BlastKind::Wreck => "building_explosion" });

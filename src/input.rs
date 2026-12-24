@@ -36,6 +36,9 @@ pub struct PadState {
     pub camera: bool,
     pub pause: bool,
     pub restart: bool,
+    pub sensors: bool,
+    /// Wingman commands: up, right, down, left.
+    pub dpad: [bool; 4],
 }
 
 /// Radial deadzone: keeps diagonals even and rescales so motion starts from 0.
@@ -76,6 +79,8 @@ pub fn read_pad(pad: &Gamepad) -> PadState {
         camera: b(Button::RightStick),
         pause: b(Button::Start),
         restart: b(Button::Back),
+        sensors: b(Button::West),
+        dpad: [Button::DPadUp, Button::DPadRight, Button::DPadDown, Button::DPadLeft].map(b),
     }
 }
 

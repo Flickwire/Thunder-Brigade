@@ -29,6 +29,9 @@ impl Terrain {
         }
     }
 
+    /// Stands in while a saved battle is being loaded.
+    pub fn empty() -> Self { Self::flat(2) }
+
     pub fn flat(n: usize) -> Self {
         let o = -(n as f32) * CELL / 2.0;
         Self { w: n, h: n, x0: o, z0: o, height: vec![0.0; n * n], color: vec![[120; 3]; n * n] }
