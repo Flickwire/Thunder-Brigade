@@ -1,0 +1,109 @@
+//! HUD sprites (`sprites.dat`) and fonts (`Wrapper.dat`), packed in an atlas.
+use super::cach::Archive;
+use std::collections::HashMap;
+
+pub struct Bitmap { pub x: i32, pub y: i32, pub w: usize, pub h: usize, pub rgba: Vec<u8> }
+
+fn u16s(d: &[u8], o: usize) -> Result<usize, String> { d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or_else(|| "sprite data ended early".into()) }
+fn u32s(d: &[u8], o: usize) -> Result<usize, String> { Ok(u16s(d, o)? | u16s(d, o + 2)? << 16) }
+
+/// Frames carry their own position on the original 640x480 screen. Pixels run
+/// in columns, bottom up: for each, how many to skip, how many follow, then the pixels.
+pub fn sprite(d: &[u8]) -> Result<Vec<Bitmap>, String> {
+    let pal = d.get(..1024).ok_or("short sprite palette")?;
+    let n = u32s(d, 1028)?;
+    if n > 256 { return Err("implausible frame count".into()); }
+    (0..n).map(|f| {
+        let mut o = u32s(d, 1036 + f * 4)?;
+        let v: Vec<usize> = (0..6).map(|k| u16s(d, o + k * 2)).collect::<Result<_, _>>()?;
+        let (w, h, first, cols) = (v[2], v[3], v[4], v[5]);
+        if w > 1024 || h > 1024 || first + cols > w { return Err("bad sprite size".to_string()); }
+        let mut rgba = vec![0; w * h * 4];
+        o += 12;
+        for c in first..first + cols {
+            let (skip, len) = (u16s(d, o)?, u16s(d, o + 2)?);
+            let run = d.get(o + 4..o + 4 + len).ok_or("sprite data ended early")?;
+            if skip + len > h { return Err("sprite column too long".into()); }
+            for (r, &p) in run.iter().enumerate() {
+                let (to, from) = (((h - 1 - skip - r) * w + c) * 4, p as usize * 4);
+                rgba[to..to + 3].copy_from_slice(&pal[from..from + 3]);
+                // Alpha is 0..=32; pure black is the original's see-through colour.
+                rgba[to + 3] = if pal[from..from + 3] == [0; 3] { 0 } else { (pal[from + 3] as usize * 8).min(255) as u8 };
+            }
+            o += 4 + len;
+        }
+        Ok(Bitmap { x: v[0] as i16 as i32, y: v[1] as i16 as i32, w, h, rgba })
+    }).collect()
+}
+
+/// One bitmap per character: a coverage strip cut up by a table of offsets.
+pub fn font(d: &[u8]) -> Result<Vec<Bitmap>, String> {
+    let (w, h) = (u32s(d, 4)?, u32s(d, 8)?);
+    if w > 8192 || h > 64 { return Err("implausible font size".into()); }
+    let px = d.get(528..528 + w * h).ok_or("short font")?;
+    (0..256).map(|c| {
+        let (a, b) = (u16s(d, 16 + c * 2)?, if c == 255 { w } else { u16s(d, 18 + c * 2)? });
+        if b < a || b > w || a > w { return Err("bad font offsets".into()); }
+        let rgba = (0..h).flat_map(|r| px[r * w + a..r * w + b].iter().flat_map(|&v| [255, 255, 255, v])).collect();
+        Ok(Bitmap { x: 0, y: 0, w: b - a, h, rgba })
+    }).collect()
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Frame { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub uv: [f32; 4] }
+
+pub struct Atlas { pub size: usize, pub rgba: Vec<u8>, frames: HashMap<String, Vec<Frame>>, pub white: [f32; 2] }
+
+impl Atlas {
+    pub fn load(sprites: &Archive, wrapper: &Archive) -> Result<Self, String> {
+        let mut all = vec![];
+        for name in sprites.names.keys().filter(|n| !matches!(n.as_str(), "Header Block" | "touch_pads" | "regen")) {
+            all.push((name.clone(), sprite(sprites.named(name)?).map_err(|e| format!("{name}: {e}"))?));
+        }
+        for name in ["SmallHudFont", "BigHudFont", "NumHudFont", "ChatFont"] { all.push((name.into(), font(wrapper.named(name)?)?)); }
+        Self::pack(all, 2048)
+    }
+
+    fn pack(all: Vec<(String, Vec<Bitmap>)>, size: usize) -> Result<Self, String> {
+        let mut order: Vec<(usize, usize)> = all.iter().enumerate().flat_map(|(i, a)| (0..a.1.len()).map(move |k| (i, k))).collect();
+        order.sort_by_key(|&(i, k)| std::cmp::Reverse(all[i].1[k].h));
+        let mut rgba = vec![0; size * size * 4];
+        rgba[..4].fill(255);
+        let mut frames: Vec<Vec<Frame>> = all.iter().map(|a| vec![Frame::default(); a.1.len()]).collect();
+        let (mut x, mut y, mut row) = (4, 0, 0);
+        for (i, k) in order {
+            let b = &all[i].1[k];
+            if b.w == 0 || b.h == 0 { continue; }
+            if x + b.w + 2 > size { x = 0; y += row + 2; row = 0; }
+            if y + b.h > size || b.w > size { return Err("interface art doesn't fit the atlas".into()); }
+            for r in 0..b.h { let to = ((y + r) * size + x) * 4; rgba[to..to + b.w * 4].copy_from_slice(&b.rgba[r * b.w * 4..][..b.w * 4]); }
+            let s = size as f32;
+            frames[i][k] = Frame { x: b.x as f32, y: b.y as f32, w: b.w as f32, h: b.h as f32, uv: [x as f32 / s, y as f32 / s, (x + b.w) as f32 / s, (y + b.h) as f32 / s] };
+            x += b.w + 2;
+            row = row.max(b.h);
+        }
+        Ok(Self { size, rgba, white: [0.5 / size as f32; 2], frames: all.into_iter().map(|a| a.0).zip(frames).collect() })
+    }
+
+    pub fn frames(&self, name: &str) -> &[Frame] { self.frames.get(name).map_or(&[], |f| f) }
+    pub fn width(&self, font: &str, text: &str) -> f32 { let f = self.frames(font); text.bytes().filter_map(|b| f.get(b as usize)).map(|g| g.w).sum() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sprite_columns_are_transposed() {
+        let mut d = vec![0u8; 1024];
+        d[4..8].copy_from_slice(&[10, 20, 30, 32]);
+        for v in [0u32, 1, 0, 1040] { d.extend(v.to_le_bytes()); }
+        for v in [5i16, -6, 2, 3, 0, 2] { d.extend(v.to_le_bytes()); }
+        d.extend([0, 0, 1, 0, 1]); // column 0: one pixel at the bottom
+        d.extend([1, 0, 2, 0, 1, 1]); // column 1: two, one up
+        let s = sprite(&d).unwrap();
+        assert_eq!((s[0].x, s[0].y, s[0].w, s[0].h), (5, -6, 2, 3));
+        let alpha: Vec<u8> = s[0].rgba.chunks(4).map(|p| p[3]).collect();
+        assert_eq!(alpha, [0, 255, 0, 255, 255, 0]);
+        assert!(sprite(&d[..d.len() - 1]).is_err());
+    }
+}

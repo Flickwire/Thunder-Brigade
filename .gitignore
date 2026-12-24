@@ -1,0 +1,11 @@
+/target
+# Never commit game data
+*.dat
+*.lcs
+*.sky
+*.wat
+*.sce
+*.sct
+*.iso
+*.exe
+*.ppm

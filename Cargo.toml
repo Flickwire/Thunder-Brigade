@@ -1,0 +1,17 @@
+[package]
+name = "hoverfront"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+glam = "0.34.4"
+glow = "0.18.0"
+sdl3 = { version = "0.24.0", features = ["build-from-source-static"] }
+sdl3-sys = "0.7.4"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+strip = true

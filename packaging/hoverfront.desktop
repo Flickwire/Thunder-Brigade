@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Hoverfront
+Comment=Hovertank combat, played from your own copy of the game
+Exec=hoverfront play
+Terminal=false
+Categories=Game;ActionGame;
