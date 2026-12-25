@@ -63,8 +63,11 @@ fn laser(s: usize) -> Bitmap {
 #[derive(Clone, Copy, Default)]
 pub struct Frame { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub uv: [f32; 4] }
 
-pub struct Atlas { pub size: usize, pub rgba: Vec<u8>, frames: HashMap<String, Vec<Frame>>, pub white: [f32; 2], /// Which pixels can be seen, a bit each: all that is needed once `rgba` is gone.
-    seen: Vec<u8> }
+pub struct Atlas {
+    pub size: usize, pub rgba: Vec<u8>, frames: HashMap<String, Vec<Frame>>, pub white: [f32; 2],
+    /// Which pixels can be seen, a bit each: all that is needed once `rgba` is gone.
+    seen: Vec<u8>,
+}
 
 pub const WINDOWS: [&str; 7] = ["GameCloseButton", "GameDoneButton", "GameSBUpArrow", "GameSBDownArrow", "GameSBVerThumb", "TrackBar", "CheckBox"];
 /// Pictures drawn at any size as they are, which would gain nothing from tracing.

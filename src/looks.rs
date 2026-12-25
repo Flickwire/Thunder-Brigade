@@ -109,7 +109,7 @@ impl Looks {
         b
     }
 
-    /// Light from fire on the ground, and the shadows under tanks.
+    /// Light from fire on the ground and models, and the shadows under tanks.
     pub fn lamps(&self, w: &World, cam: &Camera, day: f32) -> Vec<Lamp> {
         let mut out = vec![];
         for b in w.blasts.iter().filter(|b| b.age >= 0.0) {
