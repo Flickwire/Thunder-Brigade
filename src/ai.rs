@@ -26,6 +26,7 @@ enum Duty { #[default] Wait, Go(Vec2), Fight, Close, Land(u32), Attack(u32), The
 enum State { #[default] Wait, Follow, Move, Stay, There, Approach, Raze, Charge, BackOff, Flee, Land }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Group {
     team: u8, name: String, members: Vec<u32>, lead: u32,
     task: u32, errand: Errand, stance: Stance,
@@ -45,6 +46,7 @@ struct Group {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Pilot {
     group: usize, duty: Duty, wing: Command,
     /// The orders have changed since it last chose what to do.
@@ -67,10 +69,11 @@ struct Pilot {
     drive: Vec2, turn: Vec2, lift: f32, slot: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-enum Job { Idle, Roam, Patrol(Vec<u32>), Search(usize), Attack(usize), Raid(Vec<u32>), Plan { step: usize, since: f32, waiting: bool, lit: bool } }
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+enum Job { #[default] Idle, Roam, Patrol(Vec<u32>), Search(usize), Attack(usize), Raid(Vec<u32>), Plan { #[serde(default)] step: usize, #[serde(default)] since: f32, #[serde(default)] waiting: bool, #[serde(default)] lit: bool } }
 /// Something a commander wants done.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Task {
     id: u32, job: Job, weight: f32, at: Vec2,
     /// One over the strength it takes, the most strength worth sending, and how
@@ -86,9 +89,11 @@ struct Task {
 
 /// Where a side knows enemy bunkers reach, by square of the search grid.
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Danger { known: Vec<(u32, Vec3)>, at: BTreeMap<u32, u32>, edition: u32 }
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Ai { groups: Vec<Group>, pilots: BTreeMap<u32, Pilot>, tasks: [Vec<Task>; 3], made: u32, danger: [Danger; 3] }
 
 struct Contact { id: u32, weight: f32, cells: f32, clear: bool, building: bool }

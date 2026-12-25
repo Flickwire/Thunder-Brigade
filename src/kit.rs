@@ -26,6 +26,7 @@ pub const WEAPONS: [Weapon; 6] = [
 
 /// A weapon as fitted to one tank.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Gun {
     pub kind: usize, pub damage: f32,
     /// Rounds carried; 0 means it runs on energy, or on nothing.
@@ -41,6 +42,7 @@ pub struct Gun {
 
 /// Shots give up after this far.
 const FAR: f32 = 1600.0;
+impl Default for Gun { fn default() -> Self { NONE } }
 const NONE: Gun = Gun { kind: 0, damage: 0.0, rounds: 0, barrels: 1, reload: 1.7, energy: 0.0, top: 0.0, run: 0.0, turn: 0.0, range: FAR };
 const fn hvr(damage: f32, rounds: u32) -> Gun { Gun { kind: ROCKETS, damage, rounds, reload: 0.2, top: 960.0, run: 640.0, ..NONE } }
 const fn rail(barrels: u32, damage: f32, top: f32, energy: f32, reload: f32) -> Gun { Gun { kind: RAIL, damage, barrels, reload, energy, top, ..NONE } }

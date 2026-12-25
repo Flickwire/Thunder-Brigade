@@ -1,17 +1,25 @@
 //! Saved games: a pilot's record, a battle, or both, each in a file of its own.
 use crate::{menu::Career, options::replace};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, io::{BufRead, BufReader}, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
 use thunder_brigade::sim::World;
 
-/// Changes when older battles can no longer be read.
-const VERSION: u32 = 1;
+/// Turns a save's head and battle of one version into the next one's. Added and
+/// removed fields need no step: the structs have defaults for what is missing and
+/// skip what is unknown. A renamed or retyped field does, or a renamed or removed
+/// enum variant.
+type Migration = fn(&mut Value, &mut Value);
+/// The first turns version 1 into 2, and so on.
+const MIGRATIONS: &[Migration] = &[];
+const VERSION: u32 = 1 + MIGRATIONS.len() as u32;
 /// The most characters a name can have, as in the original.
 pub const NAME: usize = 31;
 
 /// What can be told about a save without reading the battle itself.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Head {
     pub version: u32, pub name: String,
     /// When it was made, in seconds since 1970.
@@ -21,6 +29,7 @@ pub struct Head {
     path: PathBuf,
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Battle {
     pub mission: String,
     /// Which mission of the campaign it is.
@@ -92,13 +101,19 @@ impl Shelf {
         #[derive(Deserialize)]
         struct Version { version: u32 }
         let v: Version = serde_json::from_slice(head).map_err(|_| "File read error")?;
-        if v.version != VERSION { return Err("Bad savegame version".into()); }
-        let head: Head = serde_json::from_slice(head).map_err(|_| "File read error")?;
+        if v.version > VERSION { return Err("Bad savegame version".into()); }
+        let mut raw: Value = serde_json::from_slice(head).map_err(|_| "File read error")?;
+        // A pilot's record alone has no battle after the head.
+        let mut state: Value = if body.is_empty() { Value::Null } else { serde_json::from_slice(body).unwrap_or_default() };
+        for step in MIGRATIONS.iter().skip(v.version.saturating_sub(1) as usize) { step(&mut raw, &mut state); }
+        let head = Head::deserialize(raw).map_err(|_| "File read error")?;
         let Some(battle) = head.battle else { return Ok((head.pilot, None)) };
         if sum(body) != battle.sum { return Err("File read error".into()); }
         // Missions can be edited, and a battle only fits the one it began in.
         if scenario(&battle.mission).as_ref() != Some(&battle.scenario) { return Err("Invalid scenario".into()); }
-        let world = serde_json::from_slice(body).map_err(|e| { eprintln!("{}: {e}", save.path.display()); "Bad savegame version" })?;
+        let world = World::deserialize(state).map_err(|e| { eprintln!("{}: {e}", save.path.display()); "Bad savegame version" })?;
+        // With every field optional, check there is still a player to be.
+        if world.units.is_empty() { return Err("File read error".into()); }
         Ok((head.pilot, Some(Resume { battle, world: Box::new(world) })))
     }
 }
@@ -176,6 +191,56 @@ mod tests {
         fs::write(s.file("x"), "").unwrap();
         assert_eq!((open(&s, "x", "s").err().unwrap(), s.list(|h| h.pilot.is_some()).len()), ("File read error".into(), 1));
         fs::remove_dir_all(&s.0).unwrap();
+    }
+    /// The made-up battle of sim.rs's tests, which the fixture was saved from.
+    fn skirmish() -> Scenario {
+        Scenario::parse(b"#Map\nTerrain=\"a.dat\"\nSky=\"a.sky\"\n#Player\nCoords=0,0\nTank=UTB+\nFederation=0\n#Federation 1\n#VehicleGroup Foe1\nCoords=0,12800\nTankType=Jeep\nNumber=1\n#Installation G\nCoords=9000,40000\nType=MTurret\n#VehicleGroup T\nCoords=-20000,50000\nTankType=MTB\nNumber=3\n#Federation 0\n#Installation L\nCoords=0,-60000\nType=ULauncher\n").unwrap()
+    }
+    /// Loads a save of the skirmish and plays a second of it.
+    fn play_on(path: PathBuf) -> World {
+        let (_, r) = Shelf::load(&Head { path, ..Default::default() }, |_| Some("s".into())).unwrap();
+        let mut w = *r.unwrap().world;
+        w.resume(Terrain::flat(256), skirmish());
+        for _ in 0..120 { w.step(&Intent { fire: true, ..Default::default() }); }
+        w
+    }
+    /// Writes a save over with its head and battle changed, and a sum to match.
+    fn rewrite(p: &Path, change: impl Fn(&mut Value, &mut Value)) {
+        let data = fs::read(p).unwrap();
+        let mut lines = data.split(|b| *b == b'\n').map(|l| serde_json::from_slice::<Value>(l).unwrap());
+        let (mut head, mut body) = (lines.next().unwrap(), lines.next().unwrap());
+        change(&mut head, &mut body);
+        let body = serde_json::to_vec(&body).unwrap();
+        head["battle"]["sum"] = sum(&body).into();
+        fs::write(p, [serde_json::to_vec(&head).unwrap(), vec![b'\n'], body].concat()).unwrap();
+    }
+    #[test]
+    fn saves_from_other_versions_of_the_game_load() {
+        let (s, mut w) = (shelf("fields"), World::new(Terrain::flat(256), skirmish(), 2, Standing::default()));
+        for _ in 0..600 { w.step(&Intent { fire: true, ..Default::default() }); }
+        s.save("x", Some(Career::new("Ann")), Some((battle("a"), &w))).unwrap();
+        let cut = |v: &mut Value, keys: &[&str]| { let o = v.as_object_mut().unwrap(); for k in keys { assert!(o.remove(*k).is_some(), "{k}"); } o.insert("later".into(), 1.into()); };
+        rewrite(&s.file("x"), |head, body| {
+            cut(&mut head["pilot"], &["medals", "difficulty"]);
+            cut(&mut head["battle"], &["campaign", "time"]);
+            cut(body, &["blasts", "rules", "seed", "known", "lights", "fastest"]);
+            cut(&mut body["units"][0], &["stealth", "mounts", "hurt_by"]);
+            cut(&mut body["units"][0]["guns"][0], &["range"]);
+            cut(&mut body["ai"], &["danger"]);
+            cut(&mut body["ai"]["groups"][0], &["fights", "bites"]);
+        });
+        assert!(play_on(s.file("x")).time > w.time + 0.9);
+        // A battle with nothing in it is damaged, however well it parses.
+        rewrite(&s.file("x"), |_, body| *body = Value::Object(Default::default()));
+        assert_eq!(open(&s, "x", "s").err().unwrap(), "File read error");
+        fs::remove_dir_all(&s.0).unwrap();
+    }
+    /// tests/battle.save is a battle as version 1 wrote it. Never regenerate it to
+    /// make this pass: add a step to `MIGRATIONS` that turns it into what is read now.
+    #[test]
+    fn the_first_versions_battle_still_loads() {
+        let w = play_on(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/battle.save"));
+        assert!(w.units.len() > 4 && w.time > 1.0);
     }
     #[test]
     fn ratings_rank_by_score_then_time() {

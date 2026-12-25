@@ -19,12 +19,11 @@ const MEDALS: [(&str, &str); 12] = [
 
 /// The pilot's record, kept between sessions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Career {
     pub done: usize, pub ratings: Vec<f32>, pub rank: String, pub medals: Vec<String>, pub difficulty: Option<usize>,
-    #[serde(default)]
     pub name: String,
     /// Rank and number of medals before each mission, for going back to it.
-    #[serde(default)]
     past: Vec<(String, usize)>,
 }
 
