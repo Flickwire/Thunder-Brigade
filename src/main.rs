@@ -1,7 +1,12 @@
+// On Windows, no console opens beside the game; `os` joins one that's there.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 mod hud;
 mod menu;
 mod mixer;
+mod os;
 mod render;
+#[cfg(feature = "steam")]
+mod steam;
 
 use glam::{Mat4, Vec2, Vec3, Vec4, vec2, vec3, vec4};
 use thunder_brigade::{
@@ -31,10 +36,7 @@ Developer options for play: --shot <file.ppm> --frames <n> --auto --chase
 
 type Res<T> = Result<T, String>;
 
-fn config() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")).join("thunder-brigade/source")
-}
+fn config() -> PathBuf { os::settings().join("source") }
 
 fn open_copy() -> Res<Source> {
     let p = fs::read_to_string(config()).map_err(|_| "No game copy set yet. Run: thunder-brigade import <installer, CD image or folder>")?;
@@ -42,6 +44,7 @@ fn open_copy() -> Res<Source> {
 }
 
 fn main() {
+    os::terminal();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.first().map(String::as_str) {
         Some("import") => import(args.get(1)),
@@ -50,16 +53,21 @@ fn main() {
         Some("play") => play(&args[1..]),
         None => play(&[]),
         Some(a) if a == "--window" => play(&args),
+        // Windows: a copy was dropped on the program's icon.
+        Some(a) if os::dropped(a) => os::with_console(|| import(args.first())).and_then(|_| play(&[])),
         _ => { println!("{HELP}"); Ok(()) }
     };
-    if let Err(e) = r { eprintln!("{e}"); std::process::exit(1); }
+    if let Err(e) = r { os::complain(&e, || open_copy().is_ok()); std::process::exit(1); }
 }
 
 fn import(p: Option<&String>) -> Res<()> {
-    let mut p = fs::canonicalize(p.ok_or("Give the installer, folder or disc image to import")?).map_err(|e| e.to_string())?;
+    let mut p = os::full_path(p.ok_or("Give the installer, folder or disc image to import")?).map_err(|e| e.to_string())?;
     if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cue")) { p = cue(&p)?; }
     if inno::is_installer(&p) || Source::open(&p).is_ok_and(|s| cd::is_original(&s)) { p = unpack(&p)?; }
-    let s = Source::open(&p).map_err(|e| e.to_string())?;
+    // The game's own program stands for the folder it's in.
+    else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) { p.pop(); }
+    let mut s = Source::open(&p).map_err(|e| e.to_string())?;
+    if let Some(inner) = s.game_folder().filter(|f| *f != p) { p = inner; s = Source::open(&p).map_err(|e| e.to_string())?; }
     let planets = s.list().filter(|f| f.0.ends_with(".lcs")).count();
     if planets == 0 { return Err("No planets found there. Install the game first, then import the installed folder.".into()); }
     let c = config();
@@ -69,10 +77,7 @@ fn import(p: Option<&String>) -> Res<()> {
     Ok(())
 }
 
-pub fn data_dir() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")).join("thunder-brigade")
-}
+pub fn data_dir() -> PathBuf { os::data() }
 
 /// The image that a cue sheet describes.
 fn cue(p: &std::path::Path) -> Res<PathBuf> {
@@ -101,7 +106,13 @@ fn unpack(installer: &std::path::Path) -> Res<PathBuf> {
         _ => {}
     }
     if done.exists() { fs::remove_dir_all(&done).map_err(text)?; }
-    fs::rename(&new, &done).map_err(text)?;
+    // Virus scanners on Windows can hold on to new files for a moment.
+    let mut tries = 0;
+    while let Err(e) = fs::rename(&new, &done) {
+        tries += 1;
+        if !cfg!(windows) || tries > 20 { return Err(text(e)); }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
     Ok(done)
 }
 
@@ -173,11 +184,15 @@ pub struct Shell {
     pub pad: Option<Gamepad>, _speaker: Option<sdl3::audio::AudioStreamWithCallback<mixer::Out>>,
     /// For taking a picture of a menu.
     pub shot: Option<String>,
+    #[cfg(feature = "steam")]
+    steam: Option<steam::Steam>,
 }
 
 impl Shell {
     fn open(sound: &Audio, windowed: bool, offline: bool, size: Option<(u32, u32)>) -> Res<Self> {
         let err = |e: sdl3::Error| e.to_string();
+        #[cfg(feature = "steam")]
+        let steam = steam::Steam::open();
         // Lets Steam's own controller layer stay in charge of the pads it manages.
         sdl3::hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "0");
         let sdl = sdl3::init().map_err(err)?;
@@ -197,7 +212,18 @@ impl Shell {
             s.resume()?;
             Ok(s)
         }).map_err(|e| eprintln!("No sound: {e}")).ok() };
-        Ok(Self { window, pads: sdl.gamepad().map_err(err)?, events: sdl.event_pump().map_err(err)?, video, sdl, pad: None, _speaker: speaker, shot: None })
+        Ok(Self { window, pads: sdl.gamepad().map_err(err)?, events: sdl.event_pump().map_err(err)?, video, sdl, pad: None, _speaker: speaker, shot: None, #[cfg(feature = "steam")] steam })
+    }
+    /// The controller now, through Steam's own actions if they're in use.
+    fn read_pad(&mut self) -> Option<PadState> {
+        #[cfg(feature = "steam")]
+        if let Some(p) = self.steam.as_mut().and_then(|s| s.read()) { return Some(p); }
+        self.pad.as_ref().map(read_pad)
+    }
+    fn rumble(&mut self, (low, high, ms): (f32, f32, u32)) {
+        #[cfg(feature = "steam")]
+        if self.steam.as_mut().is_some_and(|s| s.rumble(low, high, ms)) { return; }
+        if let Some(p) = &mut self.pad { let _ = p.set_rumble((low * 65535.0) as u16, (high * 65535.0) as u16, ms); }
     }
     /// A fresh context for each screen, so dropping it frees all it loaded.
     fn context(&self) -> Res<GLContext> {
@@ -291,7 +317,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
     let fog = Vec3::from_array(sce.fog.map(|c| c as f32 / 255.0));
     let mut scene = Scene { fog, fade: ((sce.fade * CELL).min(2200.0), 2240.0), light: sce.lighting.clamp(0.0, 1.0), time: 0.0 };
 
-    let (mut was, mut paused, mut chase) = (sh.pad.as_ref().map(read_pad).unwrap_or_default(), false, flag("--chase"));
+    let (mut was, mut paused, mut chase) = (sh.read_pad().unwrap_or_default(), false, flag("--chase"));
     let mut briefing = (tidy(&sce.description), 10.0f32);
     let mut alerts: Vec<(String, f32)> = vec![];
     let (mut primary, mut secondary) = ((String::new(), 0.0f32), (String::new(), 0.0f32));
@@ -353,8 +379,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
         keys.precise = mouse.is_mouse_button_pressed(MouseButton::Right);
 
         let mut intent = keys;
-        if let Some(p) = &sh.pad {
-            let now = read_pad(p);
+        if let Some(now) = sh.read_pad() {
             if now != PadState::default() { prompt_pad = true; }
             intent = intent.merge(now.intent(&was));
             toggle |= now.pause && !was.pause;
@@ -400,7 +425,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
                     Event::Selected(n) => { secondary = (format!("{n} selected"), 2.5); sound.play("WrapperWeaponSel2", 0.5); (0.0, 0.12, 30) }
                     Event::Ended(_) => (0.8, 0.8, 500),
                 };
-                if let Some(p) = &mut sh.pad { let _ = p.set_rumble((rumble.0 * 65535.0) as u16, (rumble.1 * 65535.0) as u16, rumble.2); }
+                sh.rumble(rumble);
             }
             intent = intent.held_only();
         }
