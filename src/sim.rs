@@ -526,6 +526,9 @@ pub struct World {
     shown: HashMap<u32, (u8, f32)>,
     /// Units the player's side can currently see.
     pub visible: HashSet<u32>,
+    /// Enemy buildings the player's side has seen, and thinks still stand.
+    #[serde(default)]
+    pub known: HashSet<u32>,
     /// Whether the enemy can see the player.
     pub tracked: bool,
     pub(crate) seen: HashSet<String>,
@@ -564,6 +567,7 @@ impl World {
         let fastest = units.iter().chain(&parked).filter(|u| u.class == Class::Vehicle).map(|u| u.speed).fold(0.0, f32::max);
         let mut w = World {
             wingmen: units.iter().filter(|u| u.wingman).count() as u32,
+            known: mission.units.iter().zip(1..).filter(|(u, _)| u.seen && u.building && u.team != mine).map(|(_, id)| id).collect(),
             seen: mission.units.iter().filter(|u| u.seen).map(|u| u.name.clone()).collect(),
             terrain, mission, units, wrecks: vec![], ruins, reserve, away: vec![], parked, doors: vec![], shots: vec![], mines: vec![], strikes: vec![], blasts: vec![],
             target: None, target_locked: false, waypoint: None, outcome: Outcome::Playing, accomplished: false, boarding: false, fallen: None, time: 0.0, difficulty: difficulty.min(4), saves: 0,
@@ -694,6 +698,11 @@ impl World {
         let told = self.mission.federations[mine as usize % 3].disclose_vehicles;
         self.tracked = !told && (0..3).any(|s| s != mine as usize && sight[&0][s] > 0);
         self.sight = sight;
+        let mine_sees = |x: &Unit| { let f = &self.mission.federations[x.team as usize % 3]; f.disclose_buildings || (f.disclose_targets && x.target) || self.units.iter().any(|b| b.team == mine && self.detects(b, x)) };
+        // One lost out of sight stays on the map until someone looks.
+        let gone: Vec<u32> = self.wrecks.iter().filter(|x| self.known.contains(&x.id) && mine_sees(x)).map(|x| x.id).collect();
+        self.known.extend(self.units.iter().filter(|u| u.team != mine && u.class != Class::Vehicle && self.visible.contains(&u.id)).map(|u| u.id));
+        for id in gone { self.known.remove(&id); }
     }
 
     // ---- Mission logic ---------------------------------------------------

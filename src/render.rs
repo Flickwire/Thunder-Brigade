@@ -13,12 +13,12 @@ layout(location=0) in vec2 h; layout(location=1) in vec4 c; layout(location=2) i
 void main(){ vec2 p=vec2(at.x+float(gl_VertexID%65)*at.z, at.y-float(gl_VertexID/65)*at.z);
  float m=clamp((distance(eye.xz,p)-melt.x)/(melt.y-melt.x),0.0,1.0); wp=vec3(p.x,mix(h.x,h.y,m),p.y); col=mix(c,cc,m); gl_Position=vp*vec4(wp,1);
  lit=0.0; for(int i=0;i<lamps;i++){ vec3 d=lamp[i].xyz-wp; float r=lamp[i].w; float far=power[i].y>0.5?length(d.xz):length(d); lit+=power[i].x*clamp(2.0-2.0*far/r,0.0,1.0); } lit=clamp(lit,-light,2.0); }";
-const TERRAIN_FS: &str = "in vec4 col; in vec3 wp; in float lit; out vec4 o; uniform vec3 eye; uniform vec3 fog; uniform vec2 far; uniform float time; uniform float light; uniform vec3 beam; uniform sampler2D water;
+const TERRAIN_FS: &str = "in vec4 col; in vec3 wp; in float lit; out vec4 o; uniform vec3 eye; uniform vec3 fog; uniform vec2 far; uniform float time; uniform float light; uniform vec4 beam; uniform sampler2D water;
 void main(){ float d=distance(eye,wp); vec3 c=col.rgb;
  if(col.a>0.5){ vec2 u=wp.xz/vec2(64.0,32.0); vec2 k=vec2(sin(time*0.9+u.y*9.0),cos(time*0.7+u.x*11.0))*0.012;
   c=0.98*mix(texture(water,u+k+time*vec2(0.021,0.013)).rgb,texture(water,u.xy*vec2(1.0,-1.0)-k.yx+vec2(0.37,0.61)-time*vec2(0.017,-0.019)).rgb,0.5); }
  // In the dark, sensors that scan light up what is ahead.
- float level=light; if(beam.x>0.0){ float cells=d/16.0; float wide=mix(0.5,0.9,min(cells/12.5,1.0)); float x=abs(gl_FragCoord.x/beam.y*2.0-1.0)*beam.z;
+ float level=light; if(beam.x>0.0){ float cells=d/16.0; float wide=mix(0.5,0.9,min(cells/12.5,1.0)); float x=abs((gl_FragCoord.x-beam.w)/beam.y*2.0-1.0)*beam.z;
   level=mix(light,1.0,clamp(2.0-cells/12.5,0.0,1.0)*clamp((wide-x)/0.34+0.5,0.0,1.0)); }
  c=min(c*(level+lit),1.0);
  float f=clamp((d-far.x)/(far.y-far.x),0.0,1.0); o=vec4(mix(c,fog,f),1); }";
@@ -33,11 +33,26 @@ const SKY_VS: &str = "out vec2 q; void main(){ q=vec2(gl_VertexID%2*4-1, gl_Vert
 const SKY_FS: &str = "in vec2 q; out vec4 o; uniform mat4 inv; uniform sampler2D tex; uniform vec3 fog;
 void main(){ vec4 a=inv*vec4(q,1,1); vec3 d=normalize(a.xyz/a.w); float e=asin(clamp(d.y,-1.0,1.0))/1.5708; float az=atan(d.x,-d.z)/6.28318+0.0073;
  float r=tan((1.5708-asin(clamp(d.y,0.0,1.0)))*0.5); vec3 c=textureLod(tex,vec2(0.998-r*0.992,az),0.0).rgb; o=vec4(mix(fog,c,smoothstep(-0.004,0.0,e)),1); }";
-const FLAT_VS: &str = "uniform mat4 vp; layout(location=0) in vec3 p; layout(location=1) in vec2 t; layout(location=2) in vec4 c; out vec4 col; out vec2 uv; void main(){ col=c; uv=t; gl_Position=vp*vec4(p,1); }";
+pub const FLAT_VS: &str = "uniform mat4 vp; layout(location=0) in vec3 p; layout(location=1) in vec2 t; layout(location=2) in vec4 c; out vec4 col; out vec2 uv; void main(){ col=c; uv=t; gl_Position=vp*vec4(p,1); }";
 const FLAT_FS: &str = "in vec4 col; in vec2 uv; out vec4 o; uniform sampler2D tex; void main(){ o=col*texture(tex,uv); }";
 const GLASS_FS: &str = "in vec4 col; in vec2 uv; out vec4 o; uniform sampler2D tex; void main(){ o=vec4(col.rgb*col.a*texture(tex,uv).a,1); }";
 
-struct Program { id: glow::Program, at: HashMap<&'static str, Option<glow::UniformLocation>> }
+pub struct Program { pub id: glow::Program, pub at: HashMap<&'static str, Option<glow::UniformLocation>> }
+impl Program {
+    pub fn new(gl: &glow::Context, vs: &str, fs: &str, names: &[&'static str]) -> Result<Self, String> { unsafe {
+        let id = gl.create_program()?;
+        for (kind, src) in [(glow::VERTEX_SHADER, vs), (glow::FRAGMENT_SHADER, fs)] {
+            let s = gl.create_shader(kind)?;
+            gl.shader_source(s, &format!("{HEAD}{src}"));
+            gl.compile_shader(s);
+            if !gl.get_shader_compile_status(s) { return Err(gl.get_shader_info_log(s)); }
+            gl.attach_shader(id, s);
+        }
+        gl.link_program(id);
+        if !gl.get_program_link_status(id) { return Err(gl.get_program_info_log(id)); }
+        Ok(Self { id, at: names.iter().map(|n| (*n, gl.get_uniform_location(id, n))).collect() })
+    } }
+}
 struct GpuMesh { part: usize, vao: glow::VertexArray, count: i32, tex: glow::Texture, clear: bool }
 struct GpuModel { joints: Vec<Joint>, meshes: Vec<GpuMesh> }
 /// A model to draw: its name, where, and how its moving parts are set.
@@ -76,7 +91,10 @@ pub struct Lamp { pub at: Vec3, pub reach: f32, pub power: f32, pub tall: bool }
 pub struct Layers<'a> { pub fx: &'a Batch, pub glass: &'a Batch, pub hud: &'a Batch }
 
 pub struct Renderer {
-    gl: glow::Context,
+    pub gl: glow::Context,
+    /// The part of the window to draw the world in, if not all: left, bottom,
+    /// width and height.
+    pub port: Option<[i32; 4]>,
     terrain: Program, model: Program, sky: Program, flat: Program, glass: Program,
     ground: HashMap<Key, Ground>, squares: glow::Buffer, frame: u32,
     sky_tex: Option<glow::Texture>, water: Option<glow::Texture>, atlas: Option<glow::Texture>, empty: glow::VertexArray,
@@ -85,7 +103,7 @@ pub struct Renderer {
 }
 
 /// Pixels, with the origin at the top left, to clip space.
-fn screen(w: f32, h: f32) -> Mat4 {
+pub fn screen(w: f32, h: f32) -> Mat4 {
     Mat4::from_cols(vec4(2.0 / w, 0., 0., 0.), vec4(0., -2.0 / h, 0., 0.), vec4(0., 0., -1., 0.), vec4(-1., 1., 0., 1.))
 }
 pub fn perspective(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
@@ -101,19 +119,7 @@ fn bytes<T: Copy>(v: &[T]) -> &[u8] {
 
 impl Renderer {
     pub fn new(gl: glow::Context) -> Result<Self, String> {
-        let prog = |vs: &str, fs: &str, names: &[&'static str]| -> Result<Program, String> { unsafe {
-            let id = gl.create_program()?;
-            for (kind, src) in [(glow::VERTEX_SHADER, vs), (glow::FRAGMENT_SHADER, fs)] {
-                let s = gl.create_shader(kind)?;
-                gl.shader_source(s, &format!("{HEAD}{src}"));
-                gl.compile_shader(s);
-                if !gl.get_shader_compile_status(s) { return Err(gl.get_shader_info_log(s)); }
-                gl.attach_shader(id, s);
-            }
-            gl.link_program(id);
-            if !gl.get_program_link_status(id) { return Err(gl.get_program_info_log(id)); }
-            Ok(Program { id, at: names.iter().map(|n| (*n, gl.get_uniform_location(id, n))).collect() })
-        } };
+        let prog = |vs, fs, names| Program::new(&gl, vs, fs, names);
         unsafe {
             let batch = (gl.create_vertex_array()?, gl.create_buffer()?);
             gl.bind_vertex_array(Some(batch.0));
@@ -135,7 +141,7 @@ impl Renderer {
                 sky: prog(SKY_VS, SKY_FS, &["inv", "fog"])?,
                 flat: prog(FLAT_VS, FLAT_FS, &["vp"])?, glass: prog(FLAT_VS, GLASS_FS, &["vp"])?,
                 ground: HashMap::new(), squares, frame: 0, sky_tex: None, water: None, atlas: None,
-                empty: gl.create_vertex_array()?, batch, models: HashMap::new(), gl,
+                empty: gl.create_vertex_array()?, batch, models: HashMap::new(), port: None, gl,
             })
         }
     }
@@ -260,7 +266,10 @@ impl Renderer {
         let vp = cam.proj * cam.view;
         let mat = |p: &Program, n: &'static str, m: Mat4| gl.uniform_matrix_4_f32_slice(p.at[n].as_ref(), false, &m.to_cols_array());
         let v3 = |p: &Program, n: &'static str, v: Vec3| gl.uniform_3_f32(p.at[n].as_ref(), v.x, v.y, v.z);
-        gl.viewport(0, 0, size.0 as i32, size.1 as i32);
+        let [x, y, w, h] = self.port.unwrap_or([0, 0, size.0 as i32, size.1 as i32]);
+        gl.viewport(x, y, w, h);
+        gl.scissor(x, y, w, h);
+        gl.enable(glow::SCISSOR_TEST);
         gl.clear_color(s.fog.x, s.fog.y, s.fog.z, 1.0);
         gl.enable(glow::DEPTH_TEST);
         gl.disable(glow::BLEND);
@@ -276,7 +285,7 @@ impl Renderer {
             gl.uniform_1_f32(p.at["time"].as_ref(), s.time);
             gl.uniform_1_f32(p.at["light"].as_ref(), s.light);
             // The beam is as wide as the original's narrower screen.
-            gl.uniform_3_f32(p.at["beam"].as_ref(), s.beam as u8 as f32, size.0 as f32, size.0 as f32 / size.1.max(1) as f32 * 0.75);
+            gl.uniform_4_f32(p.at["beam"].as_ref(), s.beam as u8 as f32, size.0 as f32, size.0 as f32 / size.1.max(1) as f32 * 0.75, self.port.map_or(0.0, |p| p[0] as f32));
             let mut near: Vec<&Lamp> = s.lamps.iter().collect();
             near.sort_by(|a, b| a.at.distance_squared(cam.eye).total_cmp(&b.at.distance_squared(cam.eye)));
             near.truncate(48);
@@ -332,20 +341,38 @@ impl Renderer {
         gl.use_program(Some(self.model.id));
         gl.uniform_1_f32(self.model.at["clear"].as_ref(), 1.0);
         paint(true);
-        gl.bind_vertex_array(Some(self.batch.0));
-        gl.bind_texture(glow::TEXTURE_2D, self.atlas);
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.batch.1));
         let flat = screen(size.0 as f32, size.1 as f32);
         for (b, m, from, to) in [(l.fx, vp, glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA), (l.glass, flat, glow::DST_COLOR, glow::ONE), (l.hud, flat, glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA)] {
             if m == flat { gl.disable(glow::DEPTH_TEST); }
-            gl.blend_func(from, to);
-            let p = if from == glow::DST_COLOR { &self.glass } else { &self.flat };
-            gl.use_program(Some(p.id));
-            mat(p, "vp", m);
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&b.v), glow::STREAM_DRAW);
-            gl.draw_arrays(glow::TRIANGLES, 0, (b.v.len() / 9) as i32);
+            self.triangles(b, if from == glow::DST_COLOR { &self.glass } else { &self.flat }, m, (from, to));
         }
         gl.depth_mask(true);
+        gl.disable(glow::SCISSOR_TEST);
+    } }
+
+    pub unsafe fn triangles(&self, b: &Batch, p: &Program, m: Mat4, (from, to): (u32, u32)) { unsafe {
+        let gl = &self.gl;
+        gl.enable(glow::BLEND);
+        gl.blend_func(from, to);
+        gl.use_program(Some(p.id));
+        gl.uniform_matrix_4_f32_slice(p.at["vp"].as_ref(), false, &m.to_cols_array());
+        gl.bind_texture(glow::TEXTURE_2D, self.atlas);
+        gl.bind_vertex_array(Some(self.batch.0));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.batch.1));
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&b.v), glow::STREAM_DRAW);
+        gl.draw_arrays(glow::TRIANGLES, 0, (b.v.len() / 9) as i32);
+    } }
+
+    /// Draws a flat layer over what is already there, within `clip`: left,
+    /// bottom, width and height.
+    pub fn over(&self, size: (u32, u32), b: &Batch, clip: [i32; 4]) { unsafe {
+        let gl = &self.gl;
+        gl.viewport(0, 0, size.0 as i32, size.1 as i32);
+        gl.scissor(clip[0], clip[1], clip[2], clip[3]);
+        gl.enable(glow::SCISSOR_TEST);
+        gl.disable(glow::DEPTH_TEST);
+        self.triangles(b, &self.flat, screen(size.0 as f32, size.1 as f32), (glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA));
+        gl.disable(glow::SCISSOR_TEST);
     } }
 
     /// Reads the frame back as a binary PPM.

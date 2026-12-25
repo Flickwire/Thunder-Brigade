@@ -41,6 +41,7 @@ pub struct PadState {
     pub pause: bool,
     pub restart: bool,
     pub sensors: bool,
+    pub map: bool,
     /// Wingman commands: up, right, down, left.
     pub dpad: [bool; 4],
 }
@@ -84,6 +85,7 @@ pub fn read_pad(pad: &Gamepad) -> PadState {
         pause: b(Button::Start),
         restart: b(Button::Back),
         sensors: b(Button::West),
+        map: b(Button::LeftStick),
         dpad: [Button::DPadUp, Button::DPadRight, Button::DPadDown, Button::DPadLeft].map(b),
     }
 }
