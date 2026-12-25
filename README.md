@@ -67,11 +67,8 @@ unpacked game and your campaign are in
 `~/.var/app/io.github.flickwire.ThunderBrigade/data/thunder-brigade`, and settings
 beside it in `config/thunder-brigade`.
 
-From 0.1.1 on, it updates along with your other Flatpaks, in the system's app store or
-with `flatpak update`. If you have 0.1.0, remove it once before installing the newer
-file. Your game and campaign are kept:
-
-    flatpak uninstall --user io.github.flickwire.ThunderBrigade
+It updates along with your other Flatpaks, in the system's app store or with
+`flatpak update`.
 
 Without Flatpak, import your copy in desktop mode, then use *Add a Non-Steam Game*
 and pick `thunder-brigade`. Leave Proton off and use Steam's *Gamepad* template.
