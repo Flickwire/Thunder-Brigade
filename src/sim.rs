@@ -444,6 +444,9 @@ pub struct World {
     pub standing: Standing,
     /// Units the player's side can currently see.
     pub visible: HashSet<u32>,
+    /// Enemy buildings the player's side has seen, and thinks still stand.
+    #[serde(default)]
+    pub known: HashSet<u32>,
     /// Whether the enemy can see the player.
     pub tracked: bool,
     seen: HashSet<String>,
@@ -471,6 +474,7 @@ impl World {
         for u in units[1..].iter().chain(&reserve).filter(|u| !u.wingman && !u.decorative) { totals[(u.team == mine) as usize][category(u)] += 1; }
         let mut w = World {
             wingmen: units.iter().filter(|u| u.wingman).count() as u32,
+            known: mission.units.iter().zip(1..).filter(|(u, _)| u.seen && u.building && u.team != mine).map(|(_, id)| id).collect(),
             seen: mission.units.iter().filter(|u| u.seen).map(|u| u.name.clone()).collect(),
             terrain, mission, units, wrecks: vec![], ruins, reserve, away: vec![], returning: vec![], shots: vec![], mines: vec![], strikes: vec![], blasts: vec![],
             target: None, target_locked: false, waypoint: None, outcome: Outcome::Playing, accomplished: false, boarding: false, time: 0.0, difficulty: difficulty.min(4), saves: 0,
@@ -530,6 +534,10 @@ impl World {
             if u.team == mine || told || self.difficulty == 0 || self.units.iter().any(|b| b.team == mine && self.detects(b, u)) { visible.insert(u.id); }
             if !self.seen.contains(&u.name) && self.units.iter().any(|b| b.team != u.team && self.detects(b, u)) { self.seen.insert(u.name.clone()); }
         }
+        self.known.extend(self.units.iter().filter(|u| u.team != mine && u.class != Class::Vehicle && visible.contains(&u.id)).map(|u| u.id));
+        // One lost out of sight stays on the map until someone looks.
+        let gone: Vec<u32> = self.wrecks.iter().filter(|x| self.known.contains(&x.id) && (self.difficulty == 0 || f[x.team as usize % 3].disclose_buildings || self.units.iter().any(|b| b.team == mine && self.detects(b, x)))).map(|x| x.id).collect();
+        for id in gone { self.known.remove(&id); }
         self.visible = visible;
         self.tracked = self.units[1..].iter().any(|b| b.team != mine && b.class != Class::Building && self.detects(b, &self.units[0]));
     }

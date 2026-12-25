@@ -61,7 +61,8 @@ impl Atlas {
         for name in sprites.names.keys().filter(|n| !matches!(n.as_str(), "Header Block" | "regen")) {
             all.push((name.clone(), sprite(sprites.named(name)?).map_err(|e| format!("{name}: {e}"))?));
         }
-        for name in ["SmallHudFont", "BigHudFont", "NumHudFont", "ChatFont"] { all.push((name.into(), font(wrapper.named(name)?)?)); }
+        for name in ["SmallHudFont", "BigHudFont", "NumHudFont", "ChatFont", "SmallFont"] { all.push((name.into(), font(wrapper.named(name)?)?)); }
+        for name in ["MapBitmaps", "GameMapZoomIn", "GameMapZoomOut"] { all.push((name.into(), image::frames(wrapper.named(name)?).map_err(|e| format!("{name}: {e}"))?)); }
         Self::build(all, s)
     }
 
@@ -105,6 +106,11 @@ impl Atlas {
     }
 
     pub fn frames(&self, name: &str) -> &[Frame] { self.frames.get(name).map_or(&[], |f| f) }
+    /// Whether a frame has something to see at a point inside it.
+    pub fn solid(&self, f: &Frame, p: glam::Vec2) -> bool {
+        let at = |k: usize, d: f32| ((f.uv[k] + (f.uv[k + 2] - f.uv[k]) * d) * self.size as f32) as usize;
+        self.rgba.get((at(1, p.y / f.h) * self.size + at(0, p.x / f.w)) * 4 + 3).is_some_and(|&a| a > 127)
+    }
     pub fn width(&self, font: &str, text: &str) -> f32 { let f = self.frames(font); text.bytes().filter_map(|b| f.get(b as usize)).map(|g| g.w).sum() }
 }
 

@@ -1,4 +1,5 @@
 mod hud;
+mod map;
 mod menu;
 mod mixer;
 mod render;
@@ -26,7 +27,7 @@ const HELP: &str = "thunder-brigade: a native engine that plays from your own co
                   [--difficulty 0-4]         0 easiest, 2 normal, 4 hardest
   thunder-brigade survey                          show which files are understood
 
-Developer options for play: --shot <file.ppm> --frames <n> --auto --chase
+Developer options for play: --shot <file.ppm> --frames <n> --auto --chase --map <zoom> --point <x,y>
   --clip <frames.ppm> --clip-sound <sound.f32>";
 
 type Res<T> = Result<T, String>;
@@ -285,6 +286,8 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
     if let Ok(d) = src.read(&format!("planets/{wat}")) { let (w, h, px) = planet::water(&d)?; r.set_water(w, h, &px)?; }
     r.set_sky(&sky)?;
     r.set_atlas(atlas.size, &atlas.rgba)?;
+    let mut map = map::Map::new(&r, &planet.picture, &sce)?;
+    if let Some(z) = value("--map") { map.show(z.parse().unwrap_or(0), value("--point").and_then(|p| thunder_brigade::assets::scenario::coords(p))); }
     let mut floors = std::collections::HashMap::new();
     for (name, m) in &loaded { floors.insert(name.clone(), m.min.z); r.add_model(name, m)?; }
     let fog = Vec3::from_array(sce.fog.map(|c| c as f32 / 255.0));
@@ -299,13 +302,14 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
     let mut frame = 0;
     let mut keys = Intent::default();
     let mut prompt_pad = false;
-    sh.sdl.mouse().set_relative_mouse_mode(&sh.window, true);
+    let mut free = None;
 
     loop {
         let mut toggle = false;
         let (mut restart, mut leave) = (false, false);
         let (mut finish, mut sensors, mut command) = (false, false, None);
         for e in sh.events.poll_iter() {
+            if !paused && !offline && map.event(&e, &sh.window) { continue; }
             match e {
                 Sdl::Quit { .. } => return Ok(End::Quit),
                 Sdl::KeyDown { keycode: Some(k), repeat: false, .. } => { prompt_pad = false; match k {
@@ -348,13 +352,16 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
         if keys.aim_rate != Vec2::ZERO { keys.keys = true; }
         keys.lift = down(Scancode::Space) - down(Scancode::LCtrl);
         let mouse = sh.events.mouse_state();
-        keys.fire = mouse.is_mouse_button_pressed(MouseButton::Left);
-        keys.precise = mouse.is_mouse_button_pressed(MouseButton::Right);
+        // The map has the mouse to itself.
+        keys.fire = !map.open && mouse.is_mouse_button_pressed(MouseButton::Left);
+        keys.precise = !map.open && mouse.is_mouse_button_pressed(MouseButton::Right);
 
         let mut intent = keys;
         if let Some(p) = &sh.pad {
             let now = read_pad(p);
             if now != PadState::default() { prompt_pad = true; }
+            let all = now;
+            let now = if paused { now } else { map.buttons(now, &was) };
             intent = intent.merge(now.intent(&was));
             toggle |= now.pause && !was.pause;
             if now.camera && !was.camera { chase = !chase; }
@@ -363,13 +370,20 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
             finish |= now.restart && !was.restart && !paused;
             command = command.or((0..4).find(|&i| now.dpad[i] && !was.dpad[i]));
             leave |= now.descend && !was.descend && (paused || world.outcome != Outcome::Playing);
-            was = now;
+            was = all;
         }
         if leave { return Ok(if world.outcome == Outcome::Won { End::Won(world.score(), world.awards().iter().map(|b| (b.rank.clone(), b.medal.clone(), b.text.clone())).collect()) } else { End::Left }); }
         if flag("--auto") { intent = autopilot(&world); }
         (keys.aim_delta, keys.next_target, keys.weapon_step) = (Vec2::ZERO, false, 0);
-        if toggle { paused = !paused; sound.pause(paused); sh.sdl.mouse().set_relative_mouse_mode(&sh.window, !paused); }
-        if restart { world = start(); paused = false; sound.pause(false); sound.say(None); (briefing.1, primary.1, secondary.1) = (0.0, 0.0, 0.0); alerts.clear(); sh.sdl.mouse().set_relative_mouse_mode(&sh.window, true); }
+        if toggle { paused = !paused; sound.pause(paused); }
+        if restart { world = start(); paused = false; sound.pause(false); sound.say(None); (briefing.1, primary.1, secondary.1) = (0.0, 0.0, 0.0); alerts.clear(); map.close(); }
+        if world.outcome != Outcome::Playing && map.open { map.close(); }
+        if free != Some(paused || map.open) {
+            free = Some(paused || map.open);
+            sh.sdl.mouse().set_relative_mouse_mode(&sh.window, free == Some(false));
+            // The map draws a pointer of its own.
+            sh.sdl.mouse().show_cursor(paused || !map.open);
+        }
 
         let dt = if offline { 1.0 / 30.0 } else { last.elapsed().as_secs_f32().min(0.1) };
         last = Instant::now();
@@ -427,13 +441,26 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
         }
         let on = |m: &'_ (String, f32)| m.1 > 0.0 && !m.0.is_empty();
         let screen = hud::draw(&atlas, &hud::View {
-            world: &world, cam: &cam, size, paused, pad: prompt_pad, alerts: &alerts, tint: sce.hud, alert_tint: sce.alert,
+            world: &world, cam: &cam, size, paused, map: map.open, pad: prompt_pad, alerts: &alerts, tint: sce.hud, alert_tint: sce.alert,
             hint: (world.accomplished && world.outcome == Outcome::Playing).then_some(if prompt_pad { "Mission objectives met. Press View to finish" } else { "Mission objectives met. Press F to finish" }),
-            briefing: on(&briefing).then_some(&briefing.0), primary: on(&primary).then_some(&primary.0), secondary: on(&secondary).then_some(&secondary.0),
+            briefing: (on(&briefing) && !map.open).then_some(&briefing.0), primary: on(&primary).then_some(&primary.0), secondary: on(&secondary).then_some(&secondary.0),
         });
         scene.time = world.time;
         let (glass, screen) = screen;
-        r.draw(size, &cam, &scene, Some(&world.terrain), &items, &Layers { shadows: &shadows(&world, &atlas, chase), fx: &effects(&world, &cam, &atlas), glass: &glass, hud: &screen })?;
+        let (dark, fx, none) = (shadows(&world, &atlas, chase), effects(&world, &cam, &atlas), Batch::new(atlas.white));
+        if map.open {
+            let (all, at) = ([0, 0, size.0 as i32, size.1 as i32], map::Map::inset(size));
+            let small = (at[2] as u32, at[3] as u32);
+            let [symbols, over, pointer] = map.frame(&mut world, &atlas, size, dt, !paused);
+            map.ground(&r, &world, size)?;
+            r.over(size, &symbols, all);
+            r.port = Some(at);
+            r.draw(small, &camera(&world, small, chase, shake, intent.precise), &scene, Some(&world.terrain), &items, &Layers { shadows: &dark, fx: &fx, glass: &none, hud: &none })?;
+            r.port = None;
+            for b in [&over, &screen, &pointer] { r.over(size, b, all); }
+        } else {
+            r.draw(size, &cam, &scene, Some(&world.terrain), &items, &Layers { shadows: &dark, fx: &fx, glass: &glass, hud: &screen })?;
+        }
         frame += 1;
         if let Some(c) = &mut clip {
             use std::io::Write;

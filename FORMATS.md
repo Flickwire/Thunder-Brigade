@@ -21,7 +21,7 @@ for the entries that have names.
 The `.dat` files are the same maps unpacked. Most ship zero-filled.
 
 - **Map Info**: `0PAM`, u32, then x0, y0, x1, y1 in cells, then four levels of
-  (first image entry, 1, preview width, preview height).
+  (first image entry, 1, border width, border height).
 - **Entry 1**, tile table: i32 byte size, first row, row count; then per row
   first column, count, and that many entry numbers. Tiles are 64×64 cells. Rows
   may be shorter than the map.
@@ -44,9 +44,11 @@ tile's position. So are the points between cells. `src/terrain.rs` and
 is (height - base) / 2^shift + shade / 2, and the column is its slope towards the
 north-east.
 
-- **Colour images**: at each level a preview, a tables-only JPEG, then 128×128
-  blocks that reuse those tables. Encoded as BGR, with north at the top. These are
-  for the map screen; the ground itself doesn't use them.
+- **Colour images**: at each level a small picture that repeats beyond the map's
+  ends, a tables-only JPEG, then 128×128 blocks that reuse those tables. The first
+  level has a pixel for each cell, and every further one is half the size. Encoded as
+  BGR, with north at the top. These are for the map screens; the ground itself
+  doesn't use them.
 
 Run code: a byte b below 0x80 means b + 1 literals follow. 0x80 to 0xFB repeats
 the next byte b − 126 times. 0xFC to 0xFF repeats it 256, 512, 1024 or 2048 times.

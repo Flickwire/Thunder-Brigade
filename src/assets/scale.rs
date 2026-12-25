@@ -23,7 +23,7 @@ pub fn enlarge(name: &str, frame: usize, b: &Bitmap, s: usize) -> Bitmap {
     let (w, h, s) = (b.w, b.h, s.max(1));
     if let Some(g) = gauges::draw(name, frame, s) { return g; }
     let photo = matches!(name, "RExplosion" | "building_explosion" | "plasma" | "ground" | "regen" | "HoloScreen" | "HoloAnim" | "RankBadge" | "Medals")
-        || ["Bkgr", "Background", "BackgroundImage", "Back"].iter().any(|e| name.ends_with(e)) || name.contains("RankCap");
+        || ["Bkgr", "Background", "BackgroundImage", "Back"].iter().any(|e| name.ends_with(e)) || name.contains("RankCap") || name.starts_with("GameMapZoom");
     let rgba = if s == 1 || w * h == 0 { b.rgba.clone() } else if photo {
         cubic(&b.rgba, w, h, s).chunks_exact(4).flat_map(|p| {
             let a = (p[3] / 255.0).clamp(0.0, 1.0);
