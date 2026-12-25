@@ -46,6 +46,8 @@ impl<'a> Helm<'a> {
         Helm { kept: options.clone(), aim: options.layout == Layout::Wasd, src, book, sortie, options, shelf: Shelf::open(), print, front: Front::default(), hands, nav: Nav::default(), asks: vec![], keys: Intent::default(), halt: false, captured: None, over: 0.0, told: false, why: String::new(), skipped: false, best }
     }
 
+    /// The pad as it is now, so a button held since loading isn't a new press.
+    pub fn rest(&mut self, sh: &mut Shell) { self.hands.was = sh.read_pad().unwrap_or_default(); }
     /// The controller was used last, so prompts name its buttons.
     pub fn pad(&self) -> bool { self.hands.pad }
     /// The battle stands still while a window is open.

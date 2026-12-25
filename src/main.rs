@@ -266,6 +266,11 @@ fn play(args: &[String]) -> Res<()> {
 /// How a battle was left: for a save to go on with, or with a win and its awards.
 enum End { Quit, Left, Load(Option<Career>, Option<Resume>), Won(Score, Vec<Bonus>) }
 
+/// Whether an event queued during loading still applies: presses don't.
+fn keep_queued(e: &Sdl) -> bool {
+    !matches!(e, Sdl::KeyDown { .. } | Sdl::MouseButtonDown { .. } | Sdl::GamepadButtonDown { .. })
+}
+
 fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mut sortie: Sortie, args: &[String]) -> Res<End> {
     let flag = |f: &str| args.iter().any(|a| a == f);
     let value = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1));
@@ -317,10 +322,13 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
     let (mut shake, mut acc, mut last) = (0.0f32, 0.0f32, Instant::now());
     let frames: u32 = value("--frames").and_then(|v| v.parse().ok()).unwrap_or(120);
     let (mut frame, mut quiet) = (0, false);
+    // Presses queued while loading are stale: drop them, but keep quits and window events.
+    let mut carried: Vec<Sdl> = sh.events.poll_iter().filter(keep_queued).collect();
+    helm.rest(sh);
 
     loop {
         let (mut finish, mut sensors, mut command, mut onward) = (false, false, None, false);
-        let events: Vec<Sdl> = sh.events.poll_iter().collect();
+        let events: Vec<Sdl> = std::mem::take(&mut carried).into_iter().chain(sh.events.poll_iter()).collect();
         for e in &events {
             // The map has the mouse to itself.
             let taken = !helm.open() && !offline && map.event(e, &sh.window);
@@ -538,5 +546,16 @@ impl Eye {
         // 80 degrees across on the original's 4:3 screen; wider screens see more.
         let fov: f32 = if precise { 34.0 } else { 64.4 };
         Camera { eye, view: (Mat4::from_translation(eye) * turn).inverse(), proj: perspective(fov.to_radians(), size.0 as f32 / size.1.max(1) as f32, 1.0, 16000.0) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sdl3::event::WindowEvent;
+    #[test]
+    fn queued_presses_are_dropped_but_quit_and_window_kept() {
+        assert!(keep_queued(&Sdl::Quit { timestamp: 0 }));
+        assert!(keep_queued(&Sdl::Window { timestamp: 0, window_id: 1, win_event: WindowEvent::FocusLost }));
     }
 }
