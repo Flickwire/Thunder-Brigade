@@ -1,7 +1,7 @@
 //! Menus, briefings and campaign progress, drawn with the original's art.
 use crate::{Shell, hud::{Pen, wrap}, mixer::Audio, render::{Batch, Camera, Renderer, Scene, Layers}};
 use glam::{Mat4, Vec2, Vec3, Vec4, vec2, vec4};
-use thunder_brigade::{assets::{cach::Archive, scenario::{Page, Scenario}, source::Source, ui::Atlas}, input::{PadState, read_pad}, sim::{DIFFICULTIES, Score, Standing}};
+use thunder_brigade::{assets::{cach::Archive, scenario::{Page, Scenario}, source::Source, ui::Atlas}, input::PadState, sim::{DIFFICULTIES, Score, Standing}};
 use sdl3::{event::{Event as Sdl, WindowEvent}, keyboard::Keycode, mouse::MouseButton};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf, time::Instant};
@@ -98,7 +98,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
     sh.sdl.mouse().set_relative_mouse_mode(&sh.window, false);
     let mut loaded = (String::new(), 0);
     let mut atlas: Option<Atlas> = None;
-    let mut was = sh.pad.as_ref().map(read_pad).unwrap_or_default();
+    let mut was = sh.read_pad().unwrap_or_default();
     let (mut stick, mut said, mut pad_used, mut frame, mut held) = (0, None::<usize>, false, 0, Instant::now());
     loop {
         // One backdrop at a time keeps the picture memory small.
@@ -138,8 +138,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
                 _ => {}
             }
         }
-        if let Some(p) = &sh.pad {
-            let now = read_pad(p);
+        if let Some(now) = sh.read_pad() {
             if now != PadState::default() { pad_used = true; }
             let edge = |i: usize| (now.dpad[i] && !was.dpad[i]) as i32;
             nav.y += edge(2) - edge(0);
