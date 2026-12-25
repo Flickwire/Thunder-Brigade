@@ -6,6 +6,8 @@ on:
   pull_request:
 permissions:
   contents: write
+env:
+  NOTES: Unofficial native builds for Linux and Windows. You need your own copy of the game; see the README.
 jobs:
   linux:
     # The oldest supported release, so the result runs on more systems.
@@ -20,7 +22,7 @@ jobs:
       - run: |
           cargo build --release --locked
           mkdir thunder-brigade-linux-x86_64
-          cp target/release/thunder-brigade README.md LICENSE packaging/* thunder-brigade-linux-x86_64/
+          cp target/release/thunder-brigade README.md LICENSE packaging/thunder-brigade.{desktop,png} thunder-brigade-linux-x86_64/
           tar czf thunder-brigade-linux-x86_64.tar.gz thunder-brigade-linux-x86_64
       - uses: actions/upload-artifact@v4
         with:
@@ -29,7 +31,37 @@ jobs:
       - if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        # The release may already exist, if it was made on the website.
+        # The release may already exist, if it was made on the website. Both jobs may
+        # also try to make it at once: the slower one fails, then finds it there.
         run: |
-          gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --title "Thunder Brigade $GITHUB_REF_NAME" --notes "Unofficial native Linux build. You need your own copy of the game; see the README."
+          gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --title "Thunder Brigade $GITHUB_REF_NAME" --notes "$NOTES" || { sleep 5; gh release view "$GITHUB_REF_NAME"; }
           gh release upload "$GITHUB_REF_NAME" thunder-brigade-linux-x86_64.tar.gz --clobber
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Puts Microsoft's C library in the program, so players needn't install it.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --release --locked
+      - run: |
+          cargo build --release --locked
+          mkdir thunder-brigade-windows-x86_64
+          cp target/release/thunder-brigade.exe README.md LICENSE thunder-brigade-windows-x86_64/
+          7z a thunder-brigade-windows-x86_64.zip thunder-brigade-windows-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: thunder-brigade-windows-x86_64
+          path: thunder-brigade-windows-x86_64.zip
+      - if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # As in the Linux job.
+        run: |
+          gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --title "Thunder Brigade $GITHUB_REF_NAME" --notes "$NOTES" || { sleep 5; gh release view "$GITHUB_REF_NAME"; }
+          gh release upload "$GITHUB_REF_NAME" thunder-brigade-windows-x86_64.zip --clobber

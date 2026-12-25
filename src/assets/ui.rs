@@ -26,7 +26,8 @@ pub fn sprite(d: &[u8]) -> Result<Vec<Bitmap>, String> {
             if skip + len > h { return Err("sprite column too long".into()); }
             for (r, &p) in run.iter().enumerate() {
                 let (to, from) = (((h - 1 - skip - r) * w + c) * 4, p as usize * 4);
-                rgba[to..to + 3].copy_from_slice(&pal[from..from + 3]);
+                // Colours are stored blue first.
+                for k in 0..3 { rgba[to + k] = pal[from + 2 - k]; }
                 // Alpha is 0..=32; pure black is the original's see-through colour.
                 rgba[to + 3] = if pal[from..from + 3] == [0; 3] { 0 } else { (pal[from + 3] as usize * 8).min(255) as u8 };
             }
@@ -54,14 +55,22 @@ pub struct Frame { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub uv: [f32;
 
 pub struct Atlas { pub size: usize, pub rgba: Vec<u8>, frames: HashMap<String, Vec<Frame>>, pub white: [f32; 2] }
 
+/// Pictures drawn at any size as they are, which would gain nothing from tracing.
+const TRAILS: [(&str, &str, usize); 4] = [("trail", "RailgunShort", 0), ("trail long", "RailgunLong", 0), ("trail near", "RailgunComplex", 0), ("puff", "RailgunComplex", 1)];
+
 impl Atlas {
     /// `s` is how many screen pixels one original pixel covers, rounded up.
-    pub fn load(sprites: &Archive, wrapper: &Archive, s: usize) -> Result<Self, String> {
+    pub fn load(sprites: &Archive, wrapper: &Archive, models: &Archive, s: usize) -> Result<Self, String> {
         let mut all = vec![];
-        for name in sprites.names.keys().filter(|n| !matches!(n.as_str(), "Header Block" | "regen")) {
+        // The trails of shots, which the original keeps as models.
+        for (name, model, material) in TRAILS {
+            all.push((name.to_string(), super::model::frames(models, model, material)?.into_iter().map(|t| Bitmap { x: 0, y: 0, w: t.w, h: t.h, rgba: t.rgba }).collect()));
+        }
+        for name in sprites.names.keys().filter(|n| n.as_str() != "Header Block") {
             all.push((name.clone(), sprite(sprites.named(name)?).map_err(|e| format!("{name}: {e}"))?));
         }
-        for name in ["SmallHudFont", "BigHudFont", "NumHudFont", "ChatFont"] { all.push((name.into(), font(wrapper.named(name)?)?)); }
+        for name in ["SmallHudFont", "BigHudFont", "NumHudFont", "ChatFont", "SmallFont"] { all.push((name.into(), font(wrapper.named(name)?)?)); }
+        for name in ["MapBitmaps", "GameMapZoomIn", "GameMapZoomOut"] { all.push((name.into(), image::frames(wrapper.named(name)?).map_err(|e| format!("{name}: {e}"))?)); }
         Self::build(all, s)
     }
 
@@ -76,7 +85,7 @@ impl Atlas {
     fn build(all: Vec<(String, Vec<Bitmap>)>, s: usize) -> Result<Self, String> {
         // Explosions are blurry and drawn at any size, so they gain nothing.
         let all: Vec<_> = all.into_iter().map(|(n, v)| {
-            let s = if matches!(n.as_str(), "RExplosion" | "building_explosion" | "plasma" | "ground") { 1 } else { s.clamp(1, 6) };
+            let s = if matches!(n.as_str(), "RExplosion" | "building_explosion" | "plasma" | "ground" | "regen" | "trail" | "trail long" | "trail near" | "puff") { 1 } else { s.clamp(1, 6) };
             let v: Vec<Bitmap> = v.iter().enumerate().map(|(i, b)| scale::enlarge(&n, i, b, s)).collect();
             (n, s, v)
         }).collect();
@@ -105,6 +114,11 @@ impl Atlas {
     }
 
     pub fn frames(&self, name: &str) -> &[Frame] { self.frames.get(name).map_or(&[], |f| f) }
+    /// Whether a frame has something to see at a point inside it.
+    pub fn solid(&self, f: &Frame, p: glam::Vec2) -> bool {
+        let at = |k: usize, d: f32| ((f.uv[k] + (f.uv[k + 2] - f.uv[k]) * d) * self.size as f32) as usize;
+        self.rgba.get((at(1, p.y / f.h) * self.size + at(0, p.x / f.w)) * 4 + 3).is_some_and(|&a| a > 127)
+    }
     pub fn width(&self, font: &str, text: &str) -> f32 { let f = self.frames(font); text.bytes().filter_map(|b| f.get(b as usize)).map(|g| g.w).sum() }
 }
 

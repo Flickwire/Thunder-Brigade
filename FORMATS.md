@@ -21,7 +21,7 @@ for the entries that have names.
 The `.dat` files are the same maps unpacked. Most ship zero-filled.
 
 - **Map Info**: `0PAM`, u32, then x0, y0, x1, y1 in cells, then four levels of
-  (first image entry, 1, preview width, preview height).
+  (first image entry, 1, border width, border height).
 - **Entry 1**, tile table: i32 byte size, first row, row count; then per row
   first column, count, and that many entry numbers. Tiles are 64×64 cells. Rows
   may be shorter than the map.
@@ -44,9 +44,11 @@ tile's position. So are the points between cells. `src/terrain.rs` and
 is (height - base) / 2^shift + shade / 2, and the column is its slope towards the
 north-east.
 
-- **Colour images**: at each level a preview, a tables-only JPEG, then 128×128
-  blocks that reuse those tables. Encoded as BGR, with north at the top. These are
-  for the map screen; the ground itself doesn't use them.
+- **Colour images**: at each level a small picture that repeats beyond the map's
+  ends, a tables-only JPEG, then 128×128 blocks that reuse those tables. The first
+  level has a pixel for each cell, and every further one is half the size. Encoded as
+  BGR, with north at the top. These are for the map screens; the ground itself
+  doesn't use them.
 
 Run code: a byte b below 0x80 means b + 1 literals follow. 0x80 to 0xFB repeats
 the next byte b − 126 times. 0xFC to 0xFF repeats it 256, 512, 1024 or 2048 times.
@@ -103,6 +105,29 @@ Speech in `Voiceover` is WAV: PCM or Microsoft ADPCM.
 36-byte header with u32 width and height, position (12, 16), depth and frame count
 (24). From offset 37, 16 bytes a frame: u32 width, height, size, offset. A frame is
 raw BGRA or BGR, a JPEG, or a Photoshop file whose alpha is inverted.
+
+## Films (`Movies/*.avi`)
+
+AVI files, 512×384 at 15 pictures a second. Sound chunks (`01wb`) are PCM in
+`Imagic` and IMA ADPCM in the rest, in blocks of 2048 bytes.
+
+| Edition | Picture codec |
+| --- | --- |
+| ZOOM | Cinepak (`cvid`) |
+| Original CD | Indeo 3 (`IV32`) for `Imagic`, Indeo 5 (`IV50`) for the rest |
+
+- An empty picture chunk repeats the last picture.
+- ZOOM's intro has 44 fewer pictures than the CD's, all missing from the end, so
+  its sound runs on for three seconds over black.
+- **Cinepak**, big-endian: u8 flags, u24 size, u16 width, height, strip count. Each
+  strip: u16 type, size, top, left, bottom, right, then chunks of u16 type, u16
+  size. Types 0x20 to 0x27 fill the two books of 2×2 blocks, and 0x30 to 0x32 pick
+  from them for each 4×4 block. Unless flag 1 is set, a strip starts with the
+  books of the strip before it.
+
+From studying the original program: it opens with `Imagic`, `Bluemoon` and `Intro`,
+unless `DisableIntro` is set. Skipping the first goes straight to the intro.
+`Outro` follows the last campaign mission's debriefing, whatever the setting.
 
 ## Original CD
 

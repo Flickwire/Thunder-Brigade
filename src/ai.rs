@@ -166,14 +166,6 @@ impl World {
         }
     }
 
-    // TEMPORARY
-    pub fn zz_report(&self) -> String {
-        let mut c: BTreeMap<String, usize> = BTreeMap::new();
-        for u in self.units[1..].iter().filter(|u| u.class == Class::Vehicle) { if let Some(p) = self.ai.pilots.get(&u.id) { *c.entry(format!("{}{:?}{}", u.team, p.state, if u.vel.length() < 2.0 { "*" } else { "" })).or_default() += 1; } }
-        let g: Vec<String> = self.ai.groups.iter().enumerate().filter(|(i, _)| self.lives(*i)).map(|(_, g)| { let t = self.ai.tasks[g.team as usize].iter().find(|t| t.id == g.task); format!("{}{}:{}/{:?}", g.team, g.name, t.map_or("-".into(), |t| match &t.job { Job::Plan { step, .. } => format!("{}#{step}", self.mission.orders[t.entry.unwrap()].plan), Job::Patrol(_) => "Patrol".into(), Job::Raid(v) => format!("Raid{}", v.len()), j => format!("{j:?}") }), g.stance) }).collect();
-        format!("parked {} {c:?}{}", self.parked.len(), if self.time as u32 % 120 < 2 { format!("\n      {}", g.join(" ")) } else { String::new() })
-    }
-
     // ---- Wingmen ---------------------------------------------------------------
 
     /// Gives an order to the wingmen in formation, and what the player hears back.

@@ -40,8 +40,9 @@ pub enum Kind {
 pub struct Action { pub trigger: String, pub kind: String, pub param: String, pub voice: String }
 #[derive(Debug, Clone, Default)]
 pub struct Bonus { pub trigger: String, pub rank: String, pub medal: String, pub text: String, pub voice: String }
+/// `location` is a place's name, or its coordinates.
 #[derive(Debug, Clone, Default)]
-pub struct Page { pub text: String, pub voice: String, pub location: String, pub zoom: i32, pub line: String, pub flags: String }
+pub struct Page { pub text: String, pub voice: String, pub location: String, pub zoom: i32 }
 #[derive(Debug, Clone)]
 pub struct Plan { pub team: u8, pub trigger: String, pub plan: String, pub importance: i32, pub group: Option<String>, /// Nobody takes over if the group is lost.
     pub fixed: bool }
@@ -59,7 +60,8 @@ pub struct Scenario {
     pub locations: Vec<(String, Vec2)>, pub paths: HashMap<String, Vec<Vec2>>,
     pub triggers: Vec<Trigger>, pub actions: Vec<Action>, pub plans: HashMap<String, Vec<Condition>>, pub orders: Vec<Plan>,
     pub federations: [Federation; 3], pub bonuses: Vec<Bonus>, pub normal_score: f32,
-    pub description: String, pub briefing: Vec<Page>, pub debriefing: Vec<Page>, pub backdrop: String, pub end_backdrop: String,
+    pub description: String, pub briefing: Vec<Page>, /// Paths that the maps show as a line and as flags.
+    pub line: Vec<Vec2>, pub flags: Vec<Vec2>, pub debriefing: Vec<Page>, pub backdrop: String, pub end_backdrop: String,
 }
 
 fn quoted(s: &str) -> &str { let s = s.trim(); s.strip_prefix('"').map_or(s, |s| s.strip_suffix('"').unwrap_or(s)) }
@@ -76,7 +78,7 @@ impl Section {
     }
 }
 
-fn coords(s: &str) -> Option<Vec2> {
+pub fn coords(s: &str) -> Option<Vec2> {
     let (x, y) = s.split_once(',')?;
     let v = vec2(x.trim().parse().ok()?, y.trim().parse().ok()?);
     v.is_finite().then_some(v)
@@ -101,14 +103,18 @@ pub fn sections(text: &str) -> Vec<Section> {
 }
 
 fn pages(s: Option<&Section>) -> Vec<Page> {
-    let mut out: Vec<Page> = vec![];
+    let (mut out, mut p) = (vec![], Page::default());
     for (k, v) in s.into_iter().flat_map(Section::pairs) {
         let v = v.to_string();
-        // A page starts at its voiceover, or at its text if there is none.
-        if k == "Voiceover" || (k == "Text" && out.last().is_none_or(|p| !p.text.is_empty())) { out.push(Page::default()); }
-        let Some(p) = out.last_mut() else { continue };
-        match k { "Voiceover" => p.voice = v, "Text" => p.text = v, "MapLocation" => p.location = v, "MapZoom" => p.zoom = v.trim().parse().unwrap_or(0), "LinePath" => p.line = v, "FlagsPath" => p.flags = v, _ => {} }
+        // A text ends its page; a second voice before one starts another.
+        if k == "Voiceover" && !p.voice.is_empty() { out.push(std::mem::take(&mut p)); }
+        match k {
+            "Voiceover" => p.voice = v, "MapLocation" | "MapCoords" => p.location = v, "MapZoom" => p.zoom = v.trim().parse().unwrap_or(0),
+            "Text" => { p.text = v; out.push(std::mem::take(&mut p)); }
+            _ => {}
+        }
     }
+    if !p.voice.is_empty() { out.push(p); }
     out
 }
 
@@ -190,6 +196,8 @@ impl Scenario {
                 _ => {}
             }
         }
+        let paths: HashMap<String, Vec<Vec2>> = of("Path").map(|s| (s.name.clone(), s.lines.iter().filter_map(|l| coords(l)).collect())).collect();
+        let shown = |k: &str| find("Briefing").and_then(|s| s.get(k)).and_then(|n| paths.get(n)).cloned().unwrap_or_default();
         let mut actions: Vec<Action> = vec![];
         for (k, v) in of("Action").flat_map(Section::pairs) {
             let v = v.to_string();
@@ -228,7 +236,7 @@ impl Scenario {
             tracks: list("CDTracks"),
             triggers: of("Trigger").map(|s| Trigger { name: s.name.clone(), kind: match s.get("Type").unwrap_or("Disposable") { "Permanent" => Kind::Always, "Dynamic" => Kind::Follows, "DynamicDisposable" => Kind::FollowsOnce, "DynamicRamp" => Kind::Edge, _ => Kind::Once }, conditions: s.calls() }).collect(),
             plans: of("Plan").map(|s| (s.name.clone(), s.calls())).collect(),
-            paths: of("Path").map(|s| (s.name.clone(), s.lines.iter().filter_map(|l| coords(l)).collect())).collect(),
+            line: shown("LinePath"), flags: shown("FlagsPath"), paths,
             normal_score: num(p, "NormalScore").unwrap_or(100.0).max(1.0),
             description: find("Description").map(|s| s.lines.concat()).unwrap_or_default(),
             briefing: pages(find("Briefing")), debriefing: pages(find("Debriefing")),
@@ -243,7 +251,7 @@ impl Scenario {
 mod tests {
     use super::*;
     // Written for this test; not taken from the game.
-    const TEXT: &str = "#Description\r\n\"Test \"\r\n\"mission\"\r\n#Briefing\r\nBackgroundImage=Rock\r\nVoiceover=\"a.wav\"\r\nMapLocation=Start\r\nText=\"One \"\r\n     \"page\"\r\nVoiceover=\"b.wav\"\r\nText=\"Two\"\r\n#Map\r\nTerrain=\"rock.dat\"\r\nSky=\"rock.sky\"\r\nFadeColor=1,2,3\r\nCDTracks=4,5\r\n#Location Start\r\n100,-200\r\n#Player\r\nLocation=Start\r\nDir=90\r\nTank=UTB\r\nFederation=0\r\n#Wingmen\r\nTank=UTH\r\nName=\"A\"\r\n#Action\r\nTrigger=Won\r\nAction=Win\r\nVoiceover=\"w.wav\"\r\n#Trigger Won\r\nType=Dynamic\r\nNotIntact(Foe*,1)\r\nOr()\r\nIsPassed(9)\r\n// note\r\n#Federation 1\r\nRegenerateTanks=1\r\nInstallationRegenTime=-1\r\n#TOC\r\nPatrol=5\r\nTrigger=Default\r\nPlan=Go\r\nImportance=10\r\nFixedGroup=Foe1\r\n#Installation Gun\r\nCoords=5,6\r\nType=MTurret\r\nTarget=1\r\nInactive=1\r\n#VehicleGroup Foe1\r\nCoords=7,8\r\nTankType=MTB\r\nNumber=2\r\nTruckType=Jeep\r\n#Plan Go\r\nFlyTo(Start)\r\nWait()\r\n#Path P\r\n1,2\r\n3,4\r\n";
+    const TEXT: &str = "#Description\r\n\"Test \"\r\n\"mission\"\r\n#Briefing\r\nBackgroundImage=Rock\r\nLinePath=P\r\nMapLocation=Start\r\nMapZoom=-1\r\nVoiceover=\"a.wav\"\r\nText=\"One \"\r\n     \"page\"\r\nMapCoords=5,6\r\nVoiceover=\"b.wav\"\r\nText=\"Two\"\r\n#Map\r\nTerrain=\"rock.dat\"\r\nSky=\"rock.sky\"\r\nFadeColor=1,2,3\r\nCDTracks=4,5\r\n#Location Start\r\n100,-200\r\n#Player\r\nLocation=Start\r\nDir=90\r\nTank=UTB\r\nFederation=0\r\n#Wingmen\r\nTank=UTH\r\nName=\"A\"\r\n#Action\r\nTrigger=Won\r\nAction=Win\r\nVoiceover=\"w.wav\"\r\n#Trigger Won\r\nType=Dynamic\r\nNotIntact(Foe*,1)\r\nOr()\r\nIsPassed(9)\r\n// note\r\n#Federation 1\r\nRegenerateTanks=1\r\nInstallationRegenTime=-1\r\n#TOC\r\nPatrol=5\r\nTrigger=Default\r\nPlan=Go\r\nImportance=10\r\nFixedGroup=Foe1\r\n#Installation Gun\r\nCoords=5,6\r\nType=MTurret\r\nTarget=1\r\nInactive=1\r\n#VehicleGroup Foe1\r\nCoords=7,8\r\nTankType=MTB\r\nNumber=2\r\nTruckType=Jeep\r\n#Plan Go\r\nFlyTo(Start)\r\nWait()\r\n#Path P\r\n1,2\r\n3,4\r\n";
     #[test]
     fn parses_a_mission() {
         let s = Scenario::parse(TEXT.as_bytes()).unwrap();
@@ -255,7 +263,9 @@ mod tests {
         assert_eq!(s.triggers[0].conditions.iter().map(|c| c.call.as_str()).collect::<Vec<_>>(), ["NotIntact", "Or", "IsPassed"]);
         assert_eq!(s.triggers[0].kind, Kind::Follows);
         assert_eq!(s.actions, [Action { trigger: "Won".into(), kind: "Win".into(), param: "".into(), voice: "w.wav".into() }]);
-        assert_eq!(s.briefing.iter().map(|p| (p.text.as_str(), p.voice.as_str(), p.location.as_str())).collect::<Vec<_>>(), [("One page", "a.wav", "Start"), ("Two", "b.wav", "")]);
+        assert_eq!(s.briefing.iter().map(|p| (p.text.as_str(), p.voice.as_str(), p.location.as_str())).collect::<Vec<_>>(), [("One page", "a.wav", "Start"), ("Two", "b.wav", "5,6")]);
+        assert_eq!(s.briefing.iter().map(|p| p.zoom).collect::<Vec<_>>(), [-1, 0]);
+        assert_eq!((s.line.len(), s.flags.len()), (2, 0));
         assert_eq!((s.orders[0].plan.as_str(), s.orders[0].team, s.orders[0].group.as_deref()), ("Go", 1, Some("Foe1")));
         assert_eq!((s.plans["Go"].len(), s.plans["Go"][1].args.len(), s.paths["P"].len()), (2, 0, 2));
         assert!(s.federations[1].regen_tanks && s.federations[1].regen_buildings.is_none() && s.federations[1].tendencies.patrol == 5);
