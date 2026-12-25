@@ -243,7 +243,7 @@ fn play(args: &[String]) -> Res<()> {
         let end = battle(&mut sh, &src, &sound, &mut options, sortie, &[])?;
         let single = mission.starts_with("single") && !(mission.ends_with("instant action") && options.scenario != mission);
         at = match (end, kind) {
-            (End::Quit, _) => return Ok(()),
+            (End::Quit(win), kind) => { if keep_win(&mut career, kind, win) { career.save()?; } return Ok(()) }
             (End::Load(pilot, battle), kind) => {
                 if let Some(p) = pilot { career = p; career.save()?; }
                 if let Some(r) = battle { next = Some(Sortie { mission: r.battle.mission.clone(), kind: r.battle.campaign.map_or(Kind::Single, Kind::Campaign), difficulty: r.battle.difficulty, career: career.clone(), resume: Some(r) }); }
@@ -264,7 +264,16 @@ fn play(args: &[String]) -> Res<()> {
 }
 
 /// How a battle was left: for a save to go on with, or with a win and its awards.
-enum End { Quit, Left, Load(Option<Career>, Option<Resume>), Won(Score, Vec<Bonus>) }
+/// Quitting the program may come with a win too.
+enum End { Quit(Option<(Score, Vec<Bonus>)>), Left, Load(Option<Career>, Option<Resume>), Won(Score, Vec<Bonus>) }
+
+/// Records a campaign mission won before the program was closed, with no button
+/// of its report pressed. True if the record changed.
+fn keep_win(career: &mut Career, kind: Kind, win: Option<(Score, Vec<Bonus>)>) -> bool {
+    let (Kind::Campaign(i), Some((score, awards))) = (kind, win) else { return false };
+    career.won(i, &score, &awards);
+    true
+}
 
 /// Whether an event queued during loading still applies: presses don't.
 fn keep_queued(e: &Sdl) -> bool {
@@ -339,7 +348,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
             let taken = !helm.open() && !offline && map.event(e, &sh.window);
             helm.event(e, &sh.window, taken || map.open);
             match e {
-                Sdl::Quit { .. } => return Ok(End::Quit),
+                Sdl::Quit { .. } => return Ok(End::Quit((world.outcome == Outcome::Won).then(|| (helm.score(&world), helm::prizes(&world))))),
                 Sdl::GamepadAdded { which, .. } if sh.pad.is_none() => {
                     sh.pad = sh.pads.open(*which).ok();
                     if let Some(p) = &sh.pad { eprintln!("Controller: {}{}", p.name().unwrap_or_default(), if steam_handle(p) != 0 { " (through Steam Input)" } else { "" }); }
@@ -496,11 +505,11 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
                 sound.mixer.lock().unwrap().mix(&mut b);
                 s.write_all(&b.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
             }
-            if frame >= frames { return Ok(End::Quit); }
+            if frame >= frames { return Ok(End::Quit(None)); }
         }
         if let Some(f) = value("--shot") && frame >= frames {
             fs::write(f, r.capture(size)).map_err(|e| e.to_string())?;
-            return Ok(End::Quit);
+            return Ok(End::Quit(None));
         }
         sh.window.gl_swap_window();
     }
@@ -564,5 +573,14 @@ mod tests {
     fn queued_presses_are_dropped_but_quit_and_window_kept() {
         assert!(keep_queued(&Sdl::Quit { timestamp: 0 }));
         assert!(keep_queued(&Sdl::Window { timestamp: 0, window_id: 1, win_event: WindowEvent::FocusLost }));
+    }
+    #[test]
+    fn a_win_is_kept_when_the_program_is_closed() {
+        let mut c = Career::new("Ann");
+        let win = || Some((Score { total: 60.0, ..Default::default() }, vec![]));
+        assert!(!keep_win(&mut c, Kind::Single, win()) && !keep_win(&mut c, Kind::Campaign(0), None));
+        assert_eq!(c, Career::new("Ann"));
+        assert!(keep_win(&mut c, Kind::Campaign(0), win()));
+        assert_eq!((c.done, c.ratings.as_slice()), (1, &[60.0][..]));
     }
 }
