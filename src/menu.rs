@@ -300,7 +300,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
         r.draw(size, &cam, &Scene { fog: Vec3::ZERO, fade: (1e6, 2e6), light: 0.4, time: 0.0, beam: false, studio: true, lamps: vec![] }, None, &items, &Layers { fx: behind.as_ref().unwrap_or(&none), glass: &none, hud: front })?;
         // The map, and the edge of its frame.
         if let (Some((page, edge)), At::Read(p)) = (&over, &mut at) && let Some(m) = p.brief.as_mut().and_then(|b| b.map.as_mut()) {
-            m.draw(&r, &mut chart, a, size, MAP, laid, *page, dt)?;
+            m.draw(&r, &mut chart, a, size, MAP, laid, *page, dt, desk.options.access.colors)?;
             r.over(size, edge, [0, 0, size.0 as i32, size.1 as i32]);
         }
         frame += 1;
