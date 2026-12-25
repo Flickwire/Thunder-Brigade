@@ -75,15 +75,15 @@ pub struct Training {
     /// How long the player has been reversing and strafing, in ticks.
     back: u32, side: u32,
     weapon: Option<usize>,
-    /// Whether the map is open; `None` while the game has no map view.
-    map: Option<bool>, map_closed: bool,
+    /// Whether the map is open, and has been closed since the test began.
+    map: bool, map_closed: bool,
     /// The last step is done, so the battle is too.
     pub over: bool,
 }
 
 impl Training {
     pub fn new(steps: Vec<Step>, w: &mut World) -> Self {
-        let mut t = Self { steps, at: 0, tests: vec![], passed: false, back: 0, side: 0, weapon: None, map: None, map_closed: false, over: false };
+        let mut t = Self { steps, at: 0, tests: vec![], passed: false, back: 0, side: 0, weapon: None, map: false, map_closed: false, over: false };
         // There is nothing to win here, not even by destroying everything.
         w.rules.goals = false;
         t.open(w);
@@ -142,18 +142,14 @@ impl Training {
         if self.steps[self.at].wait && self.passed { self.next(w, ev); }
     }
 
-    /// The map view calls this every frame, with whether it is open.
+    /// Call every frame with whether the map is open.
     pub fn map(&mut self, open: bool) {
-        self.map_closed |= self.map == Some(true) && !open;
-        self.map = Some(open);
+        self.map_closed |= self.map && !open;
+        self.map = open;
     }
-    /// UNTIL THERE IS A MAP VIEW: an exercise with it can't be done, so the
-    /// player may move on from it. Ends by itself once `map` is being called.
-    fn needs_missing_map(&self) -> bool { self.map.is_none() && self.tests.contains(&Test::MapClosed) }
 
     /// The player asks for the next step, which exercises don't allow.
-    pub fn enter(&mut self, w: &mut World, ev: &mut Vec<Event>) { if self.takes_enter() { self.next(w, ev); } }
-    fn takes_enter(&self) -> bool { !self.steps[self.at].wait || self.needs_missing_map() }
+    pub fn enter(&mut self, w: &mut World, ev: &mut Vec<Event>) { if !self.steps[self.at].wait { self.next(w, ev); } }
 
     pub fn next(&mut self, w: &mut World, ev: &mut Vec<Event>) {
         ev.push(Event::Sound("WrapperMenuSelect", w.player().pos));
@@ -168,14 +164,15 @@ impl Training {
         let s = &self.steps[self.at];
         let mut out: Vec<_> = s.text.iter().map(|t| (t.as_str(), false)).collect();
         if s.wait && let Some(l) = out.last_mut() { l.1 = true; }
-        if self.takes_enter() { out.push((if self.at + 1 == self.steps.len() { "  Press ENTER to finish" } else { "  Press ENTER to continue" }, true)); }
+        if !s.wait { out.push((if self.at + 1 == self.steps.len() { "  Press ENTER to finish" } else { "  Press ENTER to continue" }, true)); }
         out
     }
 
     /// The player's own controls, where they aren't the ones the lesson names.
     /// Not in the original; the labels are those of its Joystick Options.
     pub fn controls(&self, pad: bool) -> String {
-        let test = self.steps[self.at].todo.iter().find_map(|d| match d { Do::Wait(t) => Some(*t), Do::Set(Switch::Checkpoint, true) => Some(Test::Checkpoint), _ => None });
+        let s = &self.steps[self.at];
+        let test = s.todo.iter().find_map(|d| match d { Do::Wait(t) => Some(*t), Do::Set(Switch::Checkpoint, true) => Some(Test::Checkpoint), _ => None });
         let (keys, buttons) = match test {
             Some(Test::Checkpoint) => ("Thrust: W", "Thrust: left stick    Turn: right stick"),
             Some(Test::Sensors(_)) => ("", "Toggle sensors: X"),
@@ -183,12 +180,12 @@ impl Training {
             Some(Test::Destroyed) => ("Fire: LEFT mouse button", "Fire: RT    Select weapon: LB / RB"),
             Some(Test::Reversing) => ("Reverse thrust: S", "Reverse thrust: left stick back"),
             Some(Test::Strafing) => ("Strafe: A / D, SPACE / CTRL", "Strafe: left stick, A / B"),
-            Some(Test::MapClosed) => ("", ""), // the map view's button goes here
+            Some(Test::MapClosed) => ("", "Toggle Map: left stick click"),
             // Only until ESC opens the original's menu.
             None if self.at == 0 => ("Exit: ESC, then ESC again", "Exit: Menu, then B"),
             None => ("", ""),
         };
-        let enter = if pad && self.takes_enter() { "ENTER: D-pad right" } else { "" };
+        let enter = if pad && !s.wait { "ENTER: D-pad right" } else { "" };
         [if pad { buttons } else { keys }, enter].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("    ")
     }
 }
@@ -246,7 +243,7 @@ mod tests {
         t.enter(&mut w, &mut vec![]);
         w.units[0].yaw = std::f32::consts::PI; // towards the tank
         let ev = run(&mut w, &mut t, 0.5, Intent { fire: true, ..REST });
-        assert!(ev.contains(&Event::Fired(RAIL)) && w.target.is_some() && w.active_sensors && !w.rules.map);
+        assert!(ev.iter().any(|e| matches!(e, Event::Fired(_, RAIL))) && w.target.is_some() && w.active_sensors && !w.rules.map);
     }
 
     #[test]
@@ -318,18 +315,8 @@ mod tests {
 
     #[test]
     fn the_map_must_be_opened_and_closed() {
-        let script = "#!map=1, wait_map_to_normal_switch\na\n#\nb";
-        let (mut w, mut t) = start(script);
+        let (mut w, mut t) = start("#!map=1, wait_map_to_normal_switch\na\n#\nb");
         for (open, want) in [(false, 0), (true, 0), (false, 1)] { t.map(open); assert_eq!(done(&run(&mut w, &mut t, 0.1, REST)), want); }
-        assert_eq!(t.at, 1);
-        // With a map, Enter doesn't skip it; without one it has to.
-        let (mut w, mut t) = start(script);
-        t.map(false);
-        t.enter(&mut w, &mut vec![]);
-        assert_eq!((t.at, t.panel().len()), (0, 1));
-        let (mut w, mut t) = start(script);
-        assert_eq!(t.panel()[1], ("  Press ENTER to continue", true));
-        t.enter(&mut w, &mut vec![]);
         assert_eq!(t.at, 1);
     }
 

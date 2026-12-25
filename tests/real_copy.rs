@@ -1,7 +1,7 @@
 //! Checks against a real copy. Skipped unless these point at one:
 //! THUNDER_BRIGADE_GAME (installed folder) and THUNDER_BRIGADE_SETUP (ZOOM installer).
 use thunder_brigade::{
-    assets::{audio, cach::Archive, image, inno, model::Model, planet::Planet, scenario::Scenario, source::Source},
+    assets::{audio, cach::Archive, film::Film, image, inno, model::Model, planet::Planet, scenario::Scenario, source::Source},
     input::Intent, shape::Stock, sim::{Class, DT, Event, Outcome, Standing, World, forward, right}, terrain::Terrain, training::{self, Training},
 };
 use glam::{Vec2, vec2};
@@ -24,6 +24,33 @@ fn everything_decodes() {
     for n in m.names.keys() { audio::effect(m.named(n).unwrap()).unwrap_or_else(|e| panic!("{n}: {e}")); }
     let m = a("wrapper.dat");
     for n in m.names.keys().filter(|n| !n.starts_with("HyperText") && !n.ends_with("Font") && *n != "LaserDot") { image::frames(m.named(n).unwrap()).unwrap_or_else(|e| panic!("{n}: {e}")); }
+}
+
+/// All four films must play to the end. The CD's use a codec we don't have, and
+/// a copy may have none at all.
+#[test]
+fn films_decode() {
+    let Some(s) = game() else { return };
+    for f in s.list().map(|f| f.0).filter(|f| f.ends_with(".avi")) {
+        let d = s.read(f).unwrap();
+        // Losing the end is noticed, rather than played up to.
+        assert!(Film::open(d[..d.len() - 1000].to_vec()).is_err(), "{f}");
+        let mut film = match Film::open(d) { Err(e) if e.contains("codec") => continue, r => r.unwrap_or_else(|e| panic!("{f}: {e}")) };
+        assert_eq!((film.w, film.h, film.fps), (512, 384, 15.0), "{f}");
+        let sound = film.sound.as_ref().unwrap_or_else(|| panic!("{f} is silent"));
+        let (pictures, heard) = (film.len() as f32 / film.fps, (sound.samples.len() / sound.channels) as f32 / sound.rate as f32);
+        assert!(heard > pictures - 0.1 && heard < pictures + 3.0, "{f}: {pictures}s of pictures, {heard}s of sound");
+        // A wrong turn in decoding sound soon drifts to one side.
+        let mean = sound.samples.iter().map(|&v| v as f64).sum::<f64>() / sound.samples.len() as f64;
+        assert!(mean.abs() < 200.0 && sound.samples.iter().any(|v| v.abs() > 8000), "{f}: {mean}");
+        let mut changes = 0;
+        let mut last = vec![];
+        for i in 0..film.len() {
+            let px = film.frame(i).unwrap_or_else(|e| panic!("{f}, picture {i}: {e}"));
+            if px != last { changes += 1; last = px.to_vec(); }
+        }
+        assert!(changes > film.len() / 2, "{f}: only {changes} of {} pictures differ", film.len());
+    }
 }
 
 #[test]
@@ -65,6 +92,9 @@ fn gauges_match_the_original_sprites() {
 fn every_mission_runs() {
     let Some(s) = game() else { return };
     let list: Vec<String> = s.list().map(|f| f.0.to_string()).filter(|f| f.ends_with(".sce")).collect();
+    // One mission can be picked out, and its progress shown.
+    let only = std::env::var("THUNDER_BRIGADE_ONLY").unwrap_or_default();
+    let list: Vec<String> = list.into_iter().filter(|f| f.contains(&only)).collect();
     let verbose = std::env::var_os("THUNDER_BRIGADE_VERBOSE").is_some();
     let models = &Archive::parse(s.read("3dmodels.dat").unwrap()).unwrap();
     std::thread::scope(|t| for part in list.chunks(list.len().div_ceil(2)) { let s = &s; t.spawn(move || for f in part {

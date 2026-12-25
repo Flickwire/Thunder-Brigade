@@ -42,7 +42,7 @@ impl Pen<'_> {
     /// `align` 0 is left, 0.5 centre, 1 right.
     pub fn aligned(&mut self, font: &str, x: f32, y: f32, align: f32, t: &str, c: Vec4) { let w = self.a.width(font, t); self.text(font, x - w * align, y, t, c); }
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Vec4) { self.b.rect((x + self.dx) * self.s, (y + self.dy) * self.s, w * self.s, h * self.s, c); }
-    fn quad(&mut self, p: [Vec2; 4], c: Vec4) { let (s, d) = (self.s, vec2(self.dx, self.dy)); self.b.quad(p.map(|v| ((v + d) * s).extend(0.0)), c); }
+    pub fn quad(&mut self, p: [Vec2; 4], c: Vec4) { let (s, d) = (self.s, vec2(self.dx, self.dy)); self.b.quad(p.map(|v| ((v + d) * s).extend(0.0)), c); }
     fn line(&mut self, a: Vec2, b: Vec2, w: f32, c: Vec4) { let n = (b - a).perp().normalize_or_zero() * w / 2.0; self.quad([a + n, b + n, b - n, a - n], c); }
 }
 
@@ -52,24 +52,30 @@ pub fn title(kind: &str) -> String {
         "UTS1" => "SF 60 Pike", "UTS1+" => "SF 69 Pike 2", "UTS2" => "SF 42 Sting", "MTS" => "Strifer", "TTS" => "SMV Scout", "TTS+" => "SMV Scout XR",
         "UTB" => "BCC 110 Talon", "UTB+" => "BCC 120 Claws", "MTB" => "Charon", "TTB1" => "MAV Sentinel", "TTB2" => "MAV Centurion",
         "UTH" => "HF 200 Fangs", "MTH1" => "Throttler Mk I", "MTH1+" => "Throttler Mk II", "MTH2" => "Warden", "TTH" => "HMV Chieftain", "TTH+" => "HMV Chieftain XP",
-        "UTD" => "D3 Shredder", "MTD" => "Annihilator", "TTD" => "MDP Torch", _ => "",
+        "UTD" => "D3 Shredder", "MTD" => "Annihilator", "TTD" => "MDP Torch",
+        "Truck" => "Grav Truck", "Jeep" => "Grav Jeep", "Transport" => "Civil Transport", "Freighter" => "Grav Freighter", "Cruiser" => "Hover Cruiser", "Coupe" => "Heli Coupe",
+        "MEmperorBase" => "Emperor Base", _ => "",
     };
     if !tank.is_empty() { return tank.into(); }
     let side = match kind.as_bytes().first() { Some(b'U') => "US", Some(b'M') => "Halon", Some(b'T') => "Earth", _ => "" };
     let thing = match kind.get(1..).unwrap_or("") {
         "Turret" => "Weapons Bunker", "Sensor" => "Sensor Tower", "Launcher" => "Missile Launcher", "Depot" => "Tank Depot",
-        "Spaceship" => "Space Transport", "Command" => "Command Center", "Village" => return "Village".into(), _ => return kind.into(),
+        "Spaceship" => "Space Transport", "Command" => "Command Center", "Village" => "Village",
+        "Industrial" => "Processing Center", "SpaceDef" => "Space Defense", "Production" => "Production Site", _ => return kind.into(),
     };
     format!("{side} {thing}")
 }
 
 pub struct View<'a> { pub world: &'a World, pub cam: &'a Camera, pub size: (u32, u32), pub paused: bool, pub briefing: Option<&'a str>, pub primary: Option<&'a str>, pub secondary: Option<&'a str>, pub pad: bool, pub hint: Option<&'a str>,
+    /// The map covers the instruments, but not the messages.
+    pub map: bool,
     /// Damage reports, newest last, and the mission's own colours if any.
     pub alerts: &'a [(String, f32)], pub tint: Option<[u8; 3]>, pub alert_tint: Option<[u8; 3]>,
     pub lesson: Option<&'a Training> }
 
-/// Returns the see-through layer and the solid one.
-pub fn draw(a: &Atlas, v: &View) -> (Batch, Batch) {
+/// Returns the see-through layer and the solid one, and where a line fits below
+/// what is at the top.
+pub fn draw(a: &Atlas, v: &View) -> (Batch, Batch, f32) {
     let (w, p) = (v.world, v.world.player());
     let s = v.size.1 as f32 / 480.0;
     let wide = v.size.0 as f32 / s;
@@ -158,6 +164,8 @@ pub fn draw(a: &Atlas, v: &View) -> (Batch, Batch) {
     d.frame("stat_tag", 0, Vec2::ZERO, ink);
     status(&mut d, p);
 
+    if v.map { (d.b, d.glass) = (Batch::new(a.white), Batch::new(a.white)); }
+
     // Messages, in the original's three places.
     d.dx = 0.0;
     let mut top = 0.0;
@@ -204,9 +212,9 @@ pub fn draw(a: &Atlas, v: &View) -> (Batch, Batch) {
         d.rect(0.0, 0.0, wide, 480.0, vec4(0.0, 0.02, 0.06, 0.7));
         d.aligned("BigHudFont", wide / 2.0, 90.0, 0.5, "Game paused", AMBER);
         let help: &[(&str, &str)] = if v.pad {
-            &[("Left stick", "Thrust and strafe"), ("Right stick", "Aim"), ("RT", "Fire"), ("LT", "Precise aim"), ("LB / RB", "Select weapon"), ("A / B", "Hover up / down"), ("Y", "Next target"), ("X", "Sensors on / off"), ("D-pad", "Wingman commands"), ("Right stick click", "Change view"), ("Menu", "Resume"), ("View", "Restart"), ("B", "Leave mission")]
+            &[("Left stick", "Thrust and strafe"), ("Right stick", "Aim"), ("RT", "Fire"), ("LT", "Precise aim"), ("LB / RB", "Select weapon"), ("A / B", "Hover up / down"), ("Y", "Next target"), ("X", "Sensors on / off"), ("D-pad", "Wingman commands"), ("Right stick click", "Change view"), ("Left stick click", "Map"), ("Menu", "Resume"), ("View", "Restart"), ("B", "Leave mission")]
         } else {
-            &[("W A S D", "Thrust and strafe"), ("Mouse or arrows", "Aim"), ("Left button", "Fire"), ("Right button", "Precise aim"), ("Q / E or 1 to 6", "Select weapon"), ("Space / Ctrl", "Hover up / down"), ("T", "Next target"), ("Tab", "Sensors on / off"), ("F5 to F8", "Wingman commands"), ("I", "Change view"), ("P", "Resume"), ("R", "Restart"), ("Esc", "Leave mission")]
+            &[("W A S D", "Thrust and strafe"), ("Mouse or arrows", "Aim"), ("Left button", "Fire"), ("Right button", "Precise aim"), ("Q / E or 1 to 6", "Select weapon"), ("Space / Ctrl", "Hover up / down"), ("T", "Next target"), ("Tab", "Sensors on / off"), ("F5 to F8", "Wingman commands"), ("I", "Change view"), ("M", "Map"), ("P", "Resume"), ("R", "Restart"), ("Esc", "Leave mission")]
         };
         // Lessons can't be restarted, and have no wingmen.
         for (i, (k, t)) in help.iter().filter(|h| v.lesson.is_none() || !matches!(h.1, "Restart" | "Wingman commands")).enumerate() {
@@ -215,7 +223,7 @@ pub fn draw(a: &Atlas, v: &View) -> (Batch, Batch) {
             d.text("BigHudFont", wide / 2.0 + 12.0, y, t, Vec4::ONE);
         }
     }
-    (d.glass, d.b)
+    (d.glass, d.b, if top > 0.0 { top + 4.0 } else { 10.0 })
 }
 
 /// The plan of the tank: see-through where all is well, green to red as armour

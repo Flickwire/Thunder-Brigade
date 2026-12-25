@@ -1,7 +1,7 @@
 //! Menus, briefings and campaign progress, drawn with the original's art.
 use crate::{Shell, hud::{Pen, wrap}, mixer::Audio, render::{Batch, Camera, Renderer, Scene, Layers}};
 use glam::{Mat4, Vec2, Vec3, Vec4, vec2, vec4};
-use thunder_brigade::{assets::{cach::Archive, scenario::{Page, Scenario}, source::Source, ui::Atlas}, input::{PadState, read_pad}, sim::{DIFFICULTIES, Score, Standing}};
+use thunder_brigade::{assets::{cach::Archive, scenario::{Page, Scenario}, source::Source, ui::Atlas}, input::PadState, sim::{DIFFICULTIES, Score, Standing}};
 use sdl3::{event::{Event as Sdl, WindowEvent}, keyboard::Keycode, mouse::MouseButton};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf, time::Instant};
@@ -42,12 +42,13 @@ impl Career {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind { Single, Campaign(usize) }
-pub enum Choice { Play { mission: String, kind: Kind, difficulty: usize }, Quit }
+pub enum Choice { Play { mission: String, kind: Kind, difficulty: usize }, Ended, Quit }
 
 enum At { Main(usize), List { campaign: bool, pick: usize }, Pages { title: String, art: String, pages: Vec<Page>, page: usize, next: Option<(String, Kind)> } }
 
 /// What to open the menus on.
-pub enum Start { Main, List(bool), Debrief { title: String, art: String, pages: Vec<Page> } }
+pub enum Start { Main, List(bool), Debrief { title: String, art: String, pages: Vec<Page>, /// After the campaign's final mission.
+    last: bool } }
 
 #[derive(Default)]
 struct Nav { x: i32, y: i32, ok: bool, back: bool, mouse: Option<Vec2>, click: bool, wheel: i32 }
@@ -77,16 +78,19 @@ pub fn briefing(src: &Source, mission: &str) -> Result<(Scenario, Vec<Page>), St
     Ok((s, pages))
 }
 
+pub fn campaign(src: &Source) -> Vec<String> { src.read("campaign.ini").map(|d| String::from_utf8_lossy(&d).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).map(|l| format!("campaign scenarios/{}", l.to_ascii_lowercase())).collect()).unwrap_or_default() }
+
 pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, career: &mut Career, start: Start) -> Result<Choice, String> {
     let _gl = sh.context()?;
     let mut r = Renderer::new(sh.gl())?;
     let high = |sh: &Shell| sh.window.size_in_pixels().1.div_ceil(480) as usize;
-    let campaign: Vec<String> = src.read("campaign.ini").map(|d| String::from_utf8_lossy(&d).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).map(|l| format!("campaign scenarios/{}", l.to_ascii_lowercase())).collect()).unwrap_or_default();
+    let campaign = campaign(src);
+    let last = matches!(start, Start::Debrief { last: true, .. });
     let single: Vec<String> = crate::missions(src).into_iter().filter(|m| m.starts_with("single player")).collect();
     let mut at = match start {
         Start::Main => At::Main(0),
         Start::List(c) => At::List { campaign: c, pick: if c { career.done.min(campaign.len().saturating_sub(1)) } else { 0 } },
-        Start::Debrief { title, art, pages } => At::Pages { title, art, pages, page: 0, next: None },
+        Start::Debrief { title, art, pages, .. } => At::Pages { title, art, pages, page: 0, next: None },
     };
     sound.engine(None);
     sound.pause(false);
@@ -94,7 +98,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
     sh.sdl.mouse().set_relative_mouse_mode(&sh.window, false);
     let mut loaded = (String::new(), 0);
     let mut atlas: Option<Atlas> = None;
-    let mut was = sh.pad.as_ref().map(read_pad).unwrap_or_default();
+    let mut was = sh.read_pad().unwrap_or_default();
     let (mut stick, mut said, mut pad_used, mut frame, mut held) = (0, None::<usize>, false, 0, Instant::now());
     loop {
         // One backdrop at a time keeps the picture memory small.
@@ -134,8 +138,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
                 _ => {}
             }
         }
-        if let Some(p) = &sh.pad {
-            let now = read_pad(p);
+        if let Some(now) = sh.read_pad() {
             if now != PadState::default() { pad_used = true; }
             let edge = |i: usize| (now.dpad[i] && !was.dpad[i]) as i32;
             nav.y += edge(2) - edge(0);
@@ -250,11 +253,11 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
         let cam = Camera { eye: Vec3::ZERO, view: Mat4::IDENTITY, proj: Mat4::IDENTITY };
         let done = d.b;
         let none = Batch::new(a.white);
-        r.draw(size, &cam, &Scene { fog: Vec3::ZERO, fade: (0.0, 1.0), light: 1.0, time: 0.0 }, None, &[], &Layers { shadows: &none, fx: &none, glass: &none, hud: &done })?;
+        r.draw(size, &cam, &Scene { fog: Vec3::ZERO, fade: (0.0, 1.0), light: 1.0, time: 0.0, beam: false, lamps: vec![] }, None, &[], &Layers { fx: &none, glass: &none, hud: &done })?;
         frame += 1;
         if let Some(f) = &sh.shot && frame >= 3 { fs::write(f, r.capture(size)).map_err(|e| e.to_string())?; return Ok(Choice::Quit); }
         sh.window.gl_swap_window();
-        if let Some(n) = go { at = n; said = None; }
+        if let Some(n) = go { if last && !nav.back { return Ok(Choice::Ended); } at = n; said = None; }
     }
 }
 

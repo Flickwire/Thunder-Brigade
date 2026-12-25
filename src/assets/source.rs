@@ -34,7 +34,9 @@ impl Source {
         let mut entries = BTreeMap::new();
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
-            for e in fs::read_dir(&dir)? {
+            // Whoever pointed at a whole drive can't read all of it.
+            let list = match fs::read_dir(&dir) { Err(_) if dir != root => continue, l => l? };
+            for e in list {
                 let e = e?;
                 let ty = e.file_type()?; // does not follow links, so we stay in root
                 if ty.is_dir() {
@@ -103,6 +105,12 @@ impl Source {
         Ok(out)
     }
 
+    /// Where the game itself is, which can be a folder further in than the one given.
+    pub fn game_folder(&self) -> Option<PathBuf> {
+        self.entries.iter().filter(|(k, _)| k.rsplit('/').next() == Some("3dmodels.dat")).min_by_key(|(k, _)| k.len())
+            .and_then(|(_, e)| match &e.loc { Loc::Path(p) => p.parent().map(Path::to_path_buf), Loc::Extent { .. } => None })
+    }
+
     pub fn list(&self) -> impl Iterator<Item = (&str, u64)> { self.entries.iter().map(|(k, e)| (k.as_str(), e.size)) }
 
     pub fn read(&self, path: &str) -> io::Result<Vec<u8>> {
@@ -161,6 +169,17 @@ pub mod tests {
             assert_eq!(s.read("DATA\\Level.raw").unwrap(), payload);
             fs::remove_file(p).unwrap();
         }
+    }
+    #[test]
+    fn finds_the_game_inside_a_folder() {
+        let top = std::env::temp_dir().join(format!("thunder-brigade-{}-top", std::process::id()));
+        let game = top.join("GOG Games").join("Thunder Brigade");
+        fs::create_dir_all(game.join("Planets")).unwrap();
+        fs::write(game.join("3dModels.DAT"), b"x").unwrap();
+        fs::write(game.join("Planets").join("A.lcs"), b"y").unwrap();
+        assert_eq!(Source::open(&top).unwrap().game_folder(), Some(game.clone()));
+        assert_eq!(Source::open(&game).unwrap().read("planets\\a.LCS").unwrap(), b"y");
+        fs::remove_dir_all(top).unwrap();
     }
     #[test]
     fn corrupt_images_error_instead_of_panicking() {

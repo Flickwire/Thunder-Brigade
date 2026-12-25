@@ -18,8 +18,68 @@ pub struct Planet {
     pub looks: HashMap<u8, Look>,
     /// Light and dark patches: 0 to 252, and 128 is even.
     pub shade: Vec<u8>,
-    /// The picture for the map screen, RGB per cell.
-    pub color: Vec<u8>,
+    pub picture: Picture,
+}
+
+/// The picture for the map screens: RGB, row by row from the south-west corner.
+pub struct Picture {
+    /// Size and south-west corner in cells.
+    pub w: usize,
+    pub h: usize,
+    pub origin: (i32, i32),
+    /// The first has a pixel for every cell; each of the others is half as large.
+    pub levels: Vec<Vec<u8>>,
+    /// A small picture that repeats all around, at the same levels, and its size.
+    pub edge: Vec<Vec<u8>>,
+    pub tile: (usize, usize),
+}
+
+/// The numbers of `Map Info`: from 2 on, the west, south, east and north ends in
+/// cells; from 6 on, four for each level of the picture.
+fn info(a: &Archive) -> Result<Vec<i32>, String> {
+    let d = a.named("Map Info")?;
+    if d.len() < 88 || &d[..4] != b"0PAM" { return Err("unexpected Map Info".into()); }
+    let i: Vec<i32> = d.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect();
+    if i[2..6].iter().any(|v| v.abs() > 8192 || v % 64 != 0) || i[4] <= i[2] || i[5] <= i[3] { return Err("bad map bounds".into()); }
+    Ok(i)
+}
+
+impl Picture {
+    /// Reads only the picture from a planet file.
+    pub fn parse(data: Vec<u8>) -> Result<Self, String> { let a = Archive::parse(data)?; let i = info(&a)?; Self::read(&a, &i) }
+
+    fn read(a: &Archive, i: &[i32]) -> Result<Self, String> {
+        let (w, h) = ((i[4] - i[2]) as usize, (i[5] - i[3]) as usize);
+        // The pictures have north at the top and blue in the red channel.
+        let place = |img: &super::jpeg::Image, out: &mut [u8], (w, h): (usize, usize), (x, y): (usize, usize)| {
+            let rgb = img.rgb();
+            for r in 0..img.h.min(h - y) {
+                let n = img.w.min(w - x) * 3;
+                let to = ((h - 1 - y - r) * w + x) * 3;
+                out[to..to + n].copy_from_slice(&rgb[r * img.w * 3..][..n]);
+                out[to..to + n].chunks_exact_mut(3).for_each(|p| p.swap(0, 2));
+            }
+        };
+        let (mut levels, mut edge, mut tile) = (vec![], vec![], (0, 0));
+        for (l, base) in [6, 10, 14, 18].map(|k| i[k]).into_iter().enumerate() {
+            if base < 0 { return Err("bad colour index".into()); }
+            let get = |k: usize| a.get(base as usize + k).ok_or("colour image missing");
+            let mut t = Tables::default();
+            // The repeating picture, shared tables, then 128x128 blocks.
+            let img = t.decode(get(0)?)?.ok_or("empty border picture")?;
+            if l == 0 { tile = (img.w, img.h); } else if (img.w, img.h) != (tile.0 >> l, tile.1 >> l) { return Err("border pictures differ in shape".into()); }
+            let mut px = vec![0; img.w * img.h * 3];
+            place(&img, &mut px, (img.w, img.h), (0, 0));
+            edge.push(px);
+            t.decode(get(1)?)?;
+            let size = (w >> l, h >> l);
+            let across = size.0.div_ceil(128);
+            let mut px = vec![0; size.0 * size.1 * 3];
+            for b in 0..across * size.1.div_ceil(128) { place(&t.decode(get(2 + b)?)?.ok_or("empty colour block")?, &mut px, size, (b % across * 128, b / across * 128)); }
+            levels.push(px);
+        }
+        Ok(Self { w, h, origin: (i[2], i[3]), levels, edge, tile })
+    }
 }
 
 /// A kind of ground: its look, the height that look is measured from in game
@@ -140,12 +200,9 @@ fn tiles(d: &[u8], x0: i32, z0: i32, tw: usize, th: usize) -> Result<Vec<(usize,
 impl Planet {
     pub fn parse(data: Vec<u8>) -> Result<Self, String> {
         let a = Archive::parse(data)?;
-        let info = a.named("Map Info")?;
-        if info.len() < 32 || &info[..4] != b"0PAM" { return Err("unexpected Map Info".into()); }
-        let i = |k: usize| i32::from_le_bytes(info[k * 4..k * 4 + 4].try_into().unwrap());
-        let (x0, z0, x1, z1) = (i(2), i(3), i(4), i(5));
-        if [x0, z0, x1, z1].iter().any(|v| v.abs() > 8192 || v % 64 != 0) || x1 <= x0 || z1 <= z0 { return Err("bad map bounds".into()); }
-        let (w, h) = ((x1 - x0) as usize, (z1 - z0) as usize);
+        let i = info(&a)?;
+        let (x0, z0) = (i[2], i[3]);
+        let (w, h) = ((i[4] - x0) as usize, (i[5] - z0) as usize);
 
         let img = Tables::default().decode(a.named("Packed Height")?)?.ok_or("empty height image")?;
         if (img.w, img.h) != (w, h) { return Err("height size does not match map bounds".into()); }
@@ -182,28 +239,7 @@ impl Planet {
             }
         }
 
-        // First level: overview image, shared tables, then 128x128 blocks.
-        let base = i(6);
-        let get = |k: usize| a.get(base as usize + k).ok_or("colour image missing");
-        if base < 0 { return Err("bad colour index".into()); }
-        let mut t = Tables::default();
-        t.decode(get(1)?)?;
-        let (bw, bh) = (w.div_ceil(128), h.div_ceil(128));
-        let mut color = vec![0; w * h * 3];
-        for b in 0..bw * bh {
-            let img = t.decode(get(2 + b)?)?.ok_or("empty colour block")?;
-            let rgb = img.rgb();
-            let (ox, oz) = (b % bw * 128, b / bw * 128);
-            for z in 0..img.h.min(h - oz) {
-                let n = img.w.min(w - ox) * 3;
-                // Unlike the heights, the pictures have north at the top.
-                let to = ((h - 1 - oz - z) * w + ox) * 3;
-                color[to..to + n].copy_from_slice(&rgb[z * img.w * 3..][..n]);
-                // The images were encoded with blue in the red channel.
-                color[to..to + n].chunks_exact_mut(3).for_each(|p| p.swap(0, 2));
-            }
-        }
-        Ok(Planet { w, h, origin: (x0, z0), height, kind, kinds, looks, shade, color })
+        Ok(Planet { w, h, origin: (x0, z0), height, kind, kinds, looks, shade, picture: Picture::read(&a, &i)? })
     }
 }
 
