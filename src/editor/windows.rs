@@ -529,7 +529,7 @@ mod tests {
         fn frame(&mut self, nav: Nav) -> Option<Said> {
             let mut d = Pen { b: Batch::new([0.0; 2]), glass: Batch::new([0.0; 2]), a: &self.atlas, s: 1.0, dx: 0.0, dy: 0.0 };
             if nav.moved { self.hands.held = nav.click; }
-            self.w.run(&mut d, &self.book, &nav, &self.hands, &self.src, &mut self.draft, 0, "Untitled")
+            self.w.run(&mut d, &self.book, &nav, &self.hands, &self.src, &mut self.draft, "Untitled")
         }
         /// Opens a window and lets it be seen.
         fn show(&mut self, s: Sheet) { self.w.show(s); assert!(self.frame(Nav { ok: true, ..Default::default() }).is_none()); }
@@ -651,7 +651,8 @@ mod tests {
         s.x(-1);
         s.x(-1);
         s.ok();
-        assert_eq!((form(&s).2.as_str(), form(&s).3), ("a\nbc", 2));
+        let old = s.draft.rules().description;
+        assert_eq!((form(&s).2, form(&s).3), (format!("{old}a\nbc"), old.chars().count() + 2));
         // Back leaves the box, not the window.
         s.back();
         assert_eq!((form(&s).0, s.w.typing()), (1, false));
