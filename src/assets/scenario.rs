@@ -44,11 +44,14 @@ pub struct Bonus { pub trigger: String, pub rank: String, pub medal: String, pub
 #[derive(Debug, Clone, Default)]
 pub struct Page { pub text: String, pub voice: String, pub location: String, pub zoom: i32 }
 #[derive(Debug, Clone)]
-pub struct Plan { pub team: u8, pub trigger: String, pub plan: String, pub importance: i32, pub group: Option<String> }
+pub struct Plan { pub team: u8, pub trigger: String, pub plan: String, pub importance: i32, pub group: Option<String>, /// Nobody takes over if the group is lost.
+    pub fixed: bool }
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
-pub struct Tendencies { pub idle: u32, pub patrol: u32, pub recon: u32, pub defend: u32, pub attack: u32, pub vehicles: u32, pub buildings: u32 }
+pub struct Tendencies { pub idle: u32, pub patrol: u32, pub recon: u32, pub defend: u32, pub attack: u32, pub vehicles: u32, pub buildings: u32, pub vengeance: u32, pub target: u32, /// Strength to send, in percent of the player's group and of others.
+    pub over_player: u32, pub over_others: u32 }
 #[derive(Debug, Clone, Default)]
-pub struct Federation { pub tendencies: Tendencies, pub disclose_targets: bool, pub disclose_buildings: bool, pub disclose_vehicles: bool, pub regen_tanks: bool, pub regen_buildings: Option<f32>, pub ends: bool }
+pub struct Federation { /// Whether it has a commander at all.
+    pub commander: bool, pub tendencies: Tendencies, pub disclose_targets: bool, pub disclose_buildings: bool, pub disclose_vehicles: bool, pub regen_tanks: bool, pub regen_buildings: Option<f32>, pub ends: bool }
 
 #[derive(Debug, Clone, Default)]
 pub struct Scenario {
@@ -161,12 +164,13 @@ impl Scenario {
                     f.regen_buildings = num(s, "InstallationRegenTime").filter(|t| *t >= 0.0);
                 }
                 "TOC" => {
-                    let w = |k| num(s, k).unwrap_or(0.0).clamp(0.0, 100.0) as u32;
-                    federations[team as usize].tendencies = Tendencies { idle: w("Idle"), patrol: w("Patrol"), recon: w("Recon"), defend: w("DefensiveAttackTanks"), attack: w("OffensiveAttackTanks"), vehicles: w("AttackVehicles"), buildings: w("AttackBuildings") };
+                    let w = |k, usual: u32| num(s, k).map_or(usual, |v| v.clamp(0.0, 1000.0) as u32);
+                    federations[team as usize].commander = true;
+                    federations[team as usize].tendencies = Tendencies { idle: w("Idle", 1), patrol: w("Patrol", 5), recon: w("Recon", 3), defend: w("DefensiveAttackTanks", 6), attack: w("OffensiveAttackTanks", 5), vehicles: w("AttackVehicles", 1), buildings: w("AttackBuildings", 5), vengeance: w("Vengeance", 2), target: w("Target", 1), over_player: w("AttackPlayerOverpower", 130), over_others: w("AttackCpuOverpower", 130) };
                     for (k, v) in s.pairs() {
-                        if k == "Trigger" { orders.push(Plan { team, trigger: v.into(), plan: String::new(), importance: 0, group: None }); continue; }
+                        if k == "Trigger" { orders.push(Plan { team, trigger: v.into(), plan: String::new(), importance: 0, group: None, fixed: false }); continue; }
                         let Some(o) = orders.last_mut().filter(|o| o.team == team) else { continue };
-                        match k { "Plan" => o.plan = v.into(), "Importance" => o.importance = v.trim().parse().unwrap_or(0), "FixedGroup" => o.group = Some(v.into()), _ => {} }
+                        match k { "Plan" => o.plan = v.into(), "Importance" => o.importance = v.trim().parse().unwrap_or(0), "FixedGroup" | "DefaultGroup" => (o.group, o.fixed) = (Some(v.into()), k == "FixedGroup"), _ => {} }
                     }
                 }
                 "Installation" => if let (Some(pos), Some(kind)) = (place(s), s.get("Type")) {
