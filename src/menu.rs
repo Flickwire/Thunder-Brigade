@@ -154,8 +154,8 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
         let size = sh.window.size_in_pixels();
         let s = size.1.div_ceil(480) as usize;
         if loaded != (art.clone(), s) {
-            let a = Atlas::pictures(wrapper, &art.iter().map(String::as_str).collect::<Vec<_>>(), s)?;
-            r.set_atlas(a.size, &a.rgba)?;
+            let mut a = Atlas::pictures(wrapper, &art.iter().map(String::as_str).collect::<Vec<_>>(), s)?;
+            r.set_atlas(a.size, &a.take_pixels())?;
             (atlas, loaded) = (Some(a), (art, s));
         }
         let a = atlas.as_ref().unwrap();
@@ -314,8 +314,8 @@ fn side(kind: &str) -> u8 { match kind.as_bytes().first() { Some(b'M') => 1, Som
 /// Shown while a battle loads.
 fn loading(sh: &Shell, r: &mut Renderer, wrapper: &Archive) -> Result<(), String> {
     let size = sh.window.size_in_pixels();
-    let a = Atlas::pictures(wrapper, &["LoadingBackground", "LoadingText", "LaserDot"], size.1.div_ceil(480) as usize)?;
-    r.set_atlas(a.size, &a.rgba)?;
+    let mut a = Atlas::pictures(wrapper, &["LoadingBackground", "LoadingText", "LaserDot"], size.1.div_ceil(480) as usize)?;
+    r.set_atlas(a.size, &a.take_pixels())?;
     let k = (size.0 as f32 / 640.0).max(size.1 as f32 / 480.0);
     let mut d = Pen { b: Batch::new(a.white), glass: Batch::new(a.white), a: &a, s: k, dx: (size.0 as f32 / k - 640.0) / 2.0, dy: (size.1 as f32 / k - 480.0) / 2.0 };
     d.frame("LoadingBackground", 0, Vec2::ZERO, Vec4::ONE);
