@@ -49,8 +49,8 @@ The easiest way is the Flatpak. In desktop mode, download
     flatpak run io.github.flickwire.ThunderBrigade import ~/Downloads/your-copy.exe
 
 Then in Steam use *Add a Non-Steam Game*, pick *Thunder Brigade*, leave Proton off
-and use the *Gamepad* template. Import before you start it: without a copy it closes
-at once.
+and use the *Gamepad* template. Import before you start it: without a copy it only
+tells you how to import one.
 
 It can only read your *Downloads* folder. To import from somewhere else, such as an
 SD card, first let it read that folder:
@@ -103,8 +103,7 @@ your own symbol to call them back. A click on the small view closes the map.
 Get `thunder-brigade-windows-x86_64.zip` from [Releases](../../releases) and unpack
 it anywhere. Then drag your copy onto `thunder-brigade.exe`: the ZOOM installer, a
 CD image, or the folder the game is installed in, wherever that is. After that, just
-open the program. If it says it's unable to open something, run it in a terminal to see
-why. There, it's the same as on Linux:
+open the program. In a terminal, it's the same as on Linux:
 
     .\thunder-brigade import "C:\Program Files (x86)\Thunder Brigade"
     .\thunder-brigade
@@ -142,6 +141,7 @@ with `--nointro`, or set `DisableIntro=1` in the copy's `tbrigade.ini`.
 
 Not working on your copy? Please open an issue saying which edition you have, and
 paste the output of `thunder-brigade survey`.
+If the game stopped by itself, add `error.log`, which is beside the unpacked game.
 
 ## Build
 

@@ -10,6 +10,8 @@ mod map;
 mod menu;
 mod mixer;
 mod nav;
+#[cfg(not(windows))]
+mod notice;
 mod options;
 mod os;
 mod pages;
@@ -55,26 +57,44 @@ type Res<T> = Result<T, String>;
 
 fn config() -> PathBuf { os::settings().join("source") }
 
+pub fn copy_set() -> bool { config().exists() }
+
 fn open_copy() -> Res<Source> {
-    let p = fs::read_to_string(config()).map_err(|_| "No game copy set yet. Run: thunder-brigade import <installer, CD image or folder>")?;
+    let p = fs::read_to_string(config()).map_err(|_| format!("No game copy set yet. Run: {} import <installer, CD image or folder>", os::command()))?;
     Source::open(p.trim_end_matches('\n').as_ref()).map_err(|e| format!("Can't open your copy at {}: {e}", p.trim()))
 }
 
 fn main() {
     os::terminal();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Started for the menu, as from an icon or Steam, and not by a script.
+    let menu = args.first().is_none_or(|a| a == "--window" || a == "--nointro");
     let r = match args.first().map(String::as_str) {
         Some("import") => import(args.get(1)),
         Some("missions") => open_copy().map(|s| for m in missions(&s) { println!("{m}") }),
         Some("survey") => open_copy().map(|s| print!("{}", survey::report(&survey::run(&s)))),
         Some("play") => play(&args[1..]),
-        None => play(&[]),
-        Some("--window" | "--nointro") => play(&args),
+        None => guard(|| play(&[])),
+        Some("--window" | "--nointro") => guard(|| play(&args)),
         // Windows: a copy was dropped on the program's icon.
-        Some(a) if os::dropped(a) => os::with_console(|| import(args.first())).and_then(|_| play(&[])),
+        Some(a) if os::dropped(a) => os::with_console(|| import(args.first())).and_then(|_| guard(|| play(&[]))),
         _ => { println!("{HELP}"); Ok(()) }
     };
-    if let Err(e) = r { os::complain(&e, || open_copy().is_ok()); std::process::exit(1); }
+    if let Err(e) = r { log(&e); os::complain(&e, menu, || open_copy().is_ok()); std::process::exit(1); }
+}
+
+/// Where the last error is written down, for when nobody saw it.
+fn log_file() -> PathBuf { data_dir().join("error.log") }
+fn log(e: &str) {
+    let _ = fs::create_dir_all(data_dir());
+    let _ = fs::write(log_file(), format!("Thunder Brigade {}\n{e}\n", env!("CARGO_PKG_VERSION")));
+}
+/// Runs the game so that a crash is written down and reported like other errors.
+fn guard(f: impl FnOnce() -> Res<()>) -> Res<()> {
+    let what = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let (kept, usual) = (what.clone(), std::panic::take_hook());
+    std::panic::set_hook(Box::new(move |i| { if let Ok(mut k) = kept.lock() && k.is_empty() { *k = i.to_string(); } usual(i); }));
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err(format!("Thunder Brigade has crashed. This is also in {}:\n\n{}", log_file().display(), what.lock().map(|w| w.clone()).unwrap_or_default())))
 }
 
 fn import(p: Option<&String>) -> Res<()> {
@@ -595,5 +615,10 @@ mod tests {
         assert_eq!(c, Career::new("Ann"));
         assert!(keep_win(&mut c, Kind::Campaign(0), win()));
         assert_eq!((c.done, c.ratings.as_slice()), (1, &[60.0][..]));
+    }
+    #[test]
+    fn crashes_become_errors() {
+        assert_eq!(guard(|| Ok(())), Ok(()));
+        assert!(guard(|| panic!("out of fuel")).unwrap_err().contains("out of fuel"));
     }
 }

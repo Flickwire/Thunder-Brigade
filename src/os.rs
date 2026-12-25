@@ -10,6 +10,7 @@ pub use windows::*;
 #[cfg(not(windows))]
 mod unix {
     use super::*;
+    use std::io::IsTerminal;
     fn base(var: &str, home: &str) -> PathBuf {
         std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute())
             .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(home)).join("thunder-brigade")
@@ -20,7 +21,22 @@ mod unix {
     pub fn terminal() {}
     pub fn dropped(_: &str) -> bool { false }
     pub fn with_console<T>(f: impl FnOnce() -> T) -> T { f() }
-    pub fn complain(e: &str, _: impl FnOnce() -> bool) { eprintln!("{e}"); }
+    /// How to run this program from a terminal.
+    pub fn command() -> String {
+        if let Ok(id) = std::env::var("FLATPAK_ID") { return format!("flatpak run {id}"); }
+        std::env::current_exe().map_or("thunder-brigade".into(), |p| { let p = p.display().to_string(); if p.contains(' ') { format!("'{p}'") } else { p } })
+    }
+    /// Reports why the program has to stop: in a window too, if it was started for
+    /// the `menu` and not from a terminal.
+    pub fn complain(e: &str, menu: bool, have_copy: impl FnOnce() -> bool) {
+        eprintln!("{e}");
+        if !menu || io::stderr().is_terminal() { return; }
+        let text = if have_copy() { e.to_string() } else if crate::copy_set() { format!("{e}\n\nTo set it up again, run this in a terminal, in desktop mode:\n\n{} import <your copy>", command()) } else {
+            let from = if std::env::var_os("FLATPAK_ID").is_some() { "\n\nPut it in your Downloads folder first." } else { "" };
+            format!("Thunder Brigade needs your own copy of the game. To set it up, run this in a terminal, in desktop mode:\n\n{} import ~/Downloads/your-copy.exe\n\nYour copy can be the ZOOM installer, a CD image, or the folder the game is installed in.{from}", command())
+        };
+        if let Err(e) = crate::notice::show(&text) { eprintln!("{e}"); }
+    }
 }
 
 #[cfg(windows)]
@@ -82,14 +98,14 @@ mod windows {
         r
     }
 
-    /// Reports why the program has to stop. Without a terminal that's a message box,
-    /// which has few and fixed words, after the original's own; the details are
-    /// for whoever runs it in a terminal.
-    pub fn complain(e: &str, have_copy: impl FnOnce() -> bool) {
+    /// How to run this program from a terminal.
+    pub fn command() -> String { "thunder-brigade".into() }
+    /// Reports why the program has to stop: without a terminal, in a message box.
+    pub fn complain(e: &str, _: bool, have_copy: impl FnOnce() -> bool) {
         if works(ERRORS) { eprintln!("{e}"); return; }
         let text = match std::env::args().nth(1).filter(|a| dropped(a)) {
-            Some(a) => format!("Unable to open {a}"),
-            None if have_copy() => "Unable to open Thunder Brigade".into(),
+            Some(a) => format!("Unable to open {a}\n\n{e}"),
+            None if have_copy() => format!("Unable to open Thunder Brigade\n\n{e}"),
             None => "Please drag your Thunder Brigade installer, CD image or folder onto this program".into(),
         };
         let _ = sdl3::messagebox::show_simple_message_box(sdl3::messagebox::MessageBoxFlag::ERROR, "Thunder Brigade", &text, None);
