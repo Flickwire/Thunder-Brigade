@@ -41,14 +41,17 @@ pub enum Class { Vehicle, Turret, Building }
 pub enum Gear { Plant, Engine, Sensor, Stealth, Gun(usize) }
 
 /// A solid box within a unit, as low and high corners: x right, y up, z behind.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Solid { pub section: usize, pub low: Vec3, pub high: Vec3 }
 
 /// The state of one section of a building.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Part { pub damage: f32, pub down: bool, pub since: f32 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Unit {
     pub id: u32, pub name: String, pub callsign: String, pub kind: String, pub team: u8, pub class: Class,
     pub target: bool, pub wingman: bool, pub decorative: bool, pub skill: i32,
@@ -83,15 +86,26 @@ pub struct Unit {
     felt: Vec3,
     /// Where a turret points: turned from the building, and raised.
     pub barrel: Vec2,
-    #[serde(default)]
     pub boxes: Vec<Solid>,
     /// Where each kind of weapon fires from, and which side is next.
-    #[serde(default)]
     mounts: Vec<Vec3>, shots: u32,
     /// Counts down while running out of a base, when nothing can be steered.
     leaving: f32,
     /// Who last hit this unit, and when.
     pub hurt_by: Option<(u32, f32)>,
+}
+
+/// What a save that lacks a field gets for it.
+impl Default for Unit {
+    fn default() -> Self {
+        Unit {
+            id: 0, name: String::new(), callsign: String::new(), kind: String::new(), team: 0, class: Class::Vehicle, target: false, wingman: false, decorative: false, skill: 0, base: None,
+            pos: Vec3::ZERO, home: Vec3::ZERO, vel: Vec3::ZERO, yaw: 0.0, pitch: 0.0, roll: 0.0, radius: 9.0,
+            armour: [0.0; 4], plate: 0.0, renew: 0.0, rest: [0.0; 4], gear: [0; 4], fitted: [0; 4], inner: 0.0, limit: 0.0, dead: false, sections: vec![],
+            speed: 40.0, guns: vec![], slot: 0, since_shot: 60.0, ammo: [0; 4], energy: 0.0, battery: 0.0, net: 0.0, sight: 0.0, stealth: 1.0, active: true,
+            pressed: Vec2::ZERO, spin: Vec2::ZERO, level: 60.0, stall: 0.0, felt: Vec3::ZERO, barrel: Vec2::ZERO, boxes: vec![], mounts: vec![], shots: 0, leaving: 0.0, hurt_by: None,
+        }
+    }
 }
 
 pub fn forward(yaw: f32, pitch: f32) -> Vec3 { vec3(-yaw.sin() * pitch.cos(), pitch.sin(), -yaw.cos() * pitch.cos()) }
@@ -107,10 +121,8 @@ impl Unit {
         let pos = vec3(p.x, t.height(p.x, p.y) + if class == Class::Vehicle { 8.0 } else { 0.0 }, p.y);
         let mut u = Unit {
             id, name: s.name.clone(), callsign: s.callsign.clone(), kind: s.kind.clone(), team: s.team, class, target: s.target, wingman: s.wingman, decorative: s.decorative, skill: s.skill, base: s.base.clone(),
-            pos, home: pos, vel: Vec3::ZERO, yaw: -s.dir.to_radians(), pitch: 0.0, roll: 0.0, radius: match class { Class::Vehicle => 9.0, Class::Turret => 15.0, Class::Building => 34.0 },
-            armour: [0.0; 4], plate: 0.0, renew: 0.0, rest: [0.0; 4], gear: [0; 4], fitted: [0; 4], inner: 0.0, limit: (chance * 50.0).floor().min(49.0), dead: false, sections: vec![],
-            speed: 40.0, guns: vec![], slot: 0, since_shot: 60.0, ammo: [0; 4], energy: 0.0, battery: 0.0, net: 0.0, sight: 0.0, stealth: 1.0, active: true,
-            pressed: Vec2::ZERO, spin: Vec2::ZERO, level: 60.0, stall: 0.0, felt: Vec3::ZERO, barrel: Vec2::ZERO, boxes: vec![], mounts: vec![], shots: 0, leaving: 0.0, hurt_by: None,
+            pos, home: pos, yaw: -s.dir.to_radians(), radius: match class { Class::Vehicle => 9.0, Class::Turret => 15.0, Class::Building => 34.0 },
+            limit: (chance * 50.0).floor().min(49.0), ..Default::default()
         };
         if class == Class::Vehicle && let Some(t) = spec(&s.kind) {
             (u.speed, u.plate, u.renew, u.battery, u.net, u.sight, u.stealth) = (t.speed, t.plate, t.renew, t.battery, t.net, t.sight, t.stealth);
@@ -381,13 +393,16 @@ impl Unit {
 
 /// What a shot will do. That is settled as it leaves the barrel, reckoning that its
 /// target keeps going the same way.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Mark { pub id: u32, at: Vec3, luck: f32, follow: bool }
 /// A missile's way: a turn, then straight on.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Arc { side: Vec3, radius: f32, angle: f32 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Shot {
     /// Counts up, so that no two in a battle share one.
     pub number: u32,
@@ -415,19 +430,22 @@ impl Shot {
         if d < turn { on(d / a.radius) } else { on(a.angle) + (self.dir * a.angle.cos() + a.side * a.angle.sin()) * (d - turn) }
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BlastKind { Fire, Ground, Building, Regen }
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlastKind { #[default] Fire, Ground, Building, Regen }
 impl BlastKind {
     /// How many seconds it is seen for.
     pub fn time(self) -> f32 { match self { Self::Fire => 2.3, Self::Ground => 1.8, Self::Building => 4.0, Self::Regen => 3.2 } }
 }
 /// An explosion: `size` is half its width, and `age` is below zero until it starts.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Blast { pub pos: Vec3, pub age: f32, pub size: f32, pub kind: BlastKind }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Mine { pub pos: Vec3, fall: f32, pub team: u8, pub owner: u32, pub damage: f32, pub age: f32 }
 /// A long-range missile on its way to a designated point.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Strike {
     /// Where it is going, where the laser first pointed, where it is and was fired.
     pub pos: Vec3, first: Vec3, pub at: Vec3, pub from: Vec3,
@@ -464,10 +482,12 @@ impl Command { pub fn label(self) -> &'static str { match self { Self::FireAtWil
 pub enum Order { FlyTo(Vec3), Sentry(Vec3), Attack(u32) }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Light { on: bool, fired: bool, since: f32, spent: bool }
 
 /// Limits used by the training mission.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Rules {
     pub movement: bool, pub firing: bool, pub enemies_still: bool, pub turrets_off: bool, pub free_ammo: bool,
     /// Whether the sensor display shows anything, and the map and the outside
@@ -481,21 +501,26 @@ pub struct Rules {
 impl Default for Rules { fn default() -> Self { Self { movement: true, firing: true, enemies_still: false, turrets_off: false, free_ammo: false, radar: true, map: true, outside: true, goals: true, checkpoint: None } } }
 
 #[derive(Clone, Copy, Default, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Tally { pub destroyed: (u32, u32), pub lost: (u32, u32), pub rating: f32 }
 #[derive(Clone, Copy, Default, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Score { pub targets: Tally, pub wingmen: Tally, pub tanks: Tally, pub vehicles: Tally, pub buildings: Tally, pub difficulty: f32, pub saving: f32, pub total: f32, pub time: f32 }
 
 /// The pilot's standing in the campaign, which some triggers ask about.
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Standing { pub rating: f32, pub rank: String }
 
 /// A way out of a base. Tanks leave one at a time.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Door { pub base: u32, pub section: usize, pub number: u8, pub open: f32, user: Option<u32>, closing: bool, inside: Vec3, outside: Vec3 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(default)]
 pub struct World {
-    #[serde(skip, default = "Terrain::empty")]
+    #[serde(skip)]
     pub terrain: Terrain,
     #[serde(skip)]
     pub mission: Scenario,
@@ -534,7 +559,6 @@ pub struct World {
     /// Units the player's side can currently see.
     pub visible: HashSet<u32>,
     /// Enemy buildings the player's side has seen, and thinks still stand.
-    #[serde(default)]
     pub known: HashSet<u32>,
     /// Whether the enemy can see the player.
     pub tracked: bool,
@@ -550,6 +574,19 @@ pub struct World {
     pub(crate) tick: u64,
     fired: u32,
     seed: u32,
+}
+
+/// An empty battle, without ground or mission: what a save is read over.
+impl Default for World {
+    fn default() -> Self {
+        World {
+            terrain: Terrain::empty(), mission: Default::default(), units: vec![], wrecks: vec![], ruins: vec![], reserve: vec![], away: vec![], parked: vec![], doors: vec![], shots: vec![], mines: vec![], strikes: vec![], blasts: vec![],
+            target: None, target_locked: false, waypoint: None, outcome: Outcome::Playing, accomplished: false, boarding: false, fallen: None, time: 0.0, difficulty: 2, saves: 0,
+            active_sensors: true, command: Command::FireAtWill, orders: HashMap::new(), rules: Default::default(), standing: Default::default(),
+            sight: HashMap::new(), shown: HashMap::new(), visible: HashSet::new(), known: HashSet::new(), tracked: false, seen: HashSet::new(), lights: HashMap::new(), ai: Default::default(), finished: HashSet::new(),
+            totals: [[0; 4]; 2], wingmen: 0, fastest: 0.0, tick: 0, fired: 0, seed: 0x2F6E_2B1,
+        }
+    }
 }
 
 pub(crate) fn matches(pattern: &str, name: &str) -> bool { pattern.strip_suffix('*').map_or(pattern == name, |p| name.starts_with(p)) }
@@ -576,10 +613,8 @@ impl World {
             wingmen: units.iter().filter(|u| u.wingman).count() as u32,
             known: mission.units.iter().zip(1..).filter(|(u, _)| u.seen && u.building && u.team != mine).map(|(_, id)| id).collect(),
             seen: mission.units.iter().filter(|u| u.seen).map(|u| u.name.clone()).collect(),
-            terrain, mission, units, wrecks: vec![], ruins, reserve, away: vec![], parked, doors: vec![], shots: vec![], mines: vec![], strikes: vec![], blasts: vec![],
-            target: None, target_locked: false, waypoint: None, outcome: Outcome::Playing, accomplished: false, boarding: false, fallen: None, time: 0.0, difficulty: difficulty.min(4), saves: 0,
-            active_sensors: true, command: Command::FireAtWill, orders: HashMap::new(), rules: Rules { free_ammo: difficulty == 0, ..Default::default() }, standing,
-            sight: HashMap::new(), shown: HashMap::new(), visible: HashSet::new(), tracked: false, lights: HashMap::new(), ai: Default::default(), finished: HashSet::new(), totals, fastest, tick: 0, fired: 0, seed,
+            terrain, mission, units, ruins, reserve, parked, difficulty: difficulty.min(4), rules: Rules { free_ammo: difficulty == 0, ..Default::default() }, standing,
+            totals, fastest, seed, ..Default::default()
         };
         w.enter_bases();
         w.muster();
