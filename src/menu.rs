@@ -1,11 +1,11 @@
 //! The main menu, briefings, debriefings and information pages, and the pilot's
 //! record, drawn with the original's art in the original's places.
-use crate::{Shell, holo::{Desk, Go, Holo}, hud::Pen, mixer::Audio, nav::{Hands, Nav}, options::{Options, replace}, pages::{Inserts, inside, lay}, render::{Batch, Camera, Layers, Renderer, Scene, look, perspective}, report, saves::{Ratings, Resume, Shelf}};
+use crate::{Shell, holo::{Desk, Go, Holo}, hud::Pen, mixer::Audio, nav::{Hands, Nav}, options::{Options, replace}, pages::{Inserts, inside, lay}, render::{Batch, Camera, Layers, Renderer, Scene, perspective}, report, saves::{Ratings, Resume, Shelf}};
 use glam::{Mat4, Vec2, Vec3, Vec4, vec2, vec3, vec4};
 use sdl3::{event::{Event as Sdl, WindowEvent}, keyboard::Keycode};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf, time::{Duration, Instant}};
-use thunder_brigade::{assets::{cach::Archive, model::{Model, Pose}, page::{BACK, Book, VOICE, What}, scenario::{Bonus, Page, Scenario}, source::Source, ui::Atlas}, input::read_pad, sim::{Score, Standing}};
+use thunder_brigade::{assets::{cach::Archive, page::{BACK, Book, VOICE, What}, scenario::{Bonus, Page, Scenario}, source::Source, ui::Atlas}, input::read_pad, shape::{AXES, Stock, placed, sections}, sim::{Score, Standing}};
 
 const RANKS: [&str; 8] = ["Recruit", "Private", "Corporal", "Sergeant", "Lieutenant", "Captain", "Major", "Colonel"];
 const SHORT: [&str; 8] = ["Rct.", "Pvt.", "Cpl.", "Sgt.", "Lt.", "Cpt.", "Maj.", "Col."];
@@ -131,7 +131,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
     sh.sdl.mouse().set_relative_mouse_mode(&sh.window, false);
     let typing = sh.video.text_input();
     let mut hands = Hands::new(sh.pad.as_ref().map(read_pad));
-    let (mut loaded, mut atlas, mut models) = ((vec![], 0), None::<Atlas>, std::collections::HashMap::<String, f32>::new());
+    let (mut loaded, mut atlas, mut models) = ((vec![], 0), None::<Atlas>, std::collections::HashMap::<String, (f32, f32)>::new());
     let (mut frame, mut last, begun) = (0, Instant::now(), Instant::now());
     loop {
         // One screen's art at a time keeps the picture memory small.
@@ -246,21 +246,23 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
         if let Some((name, at)) = model {
             if let std::collections::hash_map::Entry::Vacant(e) = models.entry(name.clone()) {
                 let store = Archive::parse(src.read("3dmodels.dat").map_err(|e| e.to_string())?)?;
-                let mut wide = 0.0f32;
-                for (n, x, y, _) in crate::parts(&name, side(&name), false) { if let Ok(m) = Model::parse(&store, &n) { wide = wide.max(m.max.truncate().abs().max(m.min.truncate().abs()).length() + vec2(x, y).length() * thunder_brigade::assets::model::SCALE); r.add_model(&n, &m)?; } }
-                e.insert(wide);
+                let mut stock = Stock::default();
+                stock.add(&store, &name, side(&name))?;
+                for (n, m) in &stock.0 { r.add_model(n, m)?; }
+                e.insert((stock.shape(&name, side(&name)).radius, stock.rise(&name, side(&name))));
             }
-            let wide = models[&name];
+            let (wide, rise) = models[&name];
             if wide > 0.0 {
                 let (w, h) = (size.0 as f32, size.1 as f32);
                 let mid = (vec2(at[0] + at[2] / 2.0 + d.dx, at[1] + at[3] / 2.0 + d.dy) * fit / vec2(w, h) * 2.0 - Vec2::ONE) * vec2(1.0, -1.0);
                 let dist = wide * 3.4;
-                let view = look(Vec3::Y * dist * 0.105, vec3(0.0, -0.105, -1.0).normalize());
+                let view = Mat4::from_rotation_x(0.105) * Mat4::from_translation(Vec3::Y * dist * -0.105);
                 let scale = vec3(at[2] * fit / w, at[3] * fit / h, 1.0);
                 let proj = Mat4::from_translation(mid.extend(0.0)) * Mat4::from_scale(scale) * perspective(0.628, at[2] / at[3], dist * 0.1, dist * 4.0);
                 cam = Camera { eye: Vec3::Y * dist * 0.105, view, proj };
                 let turn = Mat4::from_translation(vec3(0.0, 0.0, -dist)) * Mat4::from_rotation_y(begun.elapsed().as_secs_f32() * 0.6);
-                items = crate::parts(&name, side(&name), false).into_iter().map(|(n, x, y, half)| (n, turn * crate::MODEL_AXES * Mat4::from_translation(vec3(x, y, 0.0) * thunder_brigade::assets::model::SCALE) * Mat4::from_rotation_z(if half { std::f32::consts::PI } else { 0.0 }), Pose::Doors(0.0))).collect();
+                let set = sections(&name, side(&name));
+                items = if set.is_empty() { vec![(name, turn * AXES, [0.0; 3])] } else { set.iter().map(|s| (s.model.to_string(), turn * Mat4::from_translation(Vec3::Y * rise) * placed(s), [0.0; 3])).collect() };
                 behind = Some(d.b.sent_back((cam.proj * cam.view).inverse(), size));
             }
         }

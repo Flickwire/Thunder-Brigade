@@ -82,7 +82,7 @@ impl<'a> Helm<'a> {
         if !open && self.nav.moved && !self.aim && self.hands.at.y >= 0.0 && self.hands.at.y < sh.window.size_in_pixels().1 as f32 / 40.0 { self.front.peek(); self.halt = false; }
         let one = std::mem::take(&mut self.keys);
         self.keys.keys = one.keys;
-        let mut intent = Intent { aim_delta: one.aim_delta, weapon_step: one.weapon_step, next_target: one.next_target, keys: one.keys, ..held };
+        let mut intent = Intent { aim_delta: one.aim_delta, weapon_step: one.weapon_step, pick: one.pick, next_target: one.next_target, keys: one.keys, ..held };
         if open { intent = Intent { drive: held.drive, keys: one.keys, ..Default::default() }; }
         if let Some(p) = &sh.pad {
             let (mut now, was) = (read_pad(p), self.hands.was);
@@ -163,7 +163,7 @@ impl<'a> Helm<'a> {
             Act::Stick => { self.options.joystick = !self.options.joystick; return Some(Deed::Tell(if self.options.joystick { "Joystick" } else { "Keyboard" })); }
             Act::Keys(l) => self.options.layout = l,
             Act::Aim => self.aim = !self.aim,
-            Act::Weapon(k) => { let p = w.player(); if let Some(i) = p.guns.iter().position(|g| g.kind == k) { self.keys.weapon_step = i as i32 - p.slot as i32; } }
+            Act::Weapon(k) => self.keys.pick = Some(k),
             Act::Step(n) => self.keys.weapon_step = n,
             Act::Target => self.keys.next_target = true,
             Act::Skip => if playing && self.campaign().is_some() { self.front.show(Window::Note { text: "Skip mission?".into(), ok: Some(Act::Skipped), cross: true }); },
@@ -225,7 +225,7 @@ impl<'a> Helm<'a> {
     /// Draws the bar or the top windows, and works them.
     pub fn draw(&mut self, sh: &Shell, d: &mut Pen, wide: f32, w: &World) {
         let playing = w.outcome == Outcome::Playing;
-        let s = State { training: self.training(), done: w.accomplished && playing, wingmen: w.mission.units.iter().any(|u| u.wingman), map: false, guns: w.player().guns.iter().map(|g| g.kind).collect() };
+        let s = State { training: self.training(), done: w.may_finish() && playing, wingmen: w.mission.units.iter().any(|u| u.wingman), map: false, guns: w.player().guns.iter().map(|g| g.kind).collect() };
         let nav = std::mem::take(&mut self.nav);
         let was = self.front.open();
         (d.dx, d.dy) = (0.0, 0.0);

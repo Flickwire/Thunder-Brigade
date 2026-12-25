@@ -21,6 +21,8 @@ pub struct Intent {
     /// Aiming comes from keys, so turns build up and the nose levels itself.
     pub keys: bool,
     pub weapon_step: i32,
+    /// A kind of weapon asked for by name.
+    pub pick: Option<usize>,
     pub next_target: bool,
 }
 
@@ -97,6 +99,7 @@ impl PadState {
             fire: self.rt > 0.25,
             precise: self.lt > 0.25,
             keys: false,
+            pick: None,
             weapon_step: (self.next && !was.next) as i32 - (self.prev && !was.prev) as i32,
             next_target: self.target && !was.target,
         }
@@ -114,6 +117,7 @@ impl Intent {
             precise: self.precise || o.precise,
             keys: self.keys && o.aim_rate == Vec2::ZERO,
             weapon_step: self.weapon_step + o.weapon_step,
+            pick: self.pick.or(o.pick),
             next_target: self.next_target || o.next_target,
         }
     }
@@ -122,6 +126,7 @@ impl Intent {
     pub fn held_only(mut self) -> Intent {
         self.aim_delta = Vec2::ZERO;
         self.weapon_step = 0;
+        self.pick = None;
         self.next_target = false;
         self
     }

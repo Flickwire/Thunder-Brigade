@@ -88,11 +88,6 @@ pub struct Renderer {
 fn screen(w: f32, h: f32) -> Mat4 {
     Mat4::from_cols(vec4(2.0 / w, 0., 0., 0.), vec4(0., -2.0 / h, 0., 0.), vec4(0., 0., -1., 0.), vec4(-1., 1., 0., 1.))
 }
-pub fn look(eye: Vec3, dir: Vec3) -> Mat4 {
-    let r = dir.cross(Vec3::Y).normalize_or(Vec3::X);
-    let u = r.cross(dir);
-    Mat4::from_cols(vec4(r.x, u.x, -dir.x, 0.), vec4(r.y, u.y, -dir.y, 0.), vec4(r.z, u.z, -dir.z, 0.), vec4(-r.dot(eye), -u.dot(eye), dir.dot(eye), 1.))
-}
 pub fn perspective(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
     let f = 1.0 / (fov_y / 2.0).tan();
     let d = near - far;
