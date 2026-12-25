@@ -1527,6 +1527,12 @@ impl World {
         }
     }
 
+    /// The missile a unit's laser has asked for, if any: None while the launcher
+    /// still turns, then the seconds left as the aiming mark counts them.
+    pub fn awaited(&self, owner: u32) -> Option<Option<u32>> {
+        self.strikes.iter().find(|s| s.owner == owner).map(|s| (s.wait <= 0.0).then(|| s.eta.max(0.0) as u32 + 1))
+    }
+
     fn run_strikes(&mut self, ev: &mut Vec<Event>) {
         for mut s in std::mem::take(&mut self.strikes) {
             // A countdown is heard at the target for the last seconds.
@@ -1666,6 +1672,26 @@ mod tests {
         assert_eq!(w.strikes.len(), 1);
         run(&mut w, 30.0, Intent::default());
         assert!(w.strikes.is_empty());
+    }
+    #[test]
+    fn a_laser_waits_for_the_launcher_and_then_counts_the_seconds() {
+        let mut w = world("#Federation 0\n#Installation L\nCoords=0,-60000\nDir=180\nType=ULauncher\n");
+        (w.units[0].slot, w.units[0].since_shot, w.units[0].pitch) = (2, 60.0, -0.2);
+        let me = w.player().id;
+        assert_eq!(w.awaited(me), None);
+        run(&mut w, 0.1, FIRE);
+        // It was facing the other way.
+        assert_eq!(w.awaited(me), Some(None));
+        assert_eq!(w.awaited(me + 1), None);
+        let turning = w.strikes[0].wait + 0.1;
+        run(&mut w, turning, Intent::default());
+        assert!(w.strikes[0].wait <= 0.0);
+        for (left, shown) in [(9.999, 10), (9.0, 10), (8.999, 9), (0.01, 1)] {
+            w.strikes[0].eta = left;
+            assert_eq!(w.awaited(me), Some(Some(shown)));
+        }
+        run(&mut w, 0.1, Intent::default());
+        assert_eq!(w.awaited(me), None);
     }
     #[test]
     fn missiles_run_out_and_the_rail_gun_recharges() {

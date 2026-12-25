@@ -255,6 +255,11 @@ axes of section 0, that is, it stands north-east at 35 degrees height.
 | request sent, launcher still turning | all 5 frames and the text "--" |
 | missile in flight | all 5 frames and the seconds left: remaining ms / 1000 cut to a whole number, plus 1 |
 
+- Seen in the original at 640x480: the mark takes the crosshair's place (no crosshair besides) at the middle of the screen, in the outside view too.
+  The sprites sit at their own offsets from there, in the grey of the instruments (the crosshair alone is red). The text is `NumHudFont`, same grey,
+  its right end against (+70, -29), above the line of frame 4.
+- Ready does not depend on a launcher: with none, firing only says "No missile launchers available". A destroyed designator is deselected
+  like any weapon (0x435900), so it has no mark of its own.
 - Sound WeapLaserCount2 (4.9 s) at the target starts 3710 ms before the impact; it is a countdown that ends with the hit. It is cut off if the missile is shot down.
 
 ## 9. Hits and death as seen by the player
