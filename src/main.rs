@@ -6,12 +6,12 @@ mod films;
 mod helm;
 mod holo;
 mod hud;
+mod import;
 mod looks;
 mod map;
 mod menu;
 mod mixer;
 mod nav;
-#[cfg(not(windows))]
 mod notice;
 mod options;
 mod os;
@@ -20,12 +20,13 @@ mod profile;
 mod render;
 mod report;
 mod saves;
+mod setup;
 #[cfg(feature = "steam")]
 mod steam;
 
 use glam::{Mat4, Vec3, vec2, vec3};
 use thunder_brigade::{
-    assets::{cach::Archive, cd, inno, jpeg::Tables, page::Book, planet::{self, Planet}, scenario::{Bonus, Scenario}, source::{Later, Source}, survey, ui::Atlas},
+    assets::{cach::Archive, jpeg::Tables, page::Book, planet::{self, Planet}, scenario::{Bonus, Scenario}, source::{Later, Source}, survey, ui::Atlas},
     input::{Intent, PadState},
     pads::Pads,
     shape::{AXES, Stock, placed, sections},
@@ -33,6 +34,7 @@ use thunder_brigade::{
     terrain::{CELL, Terrain},
     training::{self, Training},
 };
+use import::{missing, missions, open_copy};
 use helm::{Deed, Helm, Sortie};
 use menu::{Career, Choice, Kind, Start};
 use mixer::Audio;
@@ -47,6 +49,7 @@ const HELP: &str = "thunder-brigade: a native engine that plays from your own co
 
   thunder-brigade import <file or folder>         set up your copy: the ZOOM installer, an
                                              image of the original CD, or an installed folder
+  thunder-brigade setup                           the same, on the screen
   thunder-brigade missions                        list the missions in it
   thunder-brigade [--window] [--nointro]         open the main menu
   thunder-brigade play <mission> [--window]       go straight to a mission
@@ -62,29 +65,21 @@ Developer options for play: --shot <file.ppm> --frames <n> --auto --chase --map 
 
 type Res<T> = Result<T, String>;
 
-fn config() -> PathBuf { os::settings().join("source") }
-
-pub fn copy_set() -> bool { config().exists() }
-
-fn open_copy() -> Res<Source> {
-    let p = fs::read_to_string(config()).map_err(|_| format!("No game copy set yet. Run: {} import <installer, CD image or folder>", os::command()))?;
-    Source::open(p.trim_end_matches('\n').as_ref()).map(|mut s| { s.own = Some(player("scenarios")); s }).map_err(|e| format!("Can't open your copy at {}: {e}", p.trim()))
-}
-
 fn main() {
     os::terminal();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Started for the menu, as from an icon or Steam, and not by a script.
-    let menu = args.first().is_none_or(|a| matches!(a.as_str(), "--window" | "--nointro" | "--profile" | "--no-vsync"));
+    let menu = args.first().is_none_or(|a| matches!(a.as_str(), "setup" | "--window" | "--nointro" | "--profile" | "--no-vsync"));
     let r = match args.first().map(String::as_str) {
-        Some("import") => import(args.get(1)),
+        Some("import") => import::command(args.get(1)),
+        Some("setup") => guard(|| start(&args[1..], true)),
         Some("missions") => open_copy().map(|s| for m in missions(&s) { println!("{m}") }),
         Some("survey") => open_copy().map(|s| print!("{}", survey::report(&survey::run(&s)))),
         Some("play") => play(&args[1..]),
-        None => guard(|| play(&[])),
-        Some("--window" | "--nointro" | "--profile" | "--no-vsync") => guard(|| play(&args)),
+        None => guard(|| start(&[], false)),
+        Some("--window" | "--nointro" | "--profile" | "--no-vsync") => guard(|| start(&args, false)),
         // Windows: a copy was dropped on the program's icon.
-        Some(a) if os::dropped(a) => os::with_console(|| import(args.first())).and_then(|_| guard(|| play(&[]))),
+        Some(a) if os::dropped(a) => os::with_console(|| import::command(args.first())).and_then(|_| guard(|| play(&[]))),
         _ => { println!("{HELP}"); Ok(()) }
     };
     if let Err(e) = r { log(&e); os::complain(&e, menu, || open_copy().is_ok()); std::process::exit(1); }
@@ -104,22 +99,21 @@ fn guard(f: impl FnOnce() -> Res<()>) -> Res<()> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err(format!("Thunder Brigade has crashed. This is also in {}:\n\n{}", log_file().display(), what.lock().map(|w| w.clone()).unwrap_or_default())))
 }
 
-fn import(p: Option<&String>) -> Res<()> {
-    let mut p = os::full_path(p.ok_or("Give the installer, folder or disc image to import")?).map_err(|e| e.to_string())?;
-    let sheet = if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cue")) { Some(cd::Sheet::open(&p)?) } else { None };
-    if let Some(s) = &sheet { p = s.image.clone(); }
-    if inno::is_installer(&p) || Source::open(&p).is_ok_and(|s| cd::is_original(&s)) { p = unpack(&p, sheet.as_ref())?; }
-    // The game's own program stands for the folder it's in.
-    else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) { p.pop(); }
-    let mut s = Source::open(&p).map_err(|e| e.to_string())?;
-    if let Some(inner) = s.game_folder().filter(|f| *f != p) { p = inner; s = Source::open(&p).map_err(|e| e.to_string())?; }
-    let planets = s.list().filter(|f| f.0.ends_with(".lcs")).count();
-    if planets == 0 { return Err("No planets found there. Install the game first, then import the installed folder.".into()); }
-    let c = config();
-    fs::create_dir_all(c.parent().unwrap()).map_err(|e| e.to_string())?;
-    fs::write(&c, format!("{}\n", p.to_str().ok_or("path is not valid UTF-8")?)).map_err(|e| e.to_string())?;
-    println!("Ready: {planets} planets, {} missions.", missions(&s).len());
-    Ok(())
+/// Opens the main menu. Without a copy that works, or if `ask`ed to, it first shows
+/// the screens for setting one up.
+fn start(args: &[String], ask: bool) -> Res<()> {
+    let copy = open_copy().and_then(|s| missing(&s));
+    let test = args.iter().any(|a| matches!(a.as_str(), "--shot" | "--clip"));
+    if ask || (copy.is_err() && !test) {
+        let trouble = copy.as_ref().err().filter(|_| import::copy_set()).cloned();
+        match setup::run(copy.is_ok(), trouble, args.iter().any(|a| a == "--window")) {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            // Without a screen, there's still the terminal.
+            Err(e) => return Err(copy.err().unwrap_or(e)),
+        }
+    }
+    play(args)
 }
 
 pub fn data_dir() -> PathBuf { os::data() }
@@ -135,45 +129,6 @@ fn gathered(base: &std::path::Path, name: &str) -> PathBuf {
     if new.exists() || !old.exists() { return new; }
     match fs::create_dir_all(base.join("player")).and_then(|_| fs::rename(&old, &new)) { Ok(()) => new, Err(e) => { eprintln!("{}: {e}", old.display()); old } }
 }
-
-/// Unpacks an installer or CD into the user's data folder. The old copy is only
-/// replaced once the new one is complete.
-fn unpack(installer: &std::path::Path, sheet: Option<&cd::Sheet>) -> Res<PathBuf> {
-    let base = data_dir();
-    let (new, done) = (base.join("game.part"), base.join("game"));
-    let text = |e: std::io::Error| e.to_string();
-    if new.exists() { fs::remove_dir_all(&new).map_err(text)?; }
-    fs::create_dir_all(&new).map_err(text)?;
-    let mut shown = (String::new(), 0);
-    let mut show = |what: &str, f: f32| { let n = (what.to_string(), (f * 100.0) as u32); if n != shown { eprint!("{}\r{what} {}%", if n.0 != shown.0 && !shown.0.is_empty() { "\n" } else { "" }, n.1); shown = n; } };
-    let r = if inno::is_installer(installer) { inno::unpack(installer, &new, |f| show("Unpacking", f)).map(|_| None) }
-        else { Source::open(installer).map_err(text).and_then(|s| cd::unpack(&s, sheet, &new, &mut show).map(|n| Some((n.1, cd::films(&s, &new, "ffmpeg", &mut show))))) };
-    eprintln!();
-    match r {
-        Err(e) => { let _ = fs::remove_dir_all(&new); return Err(e); }
-        Ok(Some((music, films))) => {
-            if music == 0 && sheet.is_none() && cd::other_tracks(installer) { println!("No music found: it's in the other track files. To have it, import the .cue file."); }
-            else if music == 0 { println!("No music found: it's in the CD's audio tracks, so it needs a raw image (.bin or .img) of the whole disc."); }
-            match films {
-                cd::Films::NoConverter => println!("Films left out: the CD's need converting. To have them, install FFmpeg and import again."),
-                cd::Films::Failed => println!("Some films were left out: FFmpeg couldn't convert them."),
-                _ => {}
-            }
-        }
-        Ok(None) => {}
-    }
-    if done.exists() { fs::remove_dir_all(&done).map_err(text)?; }
-    // Virus scanners on Windows can hold on to new files for a moment.
-    let mut tries = 0;
-    while let Err(e) = fs::rename(&new, &done) {
-        tries += 1;
-        if !cfg!(windows) || tries > 20 { return Err(text(e)); }
-        std::thread::sleep(std::time::Duration::from_millis(250));
-    }
-    Ok(done)
-}
-
-fn missions(s: &Source) -> Vec<String> { s.list().filter(|f| f.0.ends_with(".sce") && !f.0.starts_with("multi")).map(|f| f.0.trim_end_matches(".sce").to_string()).collect() }
 
 /// The window, sound output and controller, which outlast any one screen.
 pub struct Shell {

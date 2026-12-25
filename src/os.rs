@@ -28,14 +28,10 @@ mod unix {
     }
     /// Reports why the program has to stop: in a window too, if it was started for
     /// the `menu` and not from a terminal.
-    pub fn complain(e: &str, menu: bool, have_copy: impl FnOnce() -> bool) {
+    pub fn complain(e: &str, menu: bool, _: impl FnOnce() -> bool) {
         eprintln!("{e}");
         if !menu || io::stderr().is_terminal() { return; }
-        let text = if have_copy() { e.to_string() } else if crate::copy_set() { format!("{e}\n\nTo set it up again, run this in a terminal, in desktop mode:\n\n{} import <your copy>", command()) } else {
-            let from = if std::env::var_os("FLATPAK_ID").is_some() { "\n\nPut it in your Downloads folder first." } else { "" };
-            format!("Thunder Brigade needs your own copy of the game. To set it up, run this in a terminal, in desktop mode:\n\n{} import ~/Downloads/your-copy.exe\n\nYour copy can be the ZOOM installer, a CD image, or the folder the game is installed in.{from}", command())
-        };
-        if let Err(e) = crate::notice::show(&text) { eprintln!("{e}"); }
+        if let Err(e) = crate::notice::show(e) { eprintln!("{e}"); }
     }
 }
 

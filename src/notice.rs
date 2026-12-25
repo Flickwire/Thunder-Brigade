@@ -2,23 +2,24 @@
 //! with SDL's own letters, as the original's come from the player's copy. SDL's
 //! message box won't do: on Wayland it needs another program, and a controller
 //! can't close it.
-use sdl3::{event::Event, pixels::Color, render::FPoint};
-use std::time::{Duration, Instant};
+#[cfg(not(windows))]
+use {sdl3::{event::Event, pixels::Color, render::FPoint}, std::time::{Duration, Instant}};
 
-/// Letters in a line, and the size of one with the space around it.
+/// Letters in a line, and the size of one with the space below it.
+#[cfg(any(test, not(windows)))]
 const WIDE: usize = 60;
-const LETTER: (f32, f32) = (8.0, 12.0);
+pub const LETTER: (f32, f32) = (8.0, 12.0);
 
-/// Splits text into lines that fit. Whatever has no spaces is cut.
-fn wrap(text: &str) -> Vec<String> {
+/// Splits text into lines of `wide` letters. Whatever has no spaces is cut.
+pub fn wrap(text: &str, wide: usize) -> Vec<String> {
     let mut out = vec![];
     for t in text.lines() {
         let mut line = String::new();
         for word in t.split(' ') {
-            if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > WIDE { out.push(std::mem::take(&mut line)); }
+            if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > wide { out.push(std::mem::take(&mut line)); }
             if !line.is_empty() { line.push(' '); }
             for c in word.chars() {
-                if line.chars().count() == WIDE { out.push(std::mem::take(&mut line)); }
+                if line.chars().count() == wide { out.push(std::mem::take(&mut line)); }
                 line.push(c);
             }
         }
@@ -28,9 +29,11 @@ fn wrap(text: &str) -> Vec<String> {
 }
 
 /// Shows a message until a key, a button or the window's own cross is pressed.
+/// On Windows a message box does this.
+#[cfg(not(windows))]
 pub fn show(text: &str) -> Result<(), String> {
     fn err(e: impl ToString) -> String { e.to_string() }
-    let lines = wrap(&format!("{text}\n\nPress any key or button to close."));
+    let lines = wrap(&format!("{text}\n\nPress any key or button to close."), WIDE);
     let sdl = sdl3::init().map_err(err)?;
     let pads = sdl.gamepad().map_err(err)?;
     let window = sdl.video().map_err(err)?.window("Thunder Brigade", 1024, 576).resizable().high_pixel_density().build().map_err(err)?;
@@ -68,7 +71,7 @@ mod tests {
     #[test]
     fn long_text_is_split_between_words_or_cut() {
         let t = format!("{} b\n\nc {}", "a".repeat(WIDE - 1), "d".repeat(WIDE + 5));
-        let l = wrap(&t);
+        let l = wrap(&t, WIDE);
         assert_eq!(l[..4], ["a".repeat(WIDE - 1), "b".into(), String::new(), "c".into()]);
         assert_eq!(l[4..], ["d".repeat(WIDE), "d".repeat(5)]);
         assert!(l.iter().all(|l| l.chars().count() <= WIDE));

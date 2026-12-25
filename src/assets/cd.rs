@@ -160,6 +160,9 @@ impl Sheet {
         Ok(s)
     }
 
+    /// The files that it speaks for.
+    pub fn files(&self) -> impl Iterator<Item = &Path> { std::iter::once(&self.image).chain(self.parts.iter().map(|p| &p.path)).map(PathBuf::as_path) }
+
     /// Each audio track as (first sector, length). Silence at the start is left
     /// out and at the end kept, so the result is the same as `tracks` gives.
     fn tracks(&self) -> std::io::Result<Vec<(u64, u64)>> {
@@ -194,7 +197,7 @@ fn span(parts: &[Part], start: u64, len: u64) -> std::io::Result<Box<dyn Read>> 
 
 /// The music of an image, and the files to copy it from. A sheet for one image
 /// is only followed if it lists a different number of tracks from those found.
-fn music(image: &Path, sheet: Option<&Sheet>, progress: impl FnMut(f32)) -> Res<(Vec<Part>, Vec<(u64, u64)>)> {
+fn music(image: &Path, sheet: Option<&Sheet>, progress: impl FnMut(f32) -> Res<()>) -> Res<(Vec<Part>, Vec<(u64, u64)>)> {
     let sheet = sheet.filter(|s| !s.audio.is_empty());
     let one = sheet.is_none_or(|s| s.parts.len() == 1 && s.parts[0].path == image);
     let found = if one && image.is_file() { tracks(image, progress)? } else { vec![] };
@@ -216,7 +219,7 @@ pub fn other_tracks(img: &Path) -> bool {
 /// Finds the music in a raw image, as (first sector, length). There is no
 /// table of contents to go by, but each track starts straight after a gap of
 /// around two seconds or more that is silent.
-pub fn tracks(img: &Path, mut progress: impl FnMut(f32)) -> Res<Vec<(u64, u64)>> {
+pub fn tracks(img: &Path, mut progress: impl FnMut(f32) -> Res<()>) -> Res<Vec<(u64, u64)>> {
     let f = File::open(img).map_err(|e| e.to_string())?;
     let total = f.metadata().map_err(|e| e.to_string())?.len() / RAW as u64;
     let mut f = BufReader::with_capacity(RAW * 256, f);
@@ -226,7 +229,7 @@ pub fn tracks(img: &Path, mut progress: impl FnMut(f32)) -> Res<Vec<(u64, u64)>>
         if b[..12] == SYNC { (audio, quiet) = (false, 0); starts.clear(); continue; }
         if n == 0 { return Ok(vec![]); } // not a raw image
         if silent(&b) { quiet += 1; } else { if !audio || quiet >= RATE * 19 / 10 { starts.push(n); } quiet = 0; audio = true; }
-        if n % 4096 == 0 { progress(n as f32 / total as f32); }
+        if n % 4096 == 0 { progress(n as f32 / total as f32)?; }
     }
     let ends: Vec<u64> = starts.iter().skip(1).copied().chain([total]).collect();
     // Anything this short would be a stray noise.
@@ -247,8 +250,14 @@ fn save_track(parts: &[Part], (start, len): (u64, u64), to: &Path) -> std::io::R
 
 pub fn is_original(s: &Source) -> bool { s.list().any(|f| f.0 == "data1.cab") }
 
-/// Unpacks the game into `out`; returns how many files and music tracks.
-pub fn unpack(s: &Source, sheet: Option<&Sheet>, out: &Path, mut progress: impl FnMut(&str, f32)) -> Res<(usize, usize)> {
+/// Whether an original disc is this game's, by the start of its cabinet.
+pub fn is_ours(s: &Source) -> bool {
+    s.later("data1.cab").and_then(|c| c.start(1 << 20)).is_ok_and(|d| cabinet(&d).is_ok_and(|l| l.iter().any(|e| e.path.to_ascii_lowercase().ends_with(".lcs"))))
+}
+
+/// Unpacks the game into `out`; returns how many files and music tracks. An error
+/// from `progress` stops it.
+pub fn unpack(s: &Source, sheet: Option<&Sheet>, out: &Path, mut progress: impl FnMut(&str, f32) -> Res<()>) -> Res<(usize, usize)> {
     let cab = s.read("data1.cab").map_err(|e| e.to_string())?;
     let all: Vec<Entry> = cabinet(&cab)?.into_iter().filter(|e| { let n = e.path.to_ascii_lowercase(); !n.ends_with(".exe") && !n.ends_with(".dll") }).collect();
     let text = |e: std::io::Error| e.to_string();
@@ -256,14 +265,14 @@ pub fn unpack(s: &Source, sheet: Option<&Sheet>, out: &Path, mut progress: impl 
         let to = out.join(&e.path);
         let data = extract(&cab, e)?;
         fs::create_dir_all(to.parent().unwrap()).and_then(|_| fs::write(&to, data)).map_err(text)?;
-        progress("Unpacking", (i + 1) as f32 / all.len() as f32);
+        progress("Unpacking", (i + 1) as f32 / all.len() as f32)?;
     }
     let (parts, found) = music(&s.root, sheet, |f| progress("Finding music", f))?;
     fs::create_dir_all(out.join("Music")).map_err(text)?;
     // The data is track 1, so music starts at 2.
     for (i, t) in found.iter().enumerate() {
         save_track(&parts, *t, &out.join(format!("Music/Track{:02}.wav", i + 2))).map_err(text)?;
-        progress("Copying music", (i + 1) as f32 / found.len() as f32);
+        progress("Copying music", (i + 1) as f32 / found.len() as f32)?;
     }
     Ok((all.len(), found.len()))
 }
@@ -273,36 +282,44 @@ pub fn unpack(s: &Source, sheet: Option<&Sheet>, out: &Path, mut progress: impl 
 pub enum Films { None, Converted, NoConverter, Failed }
 
 /// Converts the disc's films, which use codecs that I can't play, with the FFmpeg
-/// program if there is one. They aren't essential, so nothing here stops an import.
-pub fn films(s: &Source, out: &Path, ffmpeg: &str, mut progress: impl FnMut(&str, f32)) -> Films {
+/// program if there is one. They aren't essential, so only an error from
+/// `progress` stops an import here.
+pub fn films(s: &Source, out: &Path, ffmpeg: &str, mut progress: impl FnMut(&str, f32) -> Res<()>) -> Res<Films> {
     let list: Vec<String> = s.list().map(|f| f.0.to_string()).filter(|f| f.starts_with("movies/") && f.ends_with(".avi")).collect();
-    if list.is_empty() { return Films::None; }
-    let quiet = |c: &mut Command| c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
-    if !quiet(Command::new(ffmpeg).arg("-version")) { return Films::NoConverter; }
+    if list.is_empty() { return Ok(Films::None); }
+    // Whether it ran and did well. It is asked over and over whether to go on.
+    let quiet = |c: &mut Command, go: &mut dyn FnMut() -> Res<()>| -> Res<bool> {
+        let Ok(mut p) = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return Ok(false) };
+        loop {
+            if let Err(e) = go() { let _ = p.kill(); let _ = p.wait(); return Err(e); }
+            match p.try_wait() { Ok(Some(s)) => return Ok(s.success()), Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)), Err(_) => return Ok(false) }
+        }
+    };
+    if !quiet(Command::new(ffmpeg).arg("-version"), &mut || Ok(()))? { return Ok(Films::NoConverter); }
     let dir = out.join("Movies");
-    let one = |f: &String| -> Option<()> {
-        let (from, to) = (dir.join("converting"), dir.join(f.rsplit('/').next()?));
-        fs::create_dir_all(&dir).ok()?;
-        fs::write(&from, s.read(f).ok()?).ok()?;
+    let one = |f: &String, go: &mut dyn FnMut() -> Res<()>| -> Res<bool> {
+        let (from, to) = (dir.join("converting"), dir.join(f.rsplit('/').next().unwrap()));
+        if !fs::create_dir_all(&dir).and_then(|_| fs::write(&from, s.read(f)?)).is_ok() { return Ok(false); }
         let mut c = Command::new(ffmpeg);
         c.args(["-nostdin", "-y", "-f", "avi", "-i"]).arg(&from).args(["-map", "0:v:0", "-map", "0:a:0?", "-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", "yuvj420p", "-c:a", "copy", "-f", "avi"]).arg(&to);
-        let done = quiet(&mut c) && fs::read(&to).ok().and_then(|d| Film::open(d).ok()?.frame(0).ok().map(|_| ())).is_some();
+        let done = quiet(&mut c, go)? && fs::read(&to).ok().and_then(|d| Film::open(d).ok()?.frame(0).ok().map(|_| ())).is_some();
         let _ = fs::remove_file(&from);
         if !done { let _ = fs::remove_file(&to); }
-        done.then_some(())
+        Ok(done)
     };
     let mut good = true;
     for (i, f) in list.iter().enumerate() {
-        good &= one(f).is_some();
-        progress("Converting films", (i + 1) as f32 / list.len() as f32);
+        let mut at = |n: usize| progress("Converting films", n as f32 / list.len() as f32);
+        good &= one(f, &mut || at(i))?;
+        at(i + 1)?;
     }
-    if good { Films::Converted } else { Films::Failed }
+    Ok(if good { Films::Converted } else { Films::Failed })
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
-    fn sample() -> Vec<u8> {
+    pub fn sample() -> Vec<u8> {
         let packed: Vec<u8> = [&b"hello "[..], b"disc"].iter().flat_map(|p| { let z = miniz_oxide::deflate::compress_to_vec(p, 6); [&(z.len() as u16).to_le_bytes()[..], &z].concat() }).collect();
         let mut d = vec![0; 400];
         let put = |d: &mut Vec<u8>, o: usize, v: u32| d[o..o + 4].copy_from_slice(&v.to_le_bytes());
@@ -331,7 +348,7 @@ mod tests {
         let (disc, out) = (dir.join("disc"), dir.join("out"));
         fs::create_dir_all(&disc).unwrap();
         fs::create_dir_all(&out).unwrap();
-        let run = |p: &str| films(&Source::open(&disc).unwrap(), &out, p, |_, _| ());
+        let run = |p: &str| films(&Source::open(&disc).unwrap(), &out, p, |_, _| Ok(())).unwrap();
         assert_eq!(run("no such program"), Films::None);
         fs::create_dir_all(disc.join("Movies")).unwrap();
         fs::write(disc.join("Movies/Intro.avi"), b"not a film").unwrap();
@@ -349,7 +366,7 @@ mod tests {
         // Two seconds quiet, a track with a short pause in it, then another.
         for part in [vec![0; RAW * 150], loud(800), vec![0; RAW * 60], loud(300), vec![0; RAW * 150], loud(900)] { d.extend(part); }
         let p = super::super::source::tests::temp("audio.img", &d);
-        assert_eq!(tracks(&p, |_| ()).unwrap(), [(151, 1310), (1461, 900)]);
+        assert_eq!(tracks(&p, |_| Ok(())).unwrap(), [(151, 1310), (1461, 900)]);
         fs::remove_file(p).unwrap();
     }
 
@@ -371,7 +388,7 @@ mod tests {
         fs::write(dir.join("a.cue"), cue).unwrap();
         let sheet = (!cue.is_empty()).then(|| Sheet::open(&dir.join("a.cue")).unwrap());
         let image = sheet.as_ref().map_or_else(|| dir.join(image), |s| s.image.clone());
-        let (parts, found) = music(&image, sheet.as_ref(), |_| ()).unwrap();
+        let (parts, found) = music(&image, sheet.as_ref(), |_| Ok(())).unwrap();
         found.iter().map(|t| { save_track(&parts, *t, &dir.join("t.wav")).unwrap(); fs::read(dir.join("t.wav")).unwrap() }).collect()
     }
     #[test]
@@ -409,7 +426,7 @@ mod tests {
             assert!(open(t).is_err(), "{:?}", &t[..t.len().min(80)]);
         }
         let good = audio("a.bin BINARY", "00:00:02");
-        for i in 0..good.len() { for c in ["", "\"", "9", ":", "\n"] { if let Ok(s) = open(&format!("{}{c}{}", &good[..i], &good[i + 1..])) { let _ = music(&s.image, Some(&s), |_| ()); } } }
+        for i in 0..good.len() { for c in ["", "\"", "9", ":", "\n"] { if let Ok(s) = open(&format!("{}{c}{}", &good[..i], &good[i + 1..])) { let _ = music(&s.image, Some(&s), |_| Ok(())); } } }
         fs::remove_dir_all(dir).unwrap();
     }
 }
