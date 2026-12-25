@@ -138,7 +138,7 @@ fn missions(s: &Source) -> Vec<String> { s.list().filter(|f| f.0.ends_with(".sce
 /// The window, sound output and controller, which outlast any one screen.
 pub struct Shell {
     pub window: Window, pub video: sdl3::VideoSubsystem, pub pads: sdl3::GamepadSubsystem, pub events: sdl3::EventPump, pub sdl: sdl3::Sdl,
-    pub pad: Option<Gamepad>, _speaker: Option<sdl3::audio::AudioStreamWithCallback<mixer::Out>>,
+    pub pad: Option<Gamepad>, _speaker: Option<mixer::Speaker<mixer::Out>>,
     /// For taking a picture of a menu.
     pub shot: Option<String>,
     #[cfg(feature = "steam")]
@@ -167,7 +167,7 @@ impl Shell {
             let spec = sdl3::audio::AudioSpec { freq: Some(mixer::RATE as i32), channels: Some(2), format: Some(sdl3::audio::AudioFormat::f32_sys()) };
             let s = a.open_playback_stream(&spec, mixer::Out(sound.mixer.clone(), vec![]))?;
             s.resume()?;
-            Ok(s)
+            Ok(mixer::Speaker(s))
         }).map_err(|e| eprintln!("No sound: {e}")).ok() };
         Ok(Self { window, pads: sdl.gamepad().map_err(err)?, events: sdl.event_pump().map_err(err)?, video, sdl, pad: None, _speaker: speaker, shot: None, #[cfg(feature = "steam")] steam })
     }
