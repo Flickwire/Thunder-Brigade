@@ -1,8 +1,8 @@
-//! Packed planets (`Planets/*.lcs`): height, material and colour maps.
-//!
-//! Worked out from the data files alone, and checked against the two planets
-//! that ship both packed and unpacked. See FORMATS.md.
+//! Packed planets (`Planets/*.lcs`): heights, ground materials and the picture
+//! for the map screen. See FORMATS.md.
 use super::{cach::Archive, jpeg::Tables};
+use crate::terrain::next;
+use std::collections::HashMap;
 
 pub struct Planet {
     /// Size in cells; multiples of 64.
@@ -12,10 +12,96 @@ pub struct Planet {
     pub origin: (i32, i32),
     /// Signed height steps, roughly -512..=511.
     pub height: Vec<i16>,
-    /// Material number per cell.
-    pub material: Vec<u8>,
-    /// Baked colour, RGB per cell.
+    /// Which of `kinds` each cell is.
+    pub kind: Vec<u16>,
+    pub kinds: Vec<Kind>,
+    pub looks: HashMap<u8, Look>,
+    /// Light and dark patches: 0 to 252, and 128 is even.
+    pub shade: Vec<u8>,
+    /// The picture for the map screen, RGB per cell.
     pub color: Vec<u8>,
+}
+
+/// A kind of ground: its look, the height that look is measured from in game
+/// units, and how rough each of five levels is, in height and then in shade.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Kind { pub look: u8, pub base: i32, pub rough: [[u8; 2]; 10] }
+
+/// Colours by height, from the top down, and how patchy they are.
+#[derive(Clone, Debug)]
+pub struct Look { pub name: String, keys: Vec<(u32, [f32; 3])>, patchy: [u32; 9], pub shift: u32, bright: f32 }
+
+impl Look {
+    fn all(d: &[u8]) -> Result<HashMap<u8, Self>, String> {
+        let (mut at, mut out) = (0, HashMap::new());
+        while at < d.len() {
+            let end = at + 1 + d[at + 1..].iter().position(|&b| b == 0).ok_or("material name has no end")?;
+            let r = d.get(end + 1..end + 301).ok_or("material ended early")?;
+            let n = |i: usize| u32::from_le_bytes(r[i * 4..i * 4 + 4].try_into().unwrap());
+            let mut keys: Vec<(u32, [f32; 3])> = vec![];
+            for i in 0..32 {
+                let c = n(i * 2 + 1);
+                // The list ends where the heights stop rising.
+                if keys.last().is_some_and(|k| n(i * 2) <= k.0 || k.0 >= 127) { break; }
+                keys.push((n(i * 2), [16, 8, 0].map(|s| (c >> s & 255) as f32)));
+            }
+            out.insert(d[at], Self { name: String::from_utf8_lossy(&d[at + 1..end]).into(), keys, patchy: std::array::from_fn(|i| n(64 + i)), shift: n(73).min(15), bright: f32::from_bits(n(74)) });
+            at = end + 301;
+        }
+        Ok(out)
+    }
+
+    /// Colours for 128 heights by 32 slopes. Pure black is a hole that shows
+    /// the water, and is marked in the alpha.
+    pub fn ramp(&self) -> Vec<[u8; 4]> {
+        let mut out = vec![[0; 4]; 128 * 32];
+        for row in 0..128u32 {
+            let i = self.keys.iter().rposition(|k| k.0 <= row).unwrap_or(0);
+            let (a, b) = (self.keys[i], *self.keys.get(i + 1).unwrap_or(&self.keys[i]));
+            let t = if b.0 > a.0 { (row - a.0) as f32 / (b.0 - a.0) as f32 } else { 0.0 };
+            let c: [f32; 3] = std::array::from_fn(|k| ((a.1[k] + (b.1[k] - a.1[k]) * t) * self.bright).round());
+            let wet = c.iter().all(|v| *v <= 0.0);
+            for col in 0..32 {
+                let [r, g, b] = c.map(|v| (v * (33 + col) as f32 / 64.0).clamp(0.0, 255.0) as u8);
+                out[(127 - row as usize) * 32 + col] = [r, g, b, if wet { 255 } else { 0 }];
+            }
+        }
+        out
+    }
+
+    /// The light and dark patches of one 64 by 64 tile, by splitting squares.
+    /// Tiles count from the far corner of the largest possible map.
+    fn patches(&self, tx: u32, tz: u32) -> Vec<u8> {
+        const N: usize = 65;
+        let run = |x: u32, z: u32, edge: u32| {
+            let mut v = (x << 16 ^ z ^ edge).wrapping_mul(0x1C58_7629).wrapping_add(0x4606_33EE);
+            move || { v = next(v); v as i32 as f32 / 2147483648.0 }
+        };
+        // Neighbours draw their shared edges from the same numbers.
+        let mut g: Vec<f32> = std::iter::repeat_with(run(tx, tz, 0)).take(N * N).collect();
+        for (x, at) in [(tx, 0), (tx + 1, 64)] {
+            let mut v = run(x, tz, 0x8000);
+            for r in 1..64 { g[r * N + at] = v(); }
+        }
+        let mut v = run(tx, tz + 1, 0);
+        for c in 0..64 { g[64 * N + c] = v(); }
+        for c in [0, 64, 64 * N, 64 * N + 64] { g[c] = 0.0; }
+        // Rounded to single precision only when stored, as the original does.
+        let mean = |g: &[f32], a: usize, b: usize| (g[a] as f64 + g[b] as f64) * 0.5;
+        for i in 0..6 {
+            let (s, half) = (64 >> i, 32 >> i);
+            let e = (27 + 2 * i as i32 - 4 - if i < 2 { 0 } else { self.patchy[i - 2] as i32 }).max(14);
+            let size = if i < 2 { 0.0 } else { ((if e & 1 == 1 { 46340 } else { 65536 }) >> (e / 2)) as f64 / 8.0 };
+            for r in (0..N).step_by(s) { for c in (half..N).step_by(s) { let k = r * N + c; g[k] = (g[k] as f64 * size + mean(&g, k - half, k + half)) as f32; } }
+            for r in (half..N).step_by(s) {
+                let (up, down) = (half * N, r * N);
+                for c in (0..N).step_by(s) { let k = down + c; g[k] = (g[k] as f64 * size + mean(&g, k - up, k + up)) as f32; }
+                // The middle follows the level's two upright sides only.
+                for c in (half..N).step_by(s) { let k = down + c; let side = |k: usize| mean(&g, k - up, k + up); g[k] = (g[k] as f64 * size + (side(k - half) + side(k + half)) * 0.5) as f32; }
+            }
+        }
+        (0..64).flat_map(|r| (0..64).map(move |c| r * N + c)).map(|i| (((g[i] as f64 + 64.5) as i32 >> 1).clamp(0, 63) * 4) as u8).collect()
+    }
 }
 
 /// Run-length code: below 0x80, that many + 1 literals; then runs of b - 126;
@@ -66,15 +152,33 @@ impl Planet {
         let fix = runs(a.named("Height Correction")?, &mut 0, w * h)?;
         let height = img.planes[0].iter().zip(&fix).map(|(v, f)| v - 512 + (*f as i16 - 128)).collect();
 
+        let looks = Look::all(a.named("Texture Info")?)?;
+        // Ten pairs of roughness for each number.
+        let rough = a.get(0).ok_or("roughness table missing")?;
         let d = a.named("Packed Attributes")?;
-        let (mut at, mut material) = (0, vec![0; w * h]);
+        let (mut at, mut kind, mut shade) = (0, vec![0u16; w * h], vec![128u8; w * h]);
+        let (mut kinds, mut known): (Vec<Kind>, HashMap<u32, u16>) = (vec![], HashMap::new());
         for (tx, tz) in tiles(a.get(1).ok_or("tile table missing")?, x0 / 64, z0 / 64, w / 64, h / 64)? {
             let n = *d.get(at).ok_or("material data ended early")? as usize;
-            let list = d.get(at + 1..at + 1 + 4 * n).ok_or("material data ended early")?;
+            let mut list = vec![];
+            for b in d.get(at + 1..at + 1 + 4 * n).ok_or("material data ended early")?.chunks_exact(4) {
+                let v = u32::from_le_bytes(b.try_into().unwrap());
+                let next = known.len() as u16;
+                list.push(*known.entry(v).or_insert_with(|| {
+                    let r = rough.get((v as usize & 0x1FFF) * 20..).and_then(|r| r.get(..20));
+                    // Ten bits of height, with a sign, in steps of a metre.
+                    kinds.push(Kind { look: (v >> 23) as u8, base: ((v >> 13) << 6) as u16 as i16 as i32, rough: std::array::from_fn(|i| r.map_or([26; 2], |r| [r[i * 2], r[i * 2 + 1]])) });
+                    next
+                }));
+            }
             at += 1 + 4 * n;
             let idx = if n > 1 { runs(d, &mut at, 4096)? } else { vec![0; 4096] };
+            let mut drawn: HashMap<u8, Vec<u8>> = HashMap::new();
             for (k, m) in idx.iter().enumerate() {
-                material[(tz + k / 64) * w + tx + k % 64] = *list.get(*m as usize * 4).ok_or("material index out of range")?;
+                let to = (tz + k / 64) * w + tx + k % 64;
+                kind[to] = *list.get(*m as usize).ok_or("material index out of range")?;
+                let look = kinds[kind[to] as usize].look;
+                if let Some(l) = looks.get(&look) { shade[to] = drawn.entry(look).or_insert_with(|| l.patches((x0 / 64 + (tx / 64) as i32 + 32) as u32, (z0 / 64 + (tz / 64) as i32 + 32) as u32))[k]; }
             }
         }
 
@@ -99,7 +203,7 @@ impl Planet {
                 color[to..to + n].chunks_exact_mut(3).for_each(|p| p.swap(0, 2));
             }
         }
-        Ok(Planet { w, h, origin: (x0, z0), height, material, color })
+        Ok(Planet { w, h, origin: (x0, z0), height, kind, kinds, looks, shade, color })
     }
 }
 

@@ -283,7 +283,6 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
     // Each wet planet has a surface of its own, unless the mission names one.
     let wat = sce.water.clone().unwrap_or(format!("{}.wat", sce.terrain)).to_ascii_lowercase();
     if let Ok(d) = src.read(&format!("planets/{wat}")) { let (w, h, px) = planet::water(&d)?; r.set_water(w, h, &px)?; }
-    r.set_terrain(&world.terrain)?;
     r.set_sky(&sky)?;
     r.set_atlas(atlas.size, &atlas.rgba)?;
     let mut floors = std::collections::HashMap::new();
@@ -434,7 +433,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
         });
         scene.time = world.time;
         let (glass, screen) = screen;
-        r.draw(size, &cam, &scene, &items, &Layers { shadows: &shadows(&world, &atlas, chase), fx: &effects(&world, &cam, &atlas), glass: &glass, hud: &screen });
+        r.draw(size, &cam, &scene, Some(&world.terrain), &items, &Layers { shadows: &shadows(&world, &atlas, chase), fx: &effects(&world, &cam, &atlas), glass: &glass, hud: &screen })?;
         frame += 1;
         if let Some(c) = &mut clip {
             use std::io::Write;
@@ -496,7 +495,7 @@ fn shadows(w: &World, a: &Atlas, chase: bool) -> Batch {
     let mut b = Batch::new(a.white);
     for u in w.units.iter().skip(!chase as usize).filter(|u| u.class == Class::Vehicle) {
         let high = (u.pos.y - w.terrain.height(u.pos.x, u.pos.z)).max(0.0);
-        let on = |p: Vec3| vec3(p.x, w.terrain.height(p.x, p.z) + 0.25, p.z);
+        let on = |p: Vec3| vec3(p.x, w.terrain.surface(p.x, p.z) + 0.12, p.z);
         let (long, wide) = u.bounds().map_or((7.0, 5.0), |b| ((b.1.z - b.0.z) / 2.0, (b.1.x - b.0.x) / 2.0));
         let ring: Vec<Vec3> = (0..20).map(|i| { let (s, c) = (i as f32 / 20.0 * std::f32::consts::TAU).sin_cos(); on(u.pos + forward(u.yaw, 0.0) * c * long + right(u.yaw) * s * wide) }).collect();
         b.fan(on(u.pos), &ring, vec4(0.0, 0.0, 0.0, 0.55 * (1.0 - high / 60.0).clamp(0.0, 1.0)));

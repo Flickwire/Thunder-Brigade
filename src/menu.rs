@@ -249,7 +249,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
         let cam = Camera { eye: Vec3::ZERO, view: Mat4::IDENTITY, proj: Mat4::IDENTITY };
         let done = d.b;
         let none = Batch::new(a.white);
-        r.draw(size, &cam, &Scene { fog: Vec3::ZERO, fade: (0.0, 1.0), light: 1.0, time: 0.0 }, &[], &Layers { shadows: &none, fx: &none, glass: &none, hud: &done });
+        r.draw(size, &cam, &Scene { fog: Vec3::ZERO, fade: (0.0, 1.0), light: 1.0, time: 0.0 }, None, &[], &Layers { shadows: &none, fx: &none, glass: &none, hud: &done })?;
         frame += 1;
         if let Some(f) = &sh.shot && frame >= 3 { fs::write(f, r.capture(size)).map_err(|e| e.to_string())?; return Ok(Choice::Quit); }
         sh.window.gl_swap_window();

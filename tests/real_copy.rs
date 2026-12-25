@@ -92,3 +92,38 @@ fn original_disc_matches_the_installed_folder() {
     // Two editor maps and one art archive were revised between releases.
     assert_eq!(differ, ["planets/flonares.dat", "planets/venetrop.dat", "wrapper.dat"]);
 }
+
+/// Some planets ship unpacked as well, which shows what the ground should be.
+#[test]
+fn ground_matches_the_unpacked_maps() {
+    let Some(dir) = std::env::var_os("THUNDER_BRIGADE_GAME") else { return };
+    let src = Source::open(dir.as_ref()).unwrap();
+    let (mut checked, mut near) = (0, 0);
+    for name in ["flonares", "venetrop"] {
+        let Ok(d) = src.read(&format!("planets/{name}.dat")) else { continue };
+        let Ok(a) = Archive::parse(d) else { continue };
+        let Some(table) = a.get(1).filter(|t| t.len() > 12) else { continue };
+        let p = Planet::parse(src.read(&format!("planets/{name}.lcs")).unwrap()).unwrap();
+        let int = |k: usize| i32::from_le_bytes(table[k * 4..k * 4 + 4].try_into().unwrap());
+        let mut k = 3;
+        for row in 0..int(2) {
+            let (first, n) = (int(k), int(k + 1));
+            for i in 0..n {
+                let Some(t) = a.get(int(k + 2 + i as usize) as usize).filter(|t| t.len() > 12288) else { continue };
+                let (x, y) = (((first + i) * 64 - p.origin.0) as usize, ((int(1) + row) * 64 - p.origin.1) as usize);
+                for c in 0..4096 {
+                    let (v, at) = (i16::from_le_bytes([t[c * 2], t[c * 2 + 1]]), (y + c / 64) * p.w + x + c % 64);
+                    assert_eq!(((v as u8 & 63) ^ 32) * 4, p.shade[at], "{name} cell {at}");
+                    // The two decoders sometimes round a height differently.
+                    let off = (v >> 6) - p.height[at];
+                    assert!(off.abs() <= 1, "{name} cell {at}: {off}");
+                    near += (off != 0) as usize;
+                }
+                checked += 1;
+            }
+            k += 2 + n as usize;
+        }
+    }
+    println!("{checked} tiles match; {near} heights a step off");
+    assert!(near * 50 < checked * 4096);
+}

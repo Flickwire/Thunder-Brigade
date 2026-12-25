@@ -1,6 +1,7 @@
 # File formats
 
-Worked out from the data files alone. Little-endian unless noted.
+Worked out from the data files, by comparing with the original while it runs,
+and by reading its program for the rules. Little-endian unless noted.
 
 ## Archives (`CACH`)
 
@@ -27,10 +28,25 @@ The `.dat` files are the same maps unpacked. Most ship zero-filled.
 - **Packed Height**: 12-bit greyscale sequential JPEG, one sample per cell.
   Height is sample − 512.
 - **Height Correction**: run-coded, row by row; add byte − 128.
-- **Packed Attributes**: per tile, u8 count n and n × (u8 material, 3 bytes
-  unknown). Material 0 is water on planets with a `.wat`. If n > 1, a run-coded index for each of the 4096 cells follows.
+- **Entry 0**, roughness: 20 bytes a row. For each of five levels, how far a
+  random step may go up and down, in height; then the same in shade. A step is up
+  to 16384 / 2^(n / 2), and 26 means none.
+- **Texture Info**, looks: per look u8 number, zero-terminated name, 32 × (u32
+  position, u32 0xRRGGBB), 9 × u32 patchiness, u32 shift, f32 brightness. The
+  colours run from the top (0) down to 127. Pure black shows water.
+- **Packed Attributes**: per tile, u8 count n and n × u32: bits 0-12 a roughness
+  row, 13-22 a signed base height in metres, 23-30 a look. If n > 1, a run-coded
+  index for each of the 4096 cells follows.
+
+Each tile's light and dark patches aren't stored: they are a fractal made from the
+tile's position. So are the points between cells. `src/terrain.rs` and
+`src/assets/planet.rs` hold the rules. A point's colour comes from its look: the row
+is (height - base) / 2^shift + shade / 2, and the column is its slope towards the
+north-east.
+
 - **Colour images**: at each level a preview, a tables-only JPEG, then 128×128
-  blocks that reuse those tables. Encoded as BGR. Lighting is baked in.
+  blocks that reuse those tables. Encoded as BGR, with north at the top. These are
+  for the map screen; the ground itself doesn't use them.
 
 Run code: a byte b below 0x80 means b + 1 literals follow. 0x80 to 0xFB repeats
 the next byte b − 126 times. 0xFC to 0xFF repeats it 256, 512, 1024 or 2048 times.
@@ -73,8 +89,7 @@ north. `Dir` is a compass bearing in degrees.
 
 ## Still unknown
 
-Close-up ground textures, model animation, part placement for some buildings,
-map icons, water level, and `FadeDistance` units.
+Map icons.
 
 ## Sounds (`sound.dat`)
 
