@@ -126,7 +126,7 @@ rules and numbers. It hasn't been played widely yet, so expect rough edges.
 | Works | Missing or different |
 | --- | --- |
 | All 12 planets, tanks, buildings with working doors and turrets | |
-| 30-mission campaign with ranks and medals, 8 single scenarios, instant action | Multiplayer, scenario editor |
+| 30-mission campaign with ranks and medals, 8 single scenarios including instant action | Multiplayer, scenario editor |
 | Mission scripts, enemy commanders, wingmen with orders, all six weapons | |
 | The original's menus, voiced briefings and debriefings, map view, guided training | Controller buttons are rebound in Steam |
 | Saving in battle, scenario ratings, volumes, and the original's key layout | Saves from the original can't be loaded |
