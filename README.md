@@ -203,6 +203,10 @@ released builds don't have this option on.
 
 ## How it was made
 
+**Made with AI.** Nearly all of the code and documentation here was written by Claude,
+Anthropic's AI model, including the research into the original. Skye Brady directs the
+project and tests it by playing.
+
 From the data files, the printed manual, and the original running side by side with
 this engine. Its program was also disassembled and decompiled, to learn the rules and
 numbers that can't be seen from outside, such as how damage is shared between armour
