@@ -316,7 +316,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
     for t in stock.0.values_mut().flat_map(|m| &mut m.textures) { t.rgba = vec![]; }
     drop((picture, models, sky, wrapper));
     let fog = Vec3::from_array(sce.fog.map(|c| c as f32 / 255.0));
-    let mut scene = Scene { fog, fade: ((sce.fade * CELL).min(2200.0), 2240.0), light: sce.lighting.clamp(0.0, 1.0), time: 0.0, beam: false, lamps: vec![] };
+    let mut scene = Scene { fog, fade: ((sce.fade * CELL).min(2200.0), 2240.0), light: sce.lighting.clamp(0.0, 1.0), time: 0.0, beam: false, studio: false, lamps: vec![] };
     let (mut looks, mut turning, mut effort) = (looks::Looks::default(), std::collections::HashMap::new(), 0.0f32);
 
     let mut chase = flag("--chase");

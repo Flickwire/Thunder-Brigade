@@ -25,12 +25,12 @@ void main(){ float d=distance(eye,wp); vec3 c=col.rgb;
  float f=clamp((d-far.x)/(far.y-far.x),0.0,1.0); o=vec4(mix(c,fog,f),1); }";
 const MODEL_VS: &str = "uniform mat4 vp; uniform mat4 m; layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in vec2 t;
 out vec3 nn; out vec2 uv; out vec3 wp; void main(){ vec4 w=m*vec4(p,1); wp=w.xyz; nn=mat3(m)*n; uv=t; gl_Position=vp*w; }";
-// Daylight is the original's: a sun standing north-east, 35 degrees up. Fire near
-// by adds up to three lamps, each the way its light goes and how strong it is. The
-// lamp at the eye, for dark missions, is fitted to photographs.
-const MODEL_FS: &str = "in vec3 nn; in vec2 uv; in vec3 wp; out vec4 o; uniform sampler2D tex; uniform vec3 eye; uniform vec3 fog; uniform vec2 far; uniform float light; uniform float clear; uniform vec4 lamp[3];
+// The original's light: a sun standing north-east, 35 degrees up, and up to three
+// lamps (headlights and fire), each the way its light goes and how strong it is.
+// `studio` is the menus' lamp at the eye, fitted to photographs.
+const MODEL_FS: &str = "in vec3 nn; in vec2 uv; in vec3 wp; out vec4 o; uniform sampler2D tex; uniform vec3 eye; uniform vec3 fog; uniform vec2 far; uniform float light; uniform float clear; uniform float studio; uniform vec4 lamp[3];
 void main(){ vec4 px=texture(tex,uv); if(clear>0.5){ o=px; return; } vec3 n=-normalize(nn); float d=distance(eye,wp); float day=0.40+0.39*(1.0+dot(n,vec3(0.57735,0.57735,-0.57735))); float dim=0.40+0.52*max(dot(n,(eye-wp)/d),0.0);
- float lit=mix(dim,day,light); for(int i=0;i<3;i++){ lit+=lamp[i].w*(1.0-dot(n,lamp[i].xyz)); }
+ float lit=light*day+studio*(1.0-light)*dim; for(int i=0;i<3;i++){ lit+=lamp[i].w*(1.0-dot(n,lamp[i].xyz)); }
  float f=clamp((d-far.x)/(far.y-far.x),0.0,1.0); o=vec4(mix(px.rgb*min(lit,1.0),fog,f),1); }";
 const SKY_VS: &str = "out vec2 q; void main(){ q=vec2(gl_VertexID%2*4-1, gl_VertexID/2*4-1); gl_Position=vec4(q,0.99999,1); }";
 const SKY_FS: &str = "in vec2 q; out vec4 o; uniform mat4 inv; uniform sampler2D tex; uniform vec3 fog;
@@ -97,17 +97,27 @@ impl Batch {
 
 pub struct Camera { pub eye: Vec3, pub view: Mat4, pub proj: Mat4 }
 /// `fade` is where the fog starts, and where it hides everything.
-pub struct Scene { pub fog: Vec3, pub fade: (f32, f32), pub light: f32, pub time: f32, pub beam: bool, pub lamps: Vec<Lamp> }
+pub struct Scene { pub fog: Vec3, pub fade: (f32, f32), pub light: f32, pub time: f32, pub beam: bool, pub studio: bool, pub lamps: Vec<Lamp> }
 /// Light on the ground, or a shadow if `power` is below zero. It is full for half
 /// its reach. A `tall` one shines straight down, however high it is.
 pub struct Lamp { pub at: Vec3, pub reach: f32, pub power: f32, pub tall: bool }
-/// The light that fire throws on a model standing `at`: the way each goes and its
-/// strength, which in the original grows with the distance, out to the reach.
-/// Shadows and headlights, the `tall` ones, are left out.
-fn cast(lamps: &[&Lamp], at: Vec3) -> [f32; 12] {
+/// The lamps on a model standing `at`: the way each goes and its strength. The
+/// player's headlight, `beam` strong, shines the way the eye looks (`ahead`) and
+/// takes the first of three places. Fire and the other headlights in reach fill the
+/// rest, and their strength grows with the distance. They go by how near along the
+/// heading their near edge is, in whole cells. Shadows are left out.
+fn cast(lamps: &[Lamp], at: Vec3, eye: Vec3, ahead: Vec3, beam: f32) -> [f32; 12] {
     let mut out = [0.0; 12];
-    let lit = lamps.iter().filter(|l| !l.tall && l.power > 0.0 && l.at.distance(at) <= l.reach);
-    for (o, l) in out.chunks_exact_mut(4).zip(lit) {
+    let mut free = out.chunks_exact_mut(4);
+    // Full to 200 m deep, gone at 400.
+    let own = beam * (2.0 - (at - eye).dot(ahead) / 200.0).clamp(0.0, 1.0);
+    if own > 0.0 && let Some(o) = free.next() { o.copy_from_slice(&ahead.extend(0.5 * own).to_array()); }
+    let flat = vec3(ahead.x, 0.0, ahead.z).normalize_or_zero();
+    let edge = |l: &Lamp| ((l.at - eye).dot(flat) / CELL - (2.0 * l.reach / CELL + 3.0).ceil() / 2.0 + 1.0).floor();
+    // A tank's own headlight is exactly at its reach, and counts: allow for rounding.
+    let mut lit: Vec<&Lamp> = lamps.iter().filter(|l| l.power * 63.0 >= 0.5 && (0.14..=l.reach * 1.0001).contains(&l.at.distance(at))).collect();
+    lit.sort_by(|a, b| edge(a).total_cmp(&edge(b)));
+    for (l, o) in lit.into_iter().zip(free) {
         let way = at - l.at;
         o.copy_from_slice(&way.normalize_or_zero().extend(0.5 * l.power * way.length() / l.reach).to_array());
     }
@@ -170,7 +180,7 @@ impl Renderer {
             gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytes(&idx), glow::STATIC_DRAW);
             Ok(Self {
                 terrain: prog(TERRAIN_VS, TERRAIN_FS, &["vp", "at", "melt", "eye", "fog", "far", "time", "light", "lamp[0]", "power[0]", "lamps", "beam"])?,
-                model: prog(MODEL_VS, MODEL_FS, &["vp", "m", "eye", "fog", "far", "light", "clear", "lamp[0]"])?,
+                model: prog(MODEL_VS, MODEL_FS, &["vp", "m", "eye", "fog", "far", "light", "clear", "lamp[0]", "studio"])?,
                 sky: prog(SKY_VS, SKY_FS, &["inv", "fog"])?,
                 flat: prog(FLAT_VS, FLAT_FS, &["vp"])?, glass: prog(FLAT_VS, GLASS_FS, &["vp"])?,
                 ground: HashMap::new(), squares, frame: 0, sky_tex: None, water: None, atlas: None,
@@ -383,10 +393,13 @@ impl Renderer {
         mat(p, "vp", vp); v3(p, "eye", cam.eye); v3(p, "fog", s.fog);
         gl.uniform_2_f32(p.at["far"].as_ref(), s.fade.0, s.fade.1);
         gl.uniform_1_f32(p.at["light"].as_ref(), s.light);
+        gl.uniform_1_f32(p.at["studio"].as_ref(), s.studio as u8 as f32);
+        let ahead = -cam.view.row(2).truncate();
+        let beam = if s.beam { 1.0 - s.light } else { 0.0 };
         let paint = |clear: bool| for (name, m, pose) in items {
             let Some(model) = self.models.get(name).filter(|m| m.meshes.iter().any(|g| g.clear == clear)) else { continue };
             let at = pose_parts(&model.joints, *pose);
-            gl.uniform_4_f32_slice(self.model.at["lamp[0]"].as_ref(), &cast(&near, m.w_axis.truncate()));
+            gl.uniform_4_f32_slice(self.model.at["lamp[0]"].as_ref(), &cast(&s.lamps, m.w_axis.truncate(), cam.eye, ahead, beam));
             for g in model.meshes.iter().filter(|g| g.clear == clear) { mat(&self.model, "m", *m * at[g.part]); gl.bind_texture(glow::TEXTURE_2D, Some(g.tex)); gl.bind_vertex_array(Some(g.vao)); gl.draw_arrays(glow::TRIANGLES, 0, g.count); }
         };
         gl.uniform_1_f32(p.at["clear"].as_ref(), 0.0);
@@ -510,11 +523,17 @@ mod tests {
         println!("{:?}", count.map(|c| c / 40));
     }
     #[test]
-    fn fire_lights_models_within_its_reach() {
-        let lamp = |x, power, tall| Lamp { at: vec3(x, 0.0, 0.0), reach: 10.0, power, tall };
-        let l = [lamp(-20.0, 1.0, false), lamp(-4.0, -0.5, true), lamp(-8.0, 1.0, false)];
-        let got = cast(&l.iter().collect::<Vec<_>>(), Vec3::ZERO);
+    fn lamps_on_models() {
+        let lamp = |x, z, reach, power| Lamp { at: vec3(x, 0.0, z), reach, power, tall: false };
+        let got = cast(&[lamp(-20.0, 0.0, 10.0, 1.0), lamp(-4.0, 0.0, 10.0, -0.5), lamp(-8.0, 0.0, 10.0, 1.0)], Vec3::ZERO, Vec3::ZERO, Vec3::NEG_Z, 0.0);
         assert_eq!(got[..4], [1.0, 0.0, 0.0, 0.4]);
         assert_eq!(got[4..], [0.0; 8]);
+        // The headlight first; then the near edge counts, not the middle; the fourth is left out.
+        let l = [lamp(0.0, -60.0, 100.0, 0.2), lamp(0.0, -40.0, 112.0, 0.4), lamp(0.0, -100.0, 250.0, 0.6)];
+        let got = cast(&l, vec3(0.0, 0.0, -50.0), Vec3::ZERO, Vec3::NEG_Z, 0.8);
+        assert_eq!(got[..4], [0.0, 0.0, -1.0, 0.4]);
+        assert_eq!([got[7], got[11]], [0.5 * 0.6 * 50.0 / 250.0, 0.5 * 0.4 * 10.0 / 112.0]);
+        // Half as strong 300 m deep.
+        assert_eq!(cast(&[], vec3(0.0, 0.0, -300.0), Vec3::ZERO, Vec3::NEG_Z, 0.8)[3], 0.2);
     }
 }

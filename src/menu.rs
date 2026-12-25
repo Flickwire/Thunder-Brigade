@@ -282,7 +282,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
         }
         let front = if behind.is_some() { &none } else { &d.b };
         let laid = (d.s, d.dx, d.dy);
-        r.draw(size, &cam, &Scene { fog: Vec3::ZERO, fade: (1e6, 2e6), light: 0.4, time: 0.0, beam: false, lamps: vec![] }, None, &items, &Layers { fx: behind.as_ref().unwrap_or(&none), glass: &none, hud: front })?;
+        r.draw(size, &cam, &Scene { fog: Vec3::ZERO, fade: (1e6, 2e6), light: 0.4, time: 0.0, beam: false, studio: true, lamps: vec![] }, None, &items, &Layers { fx: behind.as_ref().unwrap_or(&none), glass: &none, hud: front })?;
         // The map, and the edge of its frame.
         if let (Some((page, edge)), At::Read(p)) = (&over, &mut at) && let Some(m) = p.brief.as_mut().and_then(|b| b.map.as_mut()) {
             m.draw(&r, &mut chart, a, size, MAP, laid, *page, dt)?;
@@ -321,7 +321,7 @@ fn loading(sh: &Shell, r: &mut Renderer, wrapper: &Archive) -> Result<(), String
     d.frame("LaserDot", 0, vec2(275.0, 331.0), Vec4::ONE);
     d.frame("LoadingText", 0, Vec2::ZERO, Vec4::ONE);
     let none = Batch::new(a.white);
-    r.draw(size, &Camera { eye: Vec3::ZERO, view: Mat4::IDENTITY, proj: Mat4::IDENTITY }, &Scene { fog: Vec3::ZERO, fade: (0.0, 1.0), light: 1.0, time: 0.0, beam: false, lamps: vec![] }, None, &[], &Layers { fx: &none, glass: &none, hud: &d.b })?;
+    r.draw(size, &Camera { eye: Vec3::ZERO, view: Mat4::IDENTITY, proj: Mat4::IDENTITY }, &Scene { fog: Vec3::ZERO, fade: (0.0, 1.0), light: 1.0, time: 0.0, beam: false, studio: false, lamps: vec![] }, None, &[], &Layers { fx: &none, glass: &none, hud: &d.b })?;
     sh.window.gl_swap_window();
     Ok(())
 }

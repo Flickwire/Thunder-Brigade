@@ -129,7 +129,7 @@ impl Looks {
             if i > 0 && day >= 0.51 && c < 30.0 { out.push(Lamp { at: u.pos, reach: 24.0, power: -0.5 * day * ((900.0 - c * c) / 611.0).min(1.0), tall: true }); }
             // Sensors that scan come with a headlight.
             let power = (1.0 - day) * ((6400.0 - c * c) / 2800.0).clamp(0.0, 1.0);
-            if i > 0 && u.active && power > 0.1 { out.push(Lamp { at: u.pos + thunder_brigade::sim::forward(u.yaw, 0.0) * 112.0, reach: 112.0, power, tall: true }); }
+            if i > 0 && u.active && power > 0.1 { out.push(Lamp { at: u.pos + thunder_brigade::sim::forward(u.yaw, u.pitch) * 112.0, reach: 112.0, power, tall: true }); }
         }
         out
     }
