@@ -456,7 +456,7 @@ mod tests {
         settle(&mut s);
         // It is played from where it is, which is said first.
         assert!(matches!(&s.page, Page::Done(n) if n.len() == 1) && s.end.is_none());
-        assert_eq!(fs::read_to_string(d.join("config/source")).unwrap(), format!("{}\n", d.join("Downloads/My Game").display()));
+        assert_eq!(fs::read_to_string(d.join("config/source")).unwrap(), format!("{}\n", d.join("Downloads").join("My Game").display()));
         s.press(Press::Select);
         assert_eq!(s.end, Some(true));
         fs::remove_dir_all(d).unwrap();
