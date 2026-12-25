@@ -62,6 +62,9 @@ fn every_mission_runs() {
     use thunder_brigade::{input::Intent, shape::Stock, sim::{DT, Standing, World}, terrain::Terrain};
     let Some(s) = game() else { return };
     let list: Vec<String> = s.list().map(|f| f.0.to_string()).filter(|f| f.ends_with(".sce")).collect();
+    // One mission can be picked out, and its progress shown.
+    let only = std::env::var("THUNDER_BRIGADE_ONLY").unwrap_or_default();
+    let list: Vec<String> = list.into_iter().filter(|f| f.contains(&only)).collect();
     let verbose = std::env::var_os("THUNDER_BRIGADE_VERBOSE").is_some();
     let models = &Archive::parse(s.read("3dmodels.dat").unwrap()).unwrap();
     std::thread::scope(|t| for part in list.chunks(list.len().div_ceil(2)) { let s = &s; t.spawn(move || for f in part {

@@ -8,22 +8,27 @@ const HEAD: &str = "#version 330 core\n";
 // Position comes from the vertex number, so the ground costs 16 bytes a point.
 // Far points slide to where the next coarser patch has them, which hides the
 // change from one to the other.
-const TERRAIN_VS: &str = "uniform mat4 vp; uniform vec3 at; uniform vec2 melt; uniform vec3 eye;
-layout(location=0) in vec2 h; layout(location=1) in vec4 c; layout(location=2) in vec4 cc; out vec4 col; out vec3 wp;
+const TERRAIN_VS: &str = "uniform mat4 vp; uniform vec3 at; uniform vec2 melt; uniform vec3 eye; uniform float light; uniform vec4 lamp[48]; uniform vec2 power[48]; uniform int lamps;
+layout(location=0) in vec2 h; layout(location=1) in vec4 c; layout(location=2) in vec4 cc; out vec4 col; out vec3 wp; out float lit;
 void main(){ vec2 p=vec2(at.x+float(gl_VertexID%65)*at.z, at.y-float(gl_VertexID/65)*at.z);
- float m=clamp((distance(eye.xz,p)-melt.x)/(melt.y-melt.x),0.0,1.0); wp=vec3(p.x,mix(h.x,h.y,m),p.y); col=mix(c,cc,m); gl_Position=vp*vec4(wp,1);}";
-const TERRAIN_FS: &str = "in vec4 col; in vec3 wp; out vec4 o; uniform vec3 eye; uniform vec3 fog; uniform vec2 far; uniform float time; uniform sampler2D water;
+ float m=clamp((distance(eye.xz,p)-melt.x)/(melt.y-melt.x),0.0,1.0); wp=vec3(p.x,mix(h.x,h.y,m),p.y); col=mix(c,cc,m); gl_Position=vp*vec4(wp,1);
+ lit=0.0; for(int i=0;i<lamps;i++){ vec3 d=lamp[i].xyz-wp; float r=lamp[i].w; float far=power[i].y>0.5?length(d.xz):length(d); lit+=power[i].x*clamp(2.0-2.0*far/r,0.0,1.0); } lit=clamp(lit,-light,2.0); }";
+const TERRAIN_FS: &str = "in vec4 col; in vec3 wp; in float lit; out vec4 o; uniform vec3 eye; uniform vec3 fog; uniform vec2 far; uniform float time; uniform float light; uniform vec3 beam; uniform sampler2D water;
 void main(){ float d=distance(eye,wp); vec3 c=col.rgb;
  if(col.a>0.5){ vec2 u=wp.xz/vec2(64.0,32.0); vec2 k=vec2(sin(time*0.9+u.y*9.0),cos(time*0.7+u.x*11.0))*0.012;
   c=0.98*mix(texture(water,u+k+time*vec2(0.021,0.013)).rgb,texture(water,u.xy*vec2(1.0,-1.0)-k.yx+vec2(0.37,0.61)-time*vec2(0.017,-0.019)).rgb,0.5); }
+ // In the dark, sensors that scan light up what is ahead.
+ float level=light; if(beam.x>0.0){ float cells=d/16.0; float wide=mix(0.5,0.9,min(cells/12.5,1.0)); float x=abs(gl_FragCoord.x/beam.y*2.0-1.0)*beam.z;
+  level=mix(light,1.0,clamp(2.0-cells/12.5,0.0,1.0)*clamp((wide-x)/0.34+0.5,0.0,1.0)); }
+ c=min(c*(level+lit),1.0);
  float f=clamp((d-far.x)/(far.y-far.x),0.0,1.0); o=vec4(mix(c,fog,f),1); }";
 const MODEL_VS: &str = "uniform mat4 vp; uniform mat4 m; layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in vec2 t;
 out vec3 nn; out vec2 uv; out vec3 wp; void main(){ vec4 w=m*vec4(p,1); wp=w.xyz; nn=mat3(m)*n; uv=t; gl_Position=vp*w; }";
 // Fitted to photographs of the original: a sun from the east, faded by the
 // mission's lighting towards a lamp at the eye.
-const MODEL_FS: &str = "in vec3 nn; in vec2 uv; in vec3 wp; out vec4 o; uniform sampler2D tex; uniform vec3 eye; uniform vec3 fog; uniform vec2 far; uniform float light;
-void main(){ vec3 n=-normalize(nn); float d=distance(eye,wp); float day=0.54+0.47*max(dot(n,vec3(0.456,0.89,-0.03)),0.0); float lamp=0.40+0.52*max(dot(n,(eye-wp)/d),0.0);
- float f=clamp((d-far.x)/(far.y-far.x),0.0,1.0); o=vec4(mix(texture(tex,uv).rgb*mix(lamp,day,light),fog,f),1); }";
+const MODEL_FS: &str = "in vec3 nn; in vec2 uv; in vec3 wp; out vec4 o; uniform sampler2D tex; uniform vec3 eye; uniform vec3 fog; uniform vec2 far; uniform float light; uniform float clear;
+void main(){ vec4 px=texture(tex,uv); if(clear>0.5){ o=px; return; } vec3 n=-normalize(nn); float d=distance(eye,wp); float day=0.54+0.47*max(dot(n,vec3(0.456,0.89,-0.03)),0.0); float lamp=0.40+0.52*max(dot(n,(eye-wp)/d),0.0);
+ float f=clamp((d-far.x)/(far.y-far.x),0.0,1.0); o=vec4(mix(px.rgb*mix(lamp,day,light),fog,f),1); }";
 const SKY_VS: &str = "out vec2 q; void main(){ q=vec2(gl_VertexID%2*4-1, gl_VertexID/2*4-1); gl_Position=vec4(q,0.99999,1); }";
 const SKY_FS: &str = "in vec2 q; out vec4 o; uniform mat4 inv; uniform sampler2D tex; uniform vec3 fog;
 void main(){ vec4 a=inv*vec4(q,1,1); vec3 d=normalize(a.xyz/a.w); float e=asin(clamp(d.y,-1.0,1.0))/1.5708; float az=atan(d.x,-d.z)/6.28318+0.0073;
@@ -33,7 +38,7 @@ const FLAT_FS: &str = "in vec4 col; in vec2 uv; out vec4 o; uniform sampler2D te
 const GLASS_FS: &str = "in vec4 col; in vec2 uv; out vec4 o; uniform sampler2D tex; void main(){ o=vec4(col.rgb*col.a*texture(tex,uv).a,1); }";
 
 struct Program { id: glow::Program, at: HashMap<&'static str, Option<glow::UniformLocation>> }
-struct GpuMesh { part: usize, vao: glow::VertexArray, count: i32, tex: glow::Texture }
+struct GpuMesh { part: usize, vao: glow::VertexArray, count: i32, tex: glow::Texture, clear: bool }
 struct GpuModel { joints: Vec<Joint>, meshes: Vec<GpuMesh> }
 /// A model to draw: its name, where, and how its moving parts are set.
 pub type Item = (String, Mat4, Pose);
@@ -56,18 +61,19 @@ impl Batch {
         for i in [0, 1, 2, 0, 2, 3] { self.push(p[i], t[i], c); }
     }
     fn corners(x: f32, y: f32, w: f32, h: f32) -> [Vec3; 4] { [vec3(x, y, 0.), vec3(x + w, y, 0.), vec3(x + w, y + h, 0.), vec3(x, y + h, 0.)] }
-    /// A soft-edged shape on the ground: a middle, and a ring of corners.
-    pub fn fan(&mut self, mid: Vec3, ring: &[Vec3], c: Vec4) { let w = self.white; for i in 0..ring.len() { self.push(mid, w, c); for p in [ring[i], ring[(i + 1) % ring.len()]] { self.push(p, w, c.with_w(c.w * 0.55)); } } }
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Vec4) { self.quad(Self::corners(x, y, w, h), c); }
     pub fn image(&mut self, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], c: Vec4) { self.sprite(Self::corners(x, y, w, h), uv, c); }
 }
 
 pub struct Camera { pub eye: Vec3, pub view: Mat4, pub proj: Mat4 }
 /// `fade` is where the fog starts, and where it hides everything.
-pub struct Scene { pub fog: Vec3, pub fade: (f32, f32), pub light: f32, pub time: f32 }
-/// Loose triangles, by when they are drawn: shadows on the ground, glowing
-/// effects, the parts of the display that brighten what is behind, and the rest.
-pub struct Layers<'a> { pub shadows: &'a Batch, pub fx: &'a Batch, pub glass: &'a Batch, pub hud: &'a Batch }
+pub struct Scene { pub fog: Vec3, pub fade: (f32, f32), pub light: f32, pub time: f32, pub beam: bool, pub lamps: Vec<Lamp> }
+/// Light on the ground, or a shadow if `power` is below zero. It is full for half
+/// its reach. A `tall` one shines straight down, however high it is.
+pub struct Lamp { pub at: Vec3, pub reach: f32, pub power: f32, pub tall: bool }
+/// Loose triangles, by when they are drawn: smoke and fire, the parts of the
+/// display that brighten what is behind, and the rest.
+pub struct Layers<'a> { pub fx: &'a Batch, pub glass: &'a Batch, pub hud: &'a Batch }
 
 pub struct Renderer {
     gl: glow::Context,
@@ -124,8 +130,8 @@ impl Renderer {
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(squares));
             gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytes(&idx), glow::STATIC_DRAW);
             Ok(Self {
-                terrain: prog(TERRAIN_VS, TERRAIN_FS, &["vp", "at", "melt", "eye", "fog", "far", "time"])?,
-                model: prog(MODEL_VS, MODEL_FS, &["vp", "m", "eye", "fog", "far", "light"])?,
+                terrain: prog(TERRAIN_VS, TERRAIN_FS, &["vp", "at", "melt", "eye", "fog", "far", "time", "light", "lamp[0]", "power[0]", "lamps", "beam"])?,
+                model: prog(MODEL_VS, MODEL_FS, &["vp", "m", "eye", "fog", "far", "light", "clear"])?,
                 sky: prog(SKY_VS, SKY_FS, &["inv", "fog"])?,
                 flat: prog(FLAT_VS, FLAT_FS, &["vp"])?, glass: prog(FLAT_VS, GLASS_FS, &["vp"])?,
                 ground: HashMap::new(), squares, frame: 0, sky_tex: None, water: None, atlas: None,
@@ -214,7 +220,7 @@ impl Renderer {
     pub fn add_model(&mut self, name: &str, m: &Model) -> Result<(), String> {
         let gl = &self.gl;
         let mut meshes = vec![];
-        let tex = m.textures.iter().map(|t| Self::texture(gl, t.w, t.h, &t.rgb)).collect::<Result<Vec<_>, _>>()?;
+        let tex = m.textures.iter().map(|t| Self::texture(gl, t.w, t.h, &t.rgba)).collect::<Result<Vec<_>, _>>()?;
         for (part, mesh) in m.parts.iter().enumerate().flat_map(|(i, p)| p.meshes.iter().map(move |m| (i, m))) {
             let v: Vec<f32> = mesh.tris.iter().flat_map(|v| [v.pos.x, v.pos.y, v.pos.z, v.normal.x, v.normal.y, v.normal.z, v.uv[0], v.uv[1]]).collect();
             unsafe {
@@ -223,7 +229,7 @@ impl Renderer {
                 gl.bind_buffer(glow::ARRAY_BUFFER, Some(gl.create_buffer()?));
                 gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&v), glow::STATIC_DRAW);
                 for (i, n, o) in [(0, 3, 0), (1, 3, 12), (2, 2, 24)] { gl.enable_vertex_attrib_array(i); gl.vertex_attrib_pointer_f32(i, n, glow::FLOAT, false, 32, o); }
-                meshes.push(GpuMesh { part, vao, count: mesh.tris.len() as i32, tex: tex[mesh.texture] });
+                meshes.push(GpuMesh { part, vao, count: mesh.tris.len() as i32, tex: tex[mesh.texture], clear: m.textures[mesh.texture].clear });
             }
         }
         self.models.insert(name.into(), GpuModel { joints: m.joints(), meshes });
@@ -255,6 +261,17 @@ impl Renderer {
             mat(p, "vp", vp); v3(p, "eye", cam.eye); v3(p, "fog", s.fog);
             gl.uniform_2_f32(p.at["far"].as_ref(), s.fade.0, s.fade.1);
             gl.uniform_1_f32(p.at["time"].as_ref(), s.time);
+            gl.uniform_1_f32(p.at["light"].as_ref(), s.light);
+            // The beam is as wide as the original's narrower screen.
+            gl.uniform_3_f32(p.at["beam"].as_ref(), s.beam as u8 as f32, size.0 as f32, size.0 as f32 / size.1.max(1) as f32 * 0.75);
+            let mut near: Vec<&Lamp> = s.lamps.iter().collect();
+            near.sort_by(|a, b| a.at.distance_squared(cam.eye).total_cmp(&b.at.distance_squared(cam.eye)));
+            near.truncate(48);
+            gl.uniform_1_i32(p.at["lamps"].as_ref(), near.len() as i32);
+            if !near.is_empty() {
+                gl.uniform_4_f32_slice(p.at["lamp[0]"].as_ref(), &near.iter().flat_map(|l| l.at.extend(l.reach).to_array()).collect::<Vec<_>>());
+                gl.uniform_2_f32_slice(p.at["power[0]"].as_ref(), &near.iter().flat_map(|l| [l.power, l.tall as u8 as f32]).collect::<Vec<_>>());
+            }
             gl.bind_texture(glow::TEXTURE_2D, self.water);
             let planes = { let r = vp.transpose(); [r.w_axis + r.x_axis, r.w_axis - r.x_axis, r.w_axis + r.y_axis, r.w_axis - r.y_axis, r.w_axis + r.z_axis] };
             for (key, quarter) in patches {
@@ -279,11 +296,13 @@ impl Renderer {
         mat(p, "vp", vp); v3(p, "eye", cam.eye); v3(p, "fog", s.fog);
         gl.uniform_2_f32(p.at["far"].as_ref(), s.fade.0, s.fade.1);
         gl.uniform_1_f32(p.at["light"].as_ref(), s.light);
-        for (name, m, pose) in items {
-            let Some(model) = self.models.get(name) else { continue };
+        let paint = |clear: bool| for (name, m, pose) in items {
+            let Some(model) = self.models.get(name).filter(|m| m.meshes.iter().any(|g| g.clear == clear)) else { continue };
             let at = pose_parts(&model.joints, *pose);
-            for g in &model.meshes { mat(p, "m", *m * at[g.part]); gl.bind_texture(glow::TEXTURE_2D, Some(g.tex)); gl.bind_vertex_array(Some(g.vao)); gl.draw_arrays(glow::TRIANGLES, 0, g.count); }
-        }
+            for g in model.meshes.iter().filter(|g| g.clear == clear) { mat(&self.model, "m", *m * at[g.part]); gl.bind_texture(glow::TEXTURE_2D, Some(g.tex)); gl.bind_vertex_array(Some(g.vao)); gl.draw_arrays(glow::TRIANGLES, 0, g.count); }
+        };
+        gl.uniform_1_f32(p.at["clear"].as_ref(), 0.0);
+        paint(false);
 
         gl.depth_func(glow::LEQUAL);
         gl.use_program(Some(self.sky.id));
@@ -293,13 +312,18 @@ impl Renderer {
         gl.bind_vertex_array(Some(self.empty));
         gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
+        // Glass, and then smoke and fire, over all that is solid.
         gl.enable(glow::BLEND);
+        gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        gl.depth_mask(false);
+        gl.use_program(Some(self.model.id));
+        gl.uniform_1_f32(self.model.at["clear"].as_ref(), 1.0);
+        paint(true);
         gl.bind_vertex_array(Some(self.batch.0));
         gl.bind_texture(glow::TEXTURE_2D, self.atlas);
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.batch.1));
-        gl.depth_mask(false);
         let flat = screen(size.0 as f32, size.1 as f32);
-        for (b, m, from, to) in [(l.shadows, vp, glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA), (l.fx, vp, glow::SRC_ALPHA, glow::ONE), (l.glass, flat, glow::DST_COLOR, glow::ONE), (l.hud, flat, glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA)] {
+        for (b, m, from, to) in [(l.fx, vp, glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA), (l.glass, flat, glow::DST_COLOR, glow::ONE), (l.hud, flat, glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA)] {
             if m == flat { gl.disable(glow::DEPTH_TEST); }
             gl.blend_func(from, to);
             let p = if from == glow::DST_COLOR { &self.glass } else { &self.flat };

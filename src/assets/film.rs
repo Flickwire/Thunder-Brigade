@@ -37,7 +37,7 @@ impl Film {
         let sound = fmt.and_then(|(tag, ch, rate, align)| {
             let raw: Vec<u8> = sound_at.iter().flat_map(|&(a, b)| &data[a..b]).copied().collect();
             let samples = match tag { 1 => raw.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect(), 0x11 => ima(&raw, ch, align), _ => return None };
-            ((1..=2).contains(&ch) && rate > 0).then_some(Sound { rate: rate as u32, channels: ch, samples, looped: false, range: f32::MAX })
+            ((1..=2).contains(&ch) && rate > 0).then_some(Sound { rate: rate as u32, channels: ch, samples, looped: false, range: f32::MAX, level: 0.0 })
         });
         Ok(Self { w, h, fps, sound, data, frames, next: 0, video: Cinepak::new(w, h) })
     }
