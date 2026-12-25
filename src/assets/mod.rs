@@ -2,6 +2,7 @@
 pub mod audio;
 pub mod cach;
 pub mod cd;
+pub mod draft;
 pub mod film;
 pub mod gauges;
 pub mod image;

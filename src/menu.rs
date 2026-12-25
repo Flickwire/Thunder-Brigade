@@ -1,6 +1,6 @@
 //! The main menu, briefings, debriefings and information pages, and the pilot's
 //! record, drawn with the original's art in the original's places.
-use crate::{Shell, holo::{self, Desk, Go, Holo, Trouble}, hud::Pen, map, mixer::Audio, nav::{Hands, Nav}, options::{Options, replace, set_aside}, pages::{Inserts, inside, lay}, render::{Batch, Camera, Layers, Renderer, Scene, perspective}, report, saves::{Ratings, Resume, Shelf}};
+use crate::{Shell, editor::Editor, holo::{self, Desk, Go, Holo, Trouble}, hud::Pen, map, mixer::Audio, nav::{Hands, Nav}, options::{Options, replace, set_aside}, pages::{Inserts, inside, lay}, render::{Batch, Camera, Layers, Renderer, Scene, perspective}, report, saves::{Ratings, Resume, Shelf}};
 use glam::{Mat4, Vec2, Vec3, Vec4, vec2, vec3, vec4};
 use sdl3::{event::{Event as Sdl, WindowEvent}, keyboard::Keycode};
 use serde::{Deserialize, Serialize};
@@ -89,7 +89,8 @@ pub enum Choice { Play { mission: String, kind: Kind, difficulty: usize, resume:
 /// What to open the menus on. A scenario may come with a result for the list of
 /// the best ones.
 pub enum Start { Main, /// A mission's briefing, at one of its pages; for taking pictures.
-    Brief(String, usize), List(bool, Option<(f32, f32)>), Debrief { art: String, pages: Vec<Page>, awards: Vec<Bonus>, /// After the campaign's final mission.
+    Brief(String, usize), /// The scenario editor; for taking pictures.
+    Edit(String), List(bool, Option<(f32, f32)>), Debrief { art: String, pages: Vec<Page>, awards: Vec<Bonus>, /// After the campaign's final mission.
     last: bool } }
 
 /// The game's pages, and what the player has open of them.
@@ -105,7 +106,7 @@ struct Reader {
 }
 struct Brief { art: String, pages: Vec<Page>, page: usize, next: Option<(String, Kind)>, awards: Vec<Bonus>, map: Option<map::Brief> }
 
-enum At { Main { pick: usize, dot: Vec2, leave: Option<Instant> }, Holo(Box<Holo>), Read(Box<Reader>) }
+enum At { Main { pick: usize, dot: Vec2, leave: Option<Instant> }, Holo(Box<Holo>), Read(Box<Reader>), Edit(Box<Editor>) }
 
 /// The mission's own name, from its path.
 pub fn short(path: &str) -> String {
@@ -146,6 +147,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
     let mut at = match start {
         Start::Main => home(0),
         Start::Brief(mission, n) => { let mut b = brief(src, &mission, Kind::Single)?; if let At::Read(r) = &mut b && let Some(b) = &mut r.brief { b.page = n.min(b.pages.len() - 1); } b }
+        Start::Edit(mission) => At::Edit(Box::new(Editor::open(src, &mission)?)),
         Start::List(true, _) => At::Holo(Box::new(Holo::campaign(&desk))),
         Start::List(_, best) => At::Holo(Box::new(Holo::scenario(&desk, best))),
         Start::Debrief { art, pages, awards, .. } => At::Read(Box::new(Reader::new(Some(Brief { art, pages, page: 0, next: None, awards, map: None })))),
@@ -240,9 +242,15 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
                     Some(Go::Main) => go = Some(home(if h.campaign { 2 } else { 3 })),
                     Some(Go::Decorations) => go = Some(At::Read(Box::new(Reader { open: book.find("Decorations").into_iter().collect(), ..Reader::new(None) }))),
                     Some(Go::Brief(i)) => match brief(src, &missions[i], Kind::Campaign(i)) { Ok(b) => go = Some(b), Err(e) => trouble = unreadable(&e) },
+                    Some(Go::Edit(m)) => match Editor::open(src, &m) { Ok(e) => go = Some(At::Edit(Box::new(e))), Err(e) => trouble = unreadable(&e) },
                     Some(Go::Play(m)) => play = Some((m, Kind::Single, None)),
                     Some(Go::Battle(c, r)) => play = Some((r.battle.mission.clone(), c.map_or(Kind::Single, Kind::Campaign), Some(r))),
                 }
+            }
+            At::Edit(e) => {
+                backdrop(&mut d, "ScenarioEditorBackground", size);
+                if e.run(&mut d, &book, &nav, &hands, src, dt, &click).is_some() { go = Some(At::Holo(Box::new(Holo::scenario(&desk, None)))); }
+                asks = e.typing();
             }
             At::Read(p) => {
                 let next = p.run(&mut d, &book, &nav, &hands, desk.career, desk.options, size, &click);
@@ -303,6 +311,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
             m.draw(&r, &mut chart, a, size, MAP, laid, *page, dt, desk.options.access.colors)?;
             r.over(size, edge, [0, 0, size.0 as i32, size.1 as i32]);
         }
+        if let At::Edit(e) = &mut at { e.over(&r, &mut chart, a, size, laid)?; }
         frame += 1;
         if let Some(f) = &sh.shot && frame >= 3 && (over.is_none() || matches!(&at, At::Read(p) if p.brief.as_ref().and_then(|b| b.map.as_ref()).is_none_or(|m| m.ready()))) { fs::write(f, r.capture(size)).map_err(|e| e.to_string())?; return Ok(Choice::Quit); }
         sh.window.gl_swap_window();
@@ -359,6 +368,7 @@ impl At {
     fn pictures(&self, book: &Book, wrapper: &Archive) -> Vec<String> {
         let mut v: Vec<String> = match self {
             At::Main { .. } => ["MainScreenBackground", "MainScreenText", "LaserDot", "GameDoneButton"].map(Into::into).into(),
+            At::Edit(e) => e.pictures(),
             At::Holo(_) => ["HoloScreen", "HoloAnim", "HoloSBUpArrow", "HoloSBDownArrow", "HoloSBVerThumb", "HoloExit", "GameDoneButton"].map(Into::into).into(),
             At::Read(p) => {
                 let mut v = vec!["BackButton".to_string(), "MoreButton".into(), "StartButton".into(), "NextButton".into(), "GameDoneButton".into()];

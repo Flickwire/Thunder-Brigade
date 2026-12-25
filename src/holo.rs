@@ -30,7 +30,7 @@ pub fn trouble(t: &mut Trouble, d: &mut Pen, nav: &Nav, hands: &Hands) -> bool {
 }
 
 /// What the player asked for that leaves this screen.
-pub enum Go { Main, Decorations, Brief(usize), Play(String), Battle(Option<usize>, Resume) }
+pub enum Go { Main, Edit(String), Decorations, Brief(usize), Play(String), Battle(Option<usize>, Resume) }
 
 struct Column { items: Vec<(&'static str, bool)>, pick: usize }
 enum Over {
@@ -88,7 +88,7 @@ impl Holo {
             }
             let mates = match mates { 0 => "No wingmen".into(), n @ 1 => format!("{n} wingman"), n => format!("{n} wingmen") };
             self.info = [short(&k.options.scenario), who, mates, format!("Difficulty: {}", DIFFICULTIES[k.options.difficulty])].map(|t| (t, String::new())).into();
-            vec![("Play Scenario", s.is_some()), ("Load Scenario", true), ("Edit Scenario", false), ("Scenario Ratings", !k.ratings.of(&k.options.scenario, &self.print).is_empty()), ("Exit To Main Menu", true)]
+            vec![("Play Scenario", s.is_some()), ("Load Scenario", true), ("Edit Scenario", s.is_some()), ("Scenario Ratings", !k.ratings.of(&k.options.scenario, &self.print).is_empty()), ("Exit To Main Menu", true)]
         };
         match self.columns.first_mut() { Some(c) => c.items = items, None => self.columns.push(Column { items, pick: 0 }) }
     }
@@ -120,6 +120,7 @@ impl Holo {
                 let pick = k.singles.iter().position(|m| *m == k.options.scenario).unwrap_or(0);
                 self.over = list(k.singles.iter().map(|m| Head::named(short(m))).collect(), pick);
             }
+            (false, 1, 2) => return Ok(Some(Go::Edit(k.options.scenario.clone()))),
             (false, 1, 3) => self.over = Some(Over::Ratings { rows: k.ratings.of(&k.options.scenario, &self.print).into_iter().map(|r| (r.name, r.rating)).collect(), first: 0 }),
             (false, 1, _) => return Ok(Some(Go::Main)),
             (true, 2, 0) => return Ok(Some(Go::Brief(k.career.done))),

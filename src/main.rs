@@ -1,6 +1,7 @@
 // On Windows, no console opens beside the game; `os` joins one that's there.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 mod bar;
+mod editor;
 mod films;
 mod helm;
 mod holo;
@@ -251,7 +252,7 @@ fn play(args: &[String]) -> Res<()> {
     let (mut career, mut trouble) = match Career::load() { Ok(c) => (c, None), Err(e) => { eprintln!("{e}"); (Career::default(), Some("File read error".to_string())) } };
     let mut at = Start::Main;
     sh.shot = value("--shot").cloned();
-    if let Some(m) = value("--brief") { at = Start::Brief(m.clone(), value("--page").and_then(|n| n.parse().ok()).unwrap_or(0)); } else if flag("--campaign") { at = Start::List(true, None); }
+    if let Some(m) = value("--brief") { at = Start::Brief(m.clone(), value("--page").and_then(|n| n.parse().ok()).unwrap_or(0)); } else if let Some(m) = value("--edit") { at = Start::Edit(m.clone()); } else if flag("--campaign") { at = Start::List(true, None); }
     let films = !flag("--nointro") && sh.shot.is_none();
     if films && matches!(at, Start::Main) && !films::no_opening(&src) && !films::play(&mut sh, &src, &sound, &films::OPENING)? { return Ok(()); }
     // A save made in battle goes straight back into it.
