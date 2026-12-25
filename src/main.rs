@@ -342,7 +342,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
     let _ctx = sh.context()?;
     let wrapper = Archive::parse(read("wrapper.dat")?)?;
     let book = Book::parse(&wrapper)?;
-    let mut atlas = Atlas::load(&Archive::parse(read("sprites.dat")?)?, &wrapper, &models, sh.window.size_in_pixels().1.div_ceil(480) as usize)?;
+    let mut atlas = Atlas::load(&Archive::parse(read("sprites.dat")?)?, &wrapper, &models, sh.window.size_in_pixels().1.div_ceil(480) as usize, hud::detail(sh.window.size_in_pixels().1))?;
     let mut clip = value("--clip").map(fs::File::create).transpose().map_err(|e| e.to_string())?;
     let mut clip_sound = value("--clip-sound").map(fs::File::create).transpose().map_err(|e| e.to_string())?;
     let mut r = Renderer::new(sh.gl())?;
@@ -366,6 +366,8 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
     let mut helm = Helm::new(sh, src, &book, sortie, options);
     let mut alerts: Vec<(String, f32)> = vec![];
     let (mut primary, mut secondary) = ((String::new(), 0.0f32), (String::new(), 0.0f32));
+    // Whether the message shown is the one being spoken.
+    let mut spoken = false;
     let (mut shake, mut acc, mut last) = (0.0f32, 0.0f32, Instant::now());
     let frames: u32 = value("--frames").and_then(|v| v.parse().ok()).unwrap_or(120);
     let (mut frame, mut quiet) = (0, false);
@@ -406,7 +408,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
                     intent = intent.held_only();
                     sound.say(None);
                     sound.music(track(src, tune));
-                    (primary.1, secondary.1) = (0.0, 0.0);
+                    (primary.1, secondary.1, spoken) = (0.0, 0.0, false);
                     alerts.clear();
                 }
                 Deed::Skip => { helm.skipped = true; world.outcome = Outcome::Won; }
@@ -452,11 +454,18 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
             }
             let (ear, yaw) = (world.player().pos, world.player().yaw);
             if world.outcome == Outcome::Playing { helm.why.clear(); }
+            let (mut worded, mut voiced) = (false, false);
+            let captions = helm.access().captions;
             for e in std::mem::take(&mut happened) {
                 let rumble = match &e {
                     Event::Fired(n, w) => { sound.play(n, 1.0); if matches!(*w, MISSILE | PLASMA) { (0.5, 0.3, 120) } else { (0.0, 0.25, 50) } }
-                    Event::Sound(n, at) => { sound.play_at(n, *at, ear, yaw, 0.0); continue }
-                    Event::Warning(n) => { sound.play(n, 1.0); continue }
+                    Event::Sound(n, at) => {
+                        sound.play_at(n, *at, ear, yaw, 0.0);
+                        // The countdown of a long-range missile that lands close by.
+                        if captions && *n == "WeapLaserCount2" && at.distance(ear) < 160.0 { warn(&mut alerts); }
+                        continue
+                    }
+                    Event::Warning(n) => { sound.play(n, 1.0); if captions && *n == "Alarm05" { warn(&mut alerts); } continue }
                     Event::Crash(w, at) => {
                         let own = at.distance(ear) < 1.0;
                         if own || (at.distance(ear) < 320.0 && (*at - ear).dot(forward(yaw, 0.0)) > 0.0) { sound.play_at(if *w > 0.35 { "Collis01" } else if *w > 0.1 { "Collis02" } else { "Collis03" }, *at, ear, yaw, 15.0 * (w - 1.0) - if own { 0.0 } else { 10.0 }); }
@@ -464,16 +473,17 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
                     }
                     Event::Notice(t) => { secondary = (t.clone(), 4.0); continue }
                     // The mission's own words come just before this, if it has any.
-                    Event::Accomplished => { if helm.why.is_empty() { primary = ("Mission completed!".into(), 5.0); sound.say(src.later("voiceover/IngameMissionCompleted.wav").ok()); } (0.3, 0.3, 250) }
+                    Event::Accomplished => { if helm.why.is_empty() { primary = ("Mission completed!".into(), 5.0); sound.say(src.later("voiceover/IngameMissionCompleted.wav").ok()); (worded, voiced) = (true, true); } (0.3, 0.3, 250) }
                     Event::Hurt(d, jolt) => { shake = shake.max(*jolt); ((0.3 + d / 60.0).min(1.0), 0.4, 180) }
                     Event::Alert(t) => { alerts.push((t.clone(), 5.0)); if alerts.len() > 3 { alerts.remove(0); } continue }
                     Event::Killed(_) => (0.4, 0.0, 200),
-                    Event::Message(m, voice) => { if !m.is_empty() { primary = (tidy(m), 7.0); helm.why = tidy(m); } if !voice.is_empty() { sound.say(src.later(&format!("voiceover/{voice}")).ok()); } continue }
+                    Event::Message(m, voice) => { if !m.is_empty() { primary = (tidy(m), 7.0); helm.why = tidy(m); worded = true; } if !voice.is_empty() { sound.say(src.later(&format!("voiceover/{voice}")).ok()); voiced = true; } continue }
                     Event::Selected(n) => { secondary = (format!("{n} selected"), 2.5); sound.play("WrapperWeaponSel2", 0.5); (0.0, 0.12, 30) }
                     Event::Ended(_) => (0.8, 0.8, 500),
                 };
                 sh.rumble(rumble);
             }
+            spoken = speaks(spoken, worded, voiced);
             if let Some(t) = &mut timer { t.lap(Part::Events); }
         }
         if lesson.as_ref().is_some_and(|l| l.over) { return Ok(End::Left); }
@@ -508,11 +518,11 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
             }
         }
         items.extend(looks.models(&world));
-        let on = |m: &'_ (String, f32)| m.1 > 0.0 && !m.0.is_empty();
+        let held = helm.access().captions && spoken && sound.talking();
         let screen = hud::draw(&atlas, &hud::View {
             world: &world, cam: &cam, size, map: map.open, alerts: &alerts, tint: sce.hud, alert_tint: sce.alert, lesson: lesson.as_ref(), pad: helm.pad(), original: helm.original(), access: helm.access(),
             hint: (world.may_finish() && world.outcome == Outcome::Playing).then_some(if helm.pad() { "Press 'View' to finish" } else { "Press 'F' to finish" }),
-            primary: on(&primary).then_some(&primary.0), secondary: on(&secondary).then_some(&secondary.0),
+            primary: shows(&primary, held).then_some(&primary.0), secondary: shows(&secondary, false).then_some(&secondary.0),
         });
         scene.time = world.time;
         let below = screen.2;
@@ -529,7 +539,8 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
         if map.open {
             let (all, at) = ([0, 0, size.0 as i32, size.1 as i32], map::Map::inset(size));
             let small = (at[2] as u32, at[3] as u32);
-            let [symbols, over, pointer] = map.frame(&mut world, &atlas, size, dt, !paused && !helm.open(), below);
+            let large = if helm.access().large { hud::big(s) } else { 1.0 };
+            let [symbols, over, pointer] = map.frame(&mut world, &atlas, size, dt, !paused && !helm.open(), below, large);
             map.ground(&r, &world, size)?;
             r.over(size, &symbols, all);
             r.port = Some(at);
@@ -578,6 +589,21 @@ fn watch(sh: &Shell, r: &Renderer, mission: &str, (detail, video): (options::Det
 
 /// Mission text carries a few escapes and tags meant for other screens.
 fn tidy(s: &str) -> String { s.replace("<br>", " ").replace("\\n", " ").replace("\\/", "/").replace("\\\"", "\"").trim().into() }
+
+/// Whether a message is up: until its time is over, or for as long as it's held.
+fn shows(m: &(String, f32), held: bool) -> bool { !m.0.is_empty() && (m.1 > 0.0 || held) }
+
+/// Whether the message shown is the one being spoken, after things that happened
+/// together gave words, a voice, both or neither.
+fn speaks(was: bool, worded: bool, voiced: bool) -> bool { if voiced { worded } else { was && !worded } }
+
+/// Says in words what an alarm says in sound. The original has no words for it.
+fn warn(alerts: &mut Vec<(String, f32)>) {
+    const SAYS: &str = "Missile incoming";
+    alerts.retain(|a| a.0 != SAYS);
+    alerts.push((SAYS.into(), 5.0));
+    if alerts.len() > 3 { alerts.remove(0); }
+}
 
 /// Test driver: chases the current target, else the waypoint, else ahead.
 fn autopilot(w: &World) -> Intent {
@@ -650,6 +676,24 @@ impl Eye {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spoken_message_stays_while_the_voice_does() {
+        let message = |left| ("Words".to_string(), left);
+        // Spoken: it outlasts its time for as long as there's talking.
+        let spoken = super::speaks(false, true, true);
+        assert!(super::shows(&message(-3.0), spoken));
+        assert!(!super::shows(&message(-3.0), spoken && false));
+        // Its time comes first, though, and nothing else is kept.
+        assert!(super::shows(&message(1.0), false) && !super::shows(&message(0.0), false) && !super::shows(&(String::new(), 1.0), true));
+        // Other things happening don't change that; another voice or message does.
+        assert!(super::speaks(true, false, false));
+        assert!(!super::speaks(true, false, true) && !super::speaks(true, true, false) && !super::speaks(false, false, false));
+        let mut alerts = vec![("Damage".to_string(), 1.0)];
+        super::warn(&mut alerts);
+        super::warn(&mut alerts);
+        assert_eq!(alerts, [("Damage".to_string(), 1.0), ("Missile incoming".into(), 5.0)]);
+    }
     use sdl3::event::WindowEvent;
     #[test]
     fn queued_presses_are_dropped_but_quit_and_window_kept() {

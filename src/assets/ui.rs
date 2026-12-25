@@ -74,8 +74,9 @@ pub const WINDOWS: [&str; 7] = ["GameCloseButton", "GameDoneButton", "GameSBUpAr
 const TRAILS: [(&str, &str, usize); 4] = [("trail", "RailgunShort", 0), ("trail long", "RailgunLong", 0), ("trail near", "RailgunComplex", 0), ("puff", "RailgunComplex", 1)];
 
 impl Atlas {
-    /// `s` is how many screen pixels one original pixel covers, rounded up.
-    pub fn load(sprites: &Archive, wrapper: &Archive, models: &Archive, s: usize) -> Result<Self, String> {
+    /// `s` is how many screen pixels one original pixel covers, rounded up, and
+    /// `large` how much the copies for large letters are enlarged.
+    pub fn load(sprites: &Archive, wrapper: &Archive, models: &Archive, s: usize, large: usize) -> Result<Self, String> {
         let mut all = vec![];
         // The trails of shots, which the original keeps as models.
         for (name, model, material) in TRAILS {
@@ -88,7 +89,9 @@ impl Atlas {
         for name in ["MapBitmaps", "GameMapZoomIn", "GameMapZoomOut"] { all.push((name.into(), image::frames(wrapper.named(name)?).map_err(|e| format!("{name}: {e}"))?)); }
         // Buttons of the windows that open over a battle.
         for name in wrapper.names.keys().filter(|n| WINDOWS.contains(&n.as_str()) || (n.starts_with("Scenario") || n.ends_with("PageButton")) && n.ends_with("Button")) { all.push((name.clone(), image::frames(wrapper.named(name)?).map_err(|e| format!("{name}: {e}"))?)); }
-        Self::build(all, s)
+        // Copies for large letters, and the numbers' boxes that grow with them.
+        let big: Vec<_> = all.iter().filter(|a| a.0.ends_with("HudFont") || matches!(a.0.as_str(), "MediumFont" | "SmallFont" | "spd_frame" | "nrg_frame" | "ammo_frame")).map(|(n, v)| (format!("{n}+"), v.iter().map(|b| scale::enlarge(n, 0, b, large.clamp(1, 8))).collect::<Vec<_>>(), large.clamp(1, 8))).collect();
+        Self::build(all, s, big)
     }
 
     /// Interface pictures, with the fonts to go over them.
@@ -96,17 +99,18 @@ impl Atlas {
         let mut all = vec![];
         for name in names { all.push((name.to_string(), if *name == "LaserDot" { vec![laser(s.clamp(1, 6))] } else { image::frames(wrapper.named(name)?).map_err(|e| format!("{name}: {e}"))? })); }
         for name in ["SmallFont", "BigFont", "MediumFont", "SmallHudFont", "BigHudFont"] { all.push((name.into(), font(wrapper.named(name)?)?)); }
-        Self::build(all, s)
+        Self::build(all, s, vec![])
     }
 
-    fn build(all: Vec<(String, Vec<Bitmap>)>, s: usize) -> Result<Self, String> {
+    /// `ready` are enlarged already, each with by how much.
+    fn build(all: Vec<(String, Vec<Bitmap>)>, s: usize, ready: Vec<(String, Vec<Bitmap>, usize)>) -> Result<Self, String> {
         // Explosions are blurry and drawn at any size, so they gain nothing.
         let all: Vec<_> = all.into_iter().map(|(n, v)| {
             let s = if matches!(n.as_str(), "RExplosion" | "building_explosion" | "plasma" | "ground" | "regen" | "trail" | "trail long" | "trail near" | "puff") { 1 } else { s.clamp(1, 6) };
             if n == "LaserDot" { return (n, s, v); }
             let v: Vec<Bitmap> = v.iter().enumerate().map(|(i, b)| scale::enlarge(&n, i, b, s)).collect();
             (n, s, v)
-        }).collect();
+        }).chain(ready.into_iter().map(|(n, v, s)| (n, s, v))).collect();
         [2048, 4096, 8192].into_iter().find_map(|size| Self::pack(&all, size)).ok_or_else(|| "interface art doesn't fit the atlas".into())
     }
 
@@ -132,7 +136,8 @@ impl Atlas {
         Some(Self { size, rgba, seen, white: [0.5 / size as f32; 2], frames: all.iter().map(|a| a.0.clone()).zip(frames).collect() })
     }
 
-    pub fn frames(&self, name: &str) -> &[Frame] { self.frames.get(name).map_or(&[], |f| f) }
+    /// A large copy, named with a "+", falls back to the plain one.
+    pub fn frames(&self, name: &str) -> &[Frame] { self.frames.get(name).or_else(|| self.frames.get(name.strip_suffix('+')?)).map_or(&[], |f| f) }
     pub fn width(&self, font: &str, text: &str) -> f32 { let f = self.frames(font); text.chars().filter_map(|c| f.get(c as usize)).map(|g| g.w).sum() }
     /// Sizes without pictures, for trying out layouts.
     pub fn blank(frames: Vec<(String, Vec<Frame>)>) -> Self { Self { size: 1, rgba: vec![255; 4], seen: vec![1], white: [0.5; 2], frames: frames.into_iter().collect() } }

@@ -2,7 +2,7 @@
 //!
 //! Places are in cells here, x east and y north, and everything on the screen is
 //! laid out as on the original's 640x480 one.
-use crate::{hud::{Pen, title}, render::{Batch, FLAT_VS, Program, Renderer, screen}};
+use crate::{hud::{Pen, face, title, zoomed}, render::{Batch, FLAT_VS, Program, Renderer, screen}};
 use glam::{Vec2, Vec3, Vec4, ivec2, vec2, vec3, vec4};
 use glow::HasContext;
 use sdl3::{event::Event as Sdl, keyboard::Keycode, mouse::MouseButton, video::Window};
@@ -134,7 +134,7 @@ fn pick(v: &View, list: &[Mark], p: Vec2, slack: f32, size: impl Fn(usize) -> Ve
     hit.or_else(|| (0..list.len()).rev().filter(|i| near(i) < slack).min_by(|a, b| near(a).total_cmp(&near(b))))
 }
 
-fn symbols(d: &mut Pen, v: &View, list: &[Mark], line: &[Vec2], lit: Option<usize>, chosen: Option<u32>) {
+fn symbols(d: &mut Pen, v: &View, list: &[Mark], line: &[Vec2], lit: Option<usize>, chosen: Option<u32>, k: f32) {
     let n = v.icons();
     let put = |d: &mut Pen, f: usize, at: Vec2| if let Some(g) = d.a.frames("MapBitmaps").get(f).copied() { d.frame("MapBitmaps", f, corner(v, at, g.w, g.h), WHITE); };
     let shown = |at: Vec2| { let p = v.place(at); p.cmpgt(Vec2::splat(-40.0)).all() && p.cmplt(v.size + 40.0).all() };
@@ -153,7 +153,9 @@ fn symbols(d: &mut Pen, v: &View, list: &[Mark], line: &[Vec2], lit: Option<usiz
         if m.id.is_some() && m.id == chosen { put(d, 393 + n, m.at); }
         if v.zoom >= 0 && let Some(name) = &m.crew {
             let p = corner(v, m.at, 0.0, 0.0);
-            d.aligned("SmallHudFont", p.x, p.y + 13.0, 0.5, name, vec4(0.106, 0.482, 0.0, 1.0));
+            let (c, at) = (vec4(0.106, 0.482, 0.0, 1.0), p + vec2(0.0, 13.0));
+            if k == 1.0 { d.aligned("SmallHudFont", at.x, at.y, 0.5, name, c); }
+            else { let half = (d.a.width("SmallHudFont", name) / 2.0).floor(); zoomed(d, at, k, |d| d.text(face("SmallHudFont", k), at.x - half, at.y, name, c)); }
         }
     }
 }
@@ -258,8 +260,10 @@ impl Map {
 
     /// Acts on what the player did, and draws the symbols, then what goes over
     /// the small view, and the pointer. Without `live` nothing can be clicked.
-    /// `below` is where there is room for the name of what is pointed at.
-    pub fn frame(&mut self, w: &mut World, a: &Atlas, size: (u32, u32), dt: f32, live: bool, below: f32) -> [Batch; 3] {
+    /// `below` is where there is room for the name of what is pointed at, and `k`
+    /// how large the names and the wingmen's lines are.
+    #[allow(clippy::too_many_arguments)]
+    pub fn frame(&mut self, w: &mut World, a: &Atlas, size: (u32, u32), dt: f32, live: bool, below: f32, k: f32) -> [Batch; 3] {
         let wide = size.0 as f32 / size.1 as f32 * 480.0;
         if self.at.is_nan() { self.at = vec2(wide, 480.0) / 2.0; }
         self.at = (self.at + self.push * vec2(1.0, -1.0) * self.push.length() * 420.0 * dt).clamp(Vec2::ZERO, vec2(wide, 480.0) - 1.0);
@@ -275,7 +279,9 @@ impl Map {
         for (_, l) in &crew { wide_line[0] = a.width("SmallHudFont", &l[0]).max(wide_line[0]); }
         let columns = [CREW.0, CREW.0 + wide_line[0] + 10.0, CREW.0 + wide_line[0] + wide_line[1] + 20.0];
         let row = |i: usize| 468.0 - (crew.len() - i) as f32 * CREW.1;
-        let line = (0..crew.len()).find(|&i| within(CREW.0, row(i), columns[2] + a.width("SmallHudFont", &crew[i].1[2]) - CREW.0, CREW.1));
+        // Large lines grow up and right from the foot of the first column.
+        let foot = vec2(CREW.0, 468.0);
+        let line = (0..crew.len()).find(|&i| within(CREW.0, foot.y + (row(i) - foot.y) * k, (columns[2] + a.width("SmallHudFont", &crew[i].1[2]) - CREW.0) * k, CREW.1 * k));
 
         let list = marks(w, &self.flags);
         let v = self.view(w, size);
@@ -295,13 +301,14 @@ impl Map {
 
         let pen = || Pen { b: Batch::new(a.white), glass: Batch::new(a.white), a, s: v.s, dx: 0.0, dy: 0.0 };
         let mut under = pen();
-        symbols(&mut under, &v, &list, &self.line, hit.filter(|_| live), self.chosen);
+        symbols(&mut under, &v, &list, &self.line, hit.filter(|_| live), self.chosen, k);
 
         let mut d = pen();
         frame(&mut d);
-        for (i, (_, l)) in crew.iter().enumerate() { for (x, t) in columns.iter().zip(l) { d.text("SmallHudFont", *x, row(i), t, if line == Some(i) && live { WHITE } else { GREY }); } }
+        zoomed(&mut d, foot, k, |d| for (i, (_, l)) in crew.iter().enumerate() { for (x, t) in columns.iter().zip(l) { d.text(face("SmallHudFont", k), *x, row(i), t, if line == Some(i) && live { WHITE } else { GREY }); } });
         for (name, x, step, on) in buttons { if on { let over = button == Some(step) && live; d.frame(name, if over && self.held { 2 } else { over as usize }, vec2(x, 432.0), WHITE); } }
-        if let Some(i) = hit && live { d.text("SmallFont", 10.0, below, &list[i].name, WHITE); }
+        let named = vec2(10.0, if k == 1.0 { below } else { below.floor() });
+        if let Some(i) = hit && live { zoomed(&mut d, named, k, |d| d.text(face("SmallFont", k), named.x, named.y, &list[i].name, WHITE)); }
 
         let mut top = pen();
         if live { pointer(&mut top, self.at, self.chosen.map(|_| action(hit.map(|i| &list[i])))); }
@@ -369,7 +376,7 @@ impl Brief {
         let port = [x, size.1 as i32 - y - h, w, h];
         chart.draw(r, port, &v, None)?;
         let mut d = Pen { b: Batch::new(a.white), glass: Batch::new(a.white), a, s, dx: at[0] + dx, dy: at[1] + dy };
-        symbols(&mut d, &v, &self.list, &self.line, None, None);
+        symbols(&mut d, &v, &self.list, &self.line, None, None, 1.0);
         r.over(size, &d.b, port);
         Ok(())
     }

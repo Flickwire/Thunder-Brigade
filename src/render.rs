@@ -91,6 +91,9 @@ impl Batch {
         let v = self.v.chunks_exact(9).flat_map(|p| { let at = inv.project_point3(vec3(p[0] / w as f32 * 2.0 - 1.0, 1.0 - p[1] / h as f32 * 2.0, 0.999)); [at.x, at.y, at.z].into_iter().chain(p[3..].iter().copied()) }).collect();
         Self { v, white: self.white }
     }
+    /// What each shape covers: left, top, right and bottom.
+    #[cfg(test)]
+    pub fn boxes(&self) -> Vec<[f32; 4]> { self.v.chunks_exact(54).map(|q| q.chunks_exact(9).fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])])).collect() }
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Vec4) { self.quad(Self::corners(x, y, w, h), c); }
     pub fn image(&mut self, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], c: Vec4) { self.sprite(Self::corners(x, y, w, h), uv, c); }
 }
