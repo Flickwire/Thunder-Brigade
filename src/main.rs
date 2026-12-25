@@ -68,7 +68,7 @@ pub fn copy_set() -> bool { config().exists() }
 
 fn open_copy() -> Res<Source> {
     let p = fs::read_to_string(config()).map_err(|_| format!("No game copy set yet. Run: {} import <installer, CD image or folder>", os::command()))?;
-    Source::open(p.trim_end_matches('\n').as_ref()).map(|mut s| { s.own = Some(data_dir().join("scenarios")); s }).map_err(|e| format!("Can't open your copy at {}: {e}", p.trim()))
+    Source::open(p.trim_end_matches('\n').as_ref()).map(|mut s| { s.own = Some(player("scenarios")); s }).map_err(|e| format!("Can't open your copy at {}: {e}", p.trim()))
 }
 
 fn main() {
@@ -123,6 +123,18 @@ fn import(p: Option<&String>) -> Res<()> {
 }
 
 pub fn data_dir() -> PathBuf { os::data() }
+
+/// Where something of the player's is kept: the campaign, saves, scenarios. All of
+/// it is in one folder, apart from what can be made again, so that it can be backed
+/// up or synced as a whole.
+pub fn player(name: &str) -> PathBuf { gathered(&data_dir(), name) }
+/// Before 0.2.0 these were loose in the data folder. They stay in use there if they
+/// can't be moved.
+fn gathered(base: &std::path::Path, name: &str) -> PathBuf {
+    let (new, old) = (base.join("player").join(name), base.join(name));
+    if new.exists() || !old.exists() { return new; }
+    match fs::create_dir_all(base.join("player")).and_then(|_| fs::rename(&old, &new)) { Ok(()) => new, Err(e) => { eprintln!("{}: {e}", old.display()); old } }
+}
 
 /// Unpacks an installer or CD into the user's data folder. The old copy is only
 /// replaced once the new one is complete.
@@ -686,6 +698,24 @@ impl Eye {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_players_files_are_gathered_once() {
+        let base = std::env::temp_dir().join(format!("thunder-brigade-player-{}", std::process::id()));
+        fs::create_dir_all(base.join("saves")).unwrap();
+        fs::write(base.join("saves/a"), "1").unwrap();
+        let to = super::gathered(&base, "saves");
+        assert!(to == base.join("player/saves") && fs::read(to.join("a")).unwrap() == b"1" && !base.join("saves").exists());
+        // What is there already is never replaced, and new things start there.
+        fs::write(base.join("campaign.json"), "old").unwrap();
+        fs::write(base.join("player/campaign.json"), "new").unwrap();
+        assert_eq!(fs::read(super::gathered(&base, "campaign.json")).unwrap(), b"new");
+        assert!(super::gathered(&base, "ratings.json") == base.join("player/ratings.json"));
+        // If moving fails, the old place goes on being used.
+        fs::remove_dir_all(base.join("player")).unwrap();
+        fs::write(base.join("player"), "").unwrap();
+        assert_eq!(super::gathered(&base, "campaign.json"), base.join("campaign.json"));
+        fs::remove_dir_all(&base).unwrap();
+    }
     #[test]
     fn a_spoken_message_stays_while_the_voice_does() {
         let message = |left| ("Words".to_string(), left);

@@ -49,7 +49,7 @@ pub fn sum(d: &[u8]) -> String { Sha256::digest(d).iter().take(16).map(|b| forma
 pub struct Shelf(PathBuf);
 
 impl Shelf {
-    pub fn open() -> Self { Shelf(crate::data_dir().join("saves")) }
+    pub fn open() -> Self { Shelf(crate::player("saves")) }
 
     /// The file for a name: letters and figures stay, the rest is spelled out.
     fn file(&self, name: &str) -> PathBuf {
@@ -135,7 +135,7 @@ pub struct Rating { pub name: String, pub rating: f32, pub time: f32, scenario: 
 pub struct Ratings(BTreeMap<String, Vec<Rating>>);
 
 impl Ratings {
-    fn file() -> PathBuf { crate::data_dir().join("ratings.json") }
+    fn file() -> PathBuf { crate::player("ratings.json") }
     pub fn load() -> Self { Self::load_from(&Self::file()) }
     fn read(file: &Path) -> Result<Self, String> {
         match fs::read(file) { Ok(d) => serde_json::from_slice(&d).map_err(|e| e.to_string()), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()), Err(e) => Err(e.to_string()) }

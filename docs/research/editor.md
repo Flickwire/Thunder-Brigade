@@ -19,6 +19,12 @@ what this engine does differently. Everything is laid out on a 640x480 screen; c
 - Round buttons: left (391, 96), right (513, 96), centre (546, 96), up (546, 128), down (546, 252), information
   (537, 352), closer (537, 385), farther (537, 417). A thumb between left and right, and one between up and down,
   shows where the view is on the planet; they can be dragged. Information is grey when nothing suitable is selected.
+  They are `SBLeftArrow`, `SBRightArrow`, `MapCenter`, `SBUpArrow`, `SBDownArrow`, `MapInfo`, `MapZoomIn`, `MapZoomOut`,
+  `SBHorThumb` and `SBVerThumb`; frames are plain, pointed at, pressed and grey. The map's frame covers the first two and
+  the thumb between them from y 105 down.
+- The thumbs' left and top edges go from x 412 to 484 and from y 149 to 221.
+- The zoom buttons are grey at the limits: 3, and the largest at which the whole planet fits the map (not below -3).
+- All text is `SmallFont`. The editor makes no sounds.
 - The name of what is under the pointer, or being carried, is at the bottom left of the map (53, 421), white.
 
 ## 3. Menus
@@ -33,6 +39,9 @@ what this engine does differently. Everything is laid out on a 640x480 screen; c
 
 - A menu is a white panel with a shadow and dark blue text; keys are in a column on the right. The open submenu's
   item is blue. Items that can't be used are grey: *Target*, *Info* and *Delete* with nothing selected.
+- A click opens a menu; then titles and submenus follow the pointer. A click elsewhere closes it, one on its own title
+  doesn't. `F10` opens *File*, and arrow keys move through it.
+- *Target* is for what is hostile to the pilot only. *Info* and *Delete* are also for wingmen, and none are for the pilot.
 - *New Installation* lists the side's six buildings with `Alt+1` to `Alt+6`: Sensor Tower, Weapons Bunker, Command
   Center, Missile Launcher, Tank Depot, Space Transport, each with the side's prefix as elsewhere in the game.
 - *New Tank* lists the side's tanks with `1` to `7`. *Pilot*, *Tank* and *New Wingman* list the tanks of the pilot's
@@ -42,14 +51,25 @@ what this engine does differently. Everything is laid out on a 640x480 screen; c
 
 - Symbols are those of the battle's map. The side being edited is green, the others in their hostile colours. Targets
   have the red disc behind them. The pilot is a grey arrow. The selected object has white corners round it.
-- Unless *Disclose Map* is on, ground out of reach of the edited side's sensors is dark.
-- Only objects of the side being edited can be selected and moved. The pilot and wingmen can always be.
-- A new object hangs on the pointer until a click puts it down; it is then selected. Choosing another kind meanwhile
+- It opens at zoom 0 with the pilot in the middle and selected, and edits the pilot's side. *Disclose Map* stays as it was.
+- Unless *Disclose Map* is on, ground out of reach of the edited side's sensors is dark. Only sensor towers count here, with
+  their 153600 units; tanks and other buildings uncover nothing, unlike in battle.
+- The convex outline around the buildings of each side not being edited, if it has three, is tinted red as in map.md, 3.
+- The pilot is called *Player*. What is pointed at is lit, whichever side it's on.
+- Only objects of the side being edited can be selected and moved, and the pilot. Wingmen have the side that was edited when
+  they were added, or the pilot's once loaded. Pressing selects; a click on empty ground changes nothing. Changing sides or
+  deleting goes back to the first object, usually the pilot.
+- A new object hangs on the pointer until a press on the map puts it down; it is then selected if
+  the pilot was before (else what was selected stays so). A press outside the map does nothing, and a window drops it. Choosing another kind meanwhile
   swaps it.
 - Dragging an object moves it. Dragging empty ground scrolls the map. One press of a scroll button moves the view by
-  2 % of its size.
+  2 % of its size, and holding it repeats that about 14 times a second. Arrow keys do the same. `+`, `-` and `.` (centre)
+  work as the buttons do; the mouse wheel does nothing. The middle of the view stays on the planet.
 - A thin dotted line joins each wingman to the pilot. The name shown for one is *Wingman*.
-- Too many wingmen gives the message *Too many wingmen*.
+  The line is left out while either end is dragged.
+- Choosing a sixth wingman gives the message *Too many wingmen*.
+- A pilot who changes sides gets the first tank of the same class.
+- *Escape* always acts as *Exit*.
 
 ## 5. Windows
 
@@ -98,4 +118,7 @@ actions, triggers, plans, paths, places, the score to beat, and the names and sk
   does the same to all; deleting takes away one.
 - **Controllers work**, and buildings and the pilot can be turned. The original has neither. Scenario files have
   no heading for other tanks.
+- **Smaller things:** the wheel zooms; a new object is always selected; wingmen can be selected whichever side is edited; `R` and
+  `Shift+R` turn what is selected by 22.5 degrees; *Escape* puts away a carried object, then a menu, then the selection, and
+  only then exits. The original centres a few pixels off.
 - Multiplayer scenarios can't be edited yet.

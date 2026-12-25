@@ -15,7 +15,7 @@ use thunder_brigade::{
 use std::{sync::mpsc, thread};
 
 /// At zoom 0 a cell is one of the original's pixels; every step doubles that.
-const CLOSEST: i32 = 3;
+pub(crate) const CLOSEST: i32 = 3;
 const FARTHEST: i32 = -3;
 const WHITE: Vec4 = Vec4::ONE;
 const GREY: Vec4 = vec4(0.753, 0.753, 0.753, 1.0);
@@ -29,7 +29,7 @@ pub fn cell(p: Vec3) -> Vec2 { vec2(p.x, -p.z) / CELL }
 
 /// What part of the world is shown, and how large.
 #[derive(Clone, Copy, Debug)]
-pub struct View { mid: Vec2, zoom: i32, size: Vec2, s: f32 }
+pub struct View { pub(crate) mid: Vec2, pub(crate) zoom: i32, pub(crate) size: Vec2, s: f32 }
 impl View {
     /// `s` is how many screen pixels make up one of the original's.
     pub fn new(mid: Vec2, zoom: i32, size: Vec2, s: f32) -> Self {
@@ -38,28 +38,28 @@ impl View {
         // The original's middle is a cell north of what it shows.
         Self { mid: vec2((mid.x * k).floor(), ((mid.y + 1.0) * k).round()) / k, zoom, size, s }
     }
-    fn scale(&self) -> f32 { (self.zoom as f32).exp2() }
+    pub(crate) fn scale(&self) -> f32 { (self.zoom as f32).exp2() }
     pub fn place(&self, at: Vec2) -> Vec2 { self.size / 2.0 + (at - self.mid) * vec2(1.0, -1.0) * self.scale() }
     pub fn cell(&self, p: Vec2) -> Vec2 { self.mid + (p - self.size / 2.0) * vec2(1.0, -1.0) / self.scale() }
     /// Symbols get smaller as the map does.
-    fn icons(&self) -> usize { (-self.zoom).clamp(0, 2) as usize }
+    pub(crate) fn icons(&self) -> usize { (-self.zoom).clamp(0, 2) as usize }
 }
 
 /// The farthest zoom: the closest one that still shows the whole planet.
-fn farthest(land: Vec2, size: Vec2) -> i32 { (FARTHEST..=CLOSEST).rev().find(|&z| (land * (z as f32).exp2()).cmple(size).all()).unwrap_or(FARTHEST) }
+pub(crate) fn farthest(land: Vec2, size: Vec2) -> i32 { (FARTHEST..=CLOSEST).rev().find(|&z| (land * (z as f32).exp2()).cmple(size).all()).unwrap_or(FARTHEST) }
 
 /// Whose symbol it is, which sets the colour.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Look { Own, Known, Foe(u8), Flag, Player(usize) }
+pub(crate) enum Look { Own, Known, Foe(u8), Flag, Player(usize) }
 
 /// A symbol on the map. Lists of them run from the bottom one to the top one.
 #[derive(Clone, Debug)]
-struct Mark {
-    id: Option<u32>, at: Vec2, look: Look, kind: usize, target: bool, name: String,
+pub(crate) struct Mark {
+    pub id: Option<u32>, pub at: Vec2, pub look: Look, pub kind: usize, pub target: bool, pub name: String,
     /// A wingman's name.
-    crew: Option<String> }
+    pub crew: Option<String> }
 impl Mark {
-    fn frame(&self, size: usize, lit: bool) -> usize {
+    pub(crate) fn frame(&self, size: usize, lit: bool) -> usize {
         let first = match self.look {
             Look::Flag => return 396 + size + 3 * lit as usize,
             Look::Player(dir) => return 402 + 32 * size + 16 * lit as usize + dir,
@@ -78,7 +78,7 @@ impl Mark {
 }
 
 /// Which symbol stands for a kind of object.
-fn symbol(kind: &str, vehicle: bool) -> usize {
+pub(crate) fn symbol(kind: &str, vehicle: bool) -> usize {
     let rest = kind.get(1..).unwrap_or("");
     if vehicle { return match rest.get(..2) { Some("TS") => 7, Some("TB") => 8, Some("TH") => 9, Some("TD") => 10, _ => 11 }; }
     match rest { "Command" => 0, "Depot" => 1, "Spaceship" => 2, "Sensor" => 3, "Turret" => 4, "Launcher" => 5, _ => 6 }
@@ -117,14 +117,14 @@ fn plans(s: &Scenario) -> Vec<Mark> {
 }
 
 /// From game units.
-fn cells(p: Vec2) -> Vec2 { let p = to_engine(p); cell(vec3(p.x, 0.0, p.y)) }
+pub(crate) fn cells(p: Vec2) -> Vec2 { let p = to_engine(p); cell(vec3(p.x, 0.0, p.y)) }
 
 /// Where a symbol of this size goes, on whole pixels.
-fn corner(v: &View, at: Vec2, w: f32, h: f32) -> Vec2 { (v.place(at) * v.s).floor() / v.s - (vec2(w, h) / 2.0).ceil() }
+pub(crate) fn corner(v: &View, at: Vec2, w: f32, h: f32) -> Vec2 { (v.place(at) * v.s).floor() / v.s - (vec2(w, h) / 2.0).ceil() }
 
 /// The topmost symbol at a point. `solid` tells whether a frame has a pixel
 /// there; `slack` also takes the nearest one within that distance.
-fn pick(v: &View, list: &[Mark], p: Vec2, slack: f32, size: impl Fn(usize) -> Vec2, solid: impl Fn(usize, Vec2) -> bool) -> Option<usize> {
+pub(crate) fn pick(v: &View, list: &[Mark], p: Vec2, slack: f32, size: impl Fn(usize) -> Vec2, solid: impl Fn(usize, Vec2) -> bool) -> Option<usize> {
     let hit = list.iter().rposition(|m| {
         let f = m.frame(v.icons(), false);
         let q = p - corner(v, m.at, size(f).x, size(f).y);
@@ -134,7 +134,9 @@ fn pick(v: &View, list: &[Mark], p: Vec2, slack: f32, size: impl Fn(usize) -> Ve
     hit.or_else(|| (0..list.len()).rev().filter(|i| near(i) < slack).min_by(|a, b| near(a).total_cmp(&near(b))))
 }
 
-fn symbols(d: &mut Pen, v: &View, list: &[Mark], line: &[Vec2], lit: Option<usize>, chosen: Option<u32>, k: f32, apart: bool) {
+/// `lines` are drawn dotted, each from one place to another.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn symbols(d: &mut Pen, v: &View, list: &[Mark], lines: &[[Vec2; 2]], lit: Option<usize>, chosen: Option<u32>, k: f32, apart: bool) {
     let n = v.icons();
     let put = |d: &mut Pen, f: usize, at: Vec2| {
         let Some(g) = d.a.frames("MapBitmaps").get(f).copied() else { return };
@@ -146,7 +148,7 @@ fn symbols(d: &mut Pen, v: &View, list: &[Mark], line: &[Vec2], lit: Option<usiz
     let shown = |at: Vec2| { let p = v.place(at); p.cmpgt(Vec2::splat(-40.0)).all() && p.cmplt(v.size + 40.0).all() };
     for m in list.iter().filter(|m| m.target && shown(m.at)) { put(d, 390 + n, m.at); }
     // Dots with gaps of their own size.
-    for l in line.windows(2) {
+    for l in lines {
         let (a, b) = (v.place(l[0]), v.place(l[1]));
         let long = (b - a).abs().max_element();
         for i in (0..long as i32).step_by(2) {
@@ -197,6 +199,9 @@ fn order(w: &mut World, chosen: &mut Option<u32>, m: Option<&Mark>, at: Vec2) {
     }
 }
 
+/// A path's stretches.
+fn stretches(p: &[Vec2]) -> Vec<[Vec2; 2]> { p.windows(2).map(|l| [cells(l[0]), cells(l[1])]).collect() }
+
 /// The battle's map and how the player left it.
 pub struct Map {
     pub open: bool,
@@ -207,7 +212,7 @@ pub struct Map {
     at: Vec2, push: Vec2, pad: bool,
     click: bool, held: bool, step: i32,
     chosen: Option<u32>,
-    line: Vec<Vec2>, flags: Vec<Vec2>, told: bool,
+    line: Vec<[Vec2; 2]>, flags: Vec<Vec2>, told: bool,
     /// None only in tests, which have no graphics card.
     chart: Option<Chart>,
 }
@@ -222,7 +227,7 @@ impl Map {
     fn blank(land: Vec2, s: &Scenario) -> Self {
         // Nothing is dark once every enemy shows all it has.
         let told = s.units.iter().filter(|u| u.team != s.player.team).all(|u| { let f = &s.federations[u.team as usize % 3]; f.disclose_buildings && f.disclose_vehicles });
-        Self { open: false, apart: false, zoom: 0, land, at: Vec2::ZERO, push: Vec2::ZERO, pad: false, click: false, held: false, step: 0, chosen: None, line: s.line.iter().map(|&p| cells(p)).collect(), flags: s.flags.iter().map(|&p| cells(p)).collect(), told, chart: None }
+        Self { open: false, apart: false, zoom: 0, land, at: Vec2::ZERO, push: Vec2::ZERO, pad: false, click: false, held: false, step: 0, chosen: None, line: stretches(&s.line), flags: s.flags.iter().map(|&p| cells(p)).collect(), told, chart: None }
     }
 
     pub fn toggle(&mut self, open: bool) { (self.open, self.chosen, self.click, self.held, self.at) = (open, None, false, false, Vec2::splat(f32::NAN)); }
@@ -363,7 +368,7 @@ fn pointer(d: &mut Pen, at: Vec2, says: Option<&str>) {
 }
 
 /// The map in a briefing, which glides from page to page.
-pub struct Brief { stops: Vec<(Vec2, i32)>, mid: Option<Vec2>, list: Vec<Mark>, line: Vec<Vec2>, wait: mpsc::Receiver<Result<Picture, String>>, ready: bool }
+pub struct Brief { stops: Vec<(Vec2, i32)>, mid: Option<Vec2>, list: Vec<Mark>, line: Vec<[Vec2; 2]>, wait: mpsc::Receiver<Result<Picture, String>>, ready: bool }
 impl Brief {
     /// `planet` is the planet's file. None if no page says where to look.
     pub fn new(s: &Scenario, pages: &[Page], planet: Vec<u8>) -> Option<Self> {
@@ -375,7 +380,7 @@ impl Brief {
         let (done, wait) = mpsc::channel();
         thread::spawn(move || done.send(Picture::parse(planet)));
         let list = s.flags.iter().map(|&p| Mark::flag(cells(p))).chain(plans(s)).collect();
-        Some(Self { stops, mid: None, list, line: s.line.iter().map(|&p| cells(p)).collect(), wait, ready: false })
+        Some(Self { stops, mid: None, list, line: stretches(&s.line), wait, ready: false })
     }
 
     /// Fast at first, then slower towards the end.
@@ -412,9 +417,10 @@ void main(){ vec2 p=view.xy+q*view.zw-land.xy; vec2 t=p/land.zw; bool on=t.x>=0.
  vec3 c=(on?textureLod(pic,t,lod):textureLod(edge,p/tile,lod)).rgb*63.75; float v=max(told,texture(seen,q*0.5+0.5).r);
  float g=(c.r+c.g+c.b)/3.0*(1.0-v)*0.96875; o=vec4((c*v*4.0+g*vec3(1.0,1.5,1.0))/255.0,1); }";
 const SPOT_FS: &str = "in vec4 col; in vec2 uv; out vec4 o; void main(){ o=vec4(clamp(2.0-2.0*length(uv),0.0,1.0)); }";
+const TINT_FS: &str = "in vec4 col; in vec2 uv; out vec4 o; void main(){ o=col; }";
 
 /// The picture of a planet on the graphics card.
-pub struct Chart { chart: Program, spot: Program, pic: glow::Texture, edge: glow::Texture, seen: glow::Texture, target: glow::Framebuffer, mask: (i32, i32), none: glow::VertexArray, land: Vec4, tile: Vec2 }
+pub struct Chart { chart: Program, spot: Program, tint: Program, pic: glow::Texture, edge: glow::Texture, seen: glow::Texture, target: glow::Framebuffer, mask: (i32, i32), none: glow::VertexArray, land: Vec4, tile: Vec2 }
 
 impl Chart {
     pub fn new(r: &Renderer) -> Result<Self, String> {
@@ -426,7 +432,7 @@ impl Chart {
             Ok::<_, String>(t)
         };
         Ok(Self {
-            chart: Program::new(gl, CHART_VS, CHART_FS, &["view", "land", "tile", "lod", "told", "pic", "edge", "seen"])?, spot: Program::new(gl, FLAT_VS, SPOT_FS, &["vp"])?,
+            chart: Program::new(gl, CHART_VS, CHART_FS, &["view", "land", "tile", "lod", "told", "pic", "edge", "seen"])?, spot: Program::new(gl, FLAT_VS, SPOT_FS, &["vp"])?, tint: Program::new(gl, FLAT_VS, TINT_FS, &["vp"])?,
             pic: texture(glow::LINEAR_MIPMAP_NEAREST, glow::CLAMP_TO_EDGE)?, edge: texture(glow::LINEAR_MIPMAP_NEAREST, glow::REPEAT)?, seen: texture(glow::LINEAR, glow::CLAMP_TO_EDGE)?,
             target: unsafe { gl.create_framebuffer()? }, none: unsafe { gl.create_vertex_array()? }, mask: (0, 0), land: Vec4::ONE, tile: Vec2::ONE,
         })
@@ -446,7 +452,7 @@ impl Chart {
     } }
 
     /// `spots` are places the player's side sees, with how far; None is all.
-    fn draw(&mut self, r: &Renderer, port: [i32; 4], v: &View, spots: Option<&Vec<(Vec2, f32)>>) -> Result<(), String> { unsafe {
+    pub(crate) fn draw(&mut self, r: &Renderer, port: [i32; 4], v: &View, spots: Option<&Vec<(Vec2, f32)>>) -> Result<(), String> { unsafe {
         let gl = &r.gl;
         gl.disable(glow::DEPTH_TEST);
         if let Some(spots) = spots {
@@ -492,6 +498,22 @@ impl Chart {
         gl.draw_arrays(glow::TRIANGLES, 0, 3);
         gl.disable(glow::SCISSOR_TEST);
         Ok(())
+    } }
+
+    /// Makes other sides' ground, given by its corners in order, three times as red.
+    pub(crate) fn redden(&self, r: &Renderer, port: [i32; 4], v: &View, areas: &[Vec<Vec2>]) { unsafe {
+        r.gl.viewport(port[0], port[1], port[2], port[3]);
+        r.gl.scissor(port[0], port[1], port[2], port[3]);
+        r.gl.enable(glow::SCISSOR_TEST);
+        for a in areas {
+            // What is there already, added to itself in two steps.
+            for more in [1.0, 0.5] {
+                let mut b = Batch::new([0.0; 2]);
+                for i in 2..a.len() { b.quad([a[0], a[i - 1], a[i], a[i]].map(|p| v.place(p).extend(0.0)), vec4(more, 0.0, 0.0, 0.0)); }
+                r.triangles(&b, &self.tint, screen(v.size.x, v.size.y), (glow::DST_COLOR, glow::ONE));
+            }
+        }
+        r.gl.disable(glow::SCISSOR_TEST);
     } }
 }
 
