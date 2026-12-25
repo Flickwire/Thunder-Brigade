@@ -179,7 +179,7 @@ impl<'a> Helm<'a> {
             Act::Video(v) => self.options.video = v,
             Act::Aim => self.aim = !self.aim,
             Act::Weapon(k) => self.keys.pick = Some(k),
-            Act::Step(n) => self.keys.weapon_step = n,
+            Act::Step(n) => self.keys.weapon_step += n,
             Act::Target => self.keys.next_target = true,
             Act::Skip => if playing && self.campaign().is_some() { self.front.show(Window::Note { text: "Skip mission?".into(), ok: Some(Act::Skipped), cross: true }); },
             Act::Map if playing => return Some(Deed::Map),
@@ -235,7 +235,7 @@ impl<'a> Helm<'a> {
         true
     }
 
-    pub fn restart(&mut self) { self.front = Front::default(); (self.over, self.told, self.skipped) = (0.0, false, false); self.why.clear(); }
+    pub fn restart(&mut self) { self.front = Front::default(); self.keys = self.keys.held_only(); (self.over, self.told, self.skipped) = (0.0, false, false); self.why.clear(); }
 
     /// Draws the bar or the top windows, and works them.
     pub fn draw(&mut self, sh: &Shell, d: &mut Pen, wide: f32, w: &World, map: bool) {

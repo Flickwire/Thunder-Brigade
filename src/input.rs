@@ -124,7 +124,19 @@ impl Intent {
         }
     }
 
-    /// Clears one-shot parts so extra sim ticks in a frame don't repeat them.
+    /// The next frame's controls, along with the mouse movement and presses that no
+    /// sim tick has used yet. Held controls and rates are only ever the newest.
+    pub fn then(self, now: Intent) -> Intent {
+        Intent {
+            aim_delta: self.aim_delta + now.aim_delta,
+            weapon_step: self.weapon_step + now.weapon_step,
+            pick: now.pick.or(self.pick),
+            next_target: self.next_target || now.next_target,
+            ..now
+        }
+    }
+
+    /// Clears one-shot parts, once used or no longer wanted.
     pub fn held_only(mut self) -> Intent {
         self.aim_delta = Vec2::ZERO;
         self.weapon_step = 0;
@@ -143,6 +155,31 @@ mod tests {
         assert!((deadzone(vec2(1.0, 0.0), 0.14).x - 1.0).abs() < 1e-6);
         assert!(deadzone(vec2(1.0, 1.0), 0.14).length() <= 1.0 + 1e-6);
         assert!(deadzone(vec2(0.15, 0.0), 0.14).x < 0.02);
+    }
+    #[test]
+    fn mouse_turn_and_presses_are_the_same_however_frames_fall() {
+        // Sim ticks in each frame, as at 240, 144, 60 and 30 frames a second.
+        for ticks in [&[0, 1][..], &[1, 0, 1, 1, 1], &[2], &[4]] {
+            let (mut waiting, mut turn, mut steps, mut targets, mut pick) = (Intent::default(), 0.0, 0, 0, None);
+            for frame in 0..40 {
+                let press = frame % 8 == 0;
+                let now = Intent { aim_delta: vec2(0.01, 0.0), aim_rate: vec2(0.5, 0.0), weapon_step: press as i32, next_target: press, pick: (frame == 4).then_some(2), ..Default::default() };
+                waiting = waiting.then(now);
+                assert_eq!(waiting.aim_rate, now.aim_rate);
+                for _ in 0..ticks[frame % ticks.len()] {
+                    (turn, steps, targets, pick) = (turn + waiting.aim_delta.x, steps + waiting.weapon_step, targets + waiting.next_target as i32, pick.or(waiting.pick));
+                    waiting = waiting.held_only();
+                }
+            }
+            assert!((turn - 0.4).abs() < 1e-5, "{ticks:?} {turn}");
+            assert_eq!((steps, targets, pick), (5, 5, Some(2)), "{ticks:?}");
+        }
+    }
+    #[test]
+    fn nothing_waits_through_a_pause() {
+        let now = Intent { aim_delta: Vec2::ONE, weapon_step: 1, pick: Some(1), next_target: true, fire: true, ..Default::default() };
+        let after = Intent::default().then(now).held_only().then(Intent::default());
+        assert_eq!(after, Intent::default());
     }
     #[test]
     fn shoulder_steps_once_per_press() {
