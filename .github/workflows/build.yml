@@ -5,9 +5,7 @@ on:
     tags: ["v*"]
   pull_request:
 permissions:
-  contents: write
-env:
-  NOTES: Unofficial native builds for Linux and Windows. You need your own copy of the game; see the README.
+  contents: read
 jobs:
   linux:
     # The oldest supported release, so the result runs on more systems.
@@ -28,19 +26,8 @@ jobs:
         with:
           name: thunder-brigade-linux-x86_64
           path: thunder-brigade-linux-x86_64.tar.gz
-      - if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ github.token }}
-        # The release may already exist, if it was made on the website. Both jobs may
-        # also try to make it at once: the slower one fails, then finds it there.
-        run: |
-          gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --title "Thunder Brigade $GITHUB_REF_NAME" --notes "$NOTES" || { sleep 5; gh release view "$GITHUB_REF_NAME"; }
-          gh release upload "$GITHUB_REF_NAME" thunder-brigade-linux-x86_64.tar.gz --clobber
 
   flatpak:
-    # Others' code runs here, so it can't change anything.
-    permissions:
-      contents: read
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
@@ -56,23 +43,6 @@ jobs:
         with:
           name: thunder-brigade-flatpak-x86_64
           path: thunder-brigade-linux-x86_64.flatpak
-
-  # Apart from the build, whose container has no `gh`.
-  flatpak-release:
-    needs: flatpak
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: thunder-brigade-flatpak-x86_64
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        # As in the Linux job.
-        run: |
-          gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --title "Thunder Brigade $GITHUB_REF_NAME" --notes "$NOTES" || { sleep 5; gh release view "$GITHUB_REF_NAME"; }
-          gh release upload "$GITHUB_REF_NAME" thunder-brigade-linux-x86_64.flatpak --clobber
 
   windows:
     runs-on: windows-latest
@@ -95,10 +65,25 @@ jobs:
         with:
           name: thunder-brigade-windows-x86_64
           path: thunder-brigade-windows-x86_64.zip
-      - if: startsWith(github.ref, 'refs/tags/v')
-        env:
+
+  # Only once everything is built, so a release is never short of a file.
+  release:
+    needs: [linux, flatpak, windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - env:
           GH_TOKEN: ${{ github.token }}
-        # As in the Linux job.
+          GH_REPO: ${{ github.repository }}
+          NOTES: Unofficial native builds for Linux and Windows. You need your own copy of the game; see the README.
+        # The release already exists if it was made on the website.
         run: |
-          gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --title "Thunder Brigade $GITHUB_REF_NAME" --notes "$NOTES" || { sleep 5; gh release view "$GITHUB_REF_NAME"; }
-          gh release upload "$GITHUB_REF_NAME" thunder-brigade-windows-x86_64.zip --clobber
+          sha256sum thunder-brigade-* > SHA256SUMS
+          gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --draft --title "Thunder Brigade $GITHUB_REF_NAME" --notes "$NOTES"
+          gh release upload "$GITHUB_REF_NAME" thunder-brigade-* SHA256SUMS --clobber
+          gh release edit "$GITHUB_REF_NAME" --draft=false
