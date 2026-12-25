@@ -1,0 +1,386 @@
+//! The menu bar over a battle, and the windows that open from it.
+use crate::{hud::Pen, nav::{Hands, Nav, edit}, options::{Act, Layout, Options}, pages::{self, INK, Inserts, Laid, inside, lay, panel, plain, window}, saves::{Head, NAME}};
+use glam::{Vec2, Vec4, vec2, vec4};
+use thunder_brigade::assets::page::{BACK, Bit, Book, EXIT, Element, LOAD, NEXT, Page, REPLAY, SAVE, What};
+
+const FONT: &str = "BigHudFont";
+const FAINT: Vec4 = vec4(0.718, 0.718, 0.718, 0.35);
+const TICK: &str = "\u{ac}";
+const DOT: &str = "\u{95}";
+const MORE: &str = "\u{bb}";
+const ROW: f32 = 16.0;
+
+/// What the player decided.
+pub enum Ask { Do(Act), Save(String), Open(Head), Again, Leave, Next }
+
+/// What the menus depend on.
+#[derive(Default)]
+pub struct State { pub training: bool, pub done: bool, pub wingmen: bool, pub map: bool, pub guns: Vec<usize> }
+
+pub struct Item { text: &'static str, key: &'static str, act: Option<Act>, on: bool, mark: &'static str, sub: Vec<Item> }
+
+fn item(l: Layout, text: &'static str, act: Act, on: bool) -> Item { Item { text, key: l.label(act), act: Some(act), on, mark: "", sub: vec![] } }
+fn marked(i: Item, mark: &'static str, on: bool) -> Item { Item { mark: if on { mark } else { "" }, ..i } }
+/// Something the original has and this doesn't.
+fn missing(text: &'static str) -> Item { Item { text, key: "", act: None, on: false, mark: MORE, sub: vec![] } }
+
+pub fn menus(s: &State, o: &Options) -> Vec<(&'static str, Vec<Item>)> {
+    let i = |text, act, on| item(o.layout, text, act, on);
+    let mut game = vec![i("Exit", Act::Exit, true)];
+    if !s.training { game.splice(0..0, [i("Save", Act::Save, true), i("Load", Act::Load, true), i("Restart", Act::Restart, true), i("Pause", Act::Pause, true), i("Finish Mission", Act::Finish, s.done), i("Summary", Act::Summary, true)]); }
+    let keys = [("Original", Layout::Original), ("WASD", Layout::Wasd)].map(|(t, l)| marked(i(t, Act::Keys(l), true), DOT, o.layout == l));
+    let mut v = vec![
+        ("Game", game),
+        ("View", vec![i("Toggle View", Act::View, true), i("Toggle Map", Act::Map, s.map)]),
+        ("Options", vec![
+            i("Volume", Act::Volume, true), missing("Detail Level"), missing("Video Mode"), marked(i("Fullscreen", Act::Fullscreen, true), TICK, o.fullscreen),
+            i("Joystick Options", Act::Joystick, true), marked(i("Use Joystick", Act::Stick, true), TICK, o.joystick),
+            Item { text: "Keyboard", key: "", act: None, on: true, mark: MORE, sub: keys.into() }, i("Mouse Options", Act::Mouse, true),
+        ]),
+        ("Weapon", ["Rockets", "Rail Gun", "Missiles", "Plasma", "Designator", "Mines"].into_iter().enumerate().map(|(n, t)| i(t, Act::Weapon(n), s.guns.contains(&n))).collect()),
+    ];
+    if s.wingmen { v.push(("Wingmen", ORDERS.iter().enumerate().map(|(n, t)| i(t, Act::Order(n), true)).collect())); }
+    v.push(("Misc", vec![i("Help", Act::Help, true), i("Toggle Sensors", Act::Sensors, true), i("Lock Target", Act::Target, true)]));
+    v
+}
+pub const ORDERS: [&str; 4] = ["Fire at Will", "Group Fire", "Cover Me", "Cease Fire"];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Bar { menu: usize, item: Option<usize>, sub: Option<usize> }
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Dials { Volume, Mouse, Joystick }
+
+pub enum Window {
+    /// A message, and what its button does besides closing it.
+    Note { text: String, ok: Option<Act>, cross: bool },
+    /// Pages of the game's own, the last one showing. A report stays until one of
+    /// its buttons is chosen.
+    Book { title: String, open: Vec<usize>, fill: Inserts, report: bool },
+    /// Lines of what a key does.
+    Help(&'static [(&'static str, &'static str)]),
+    Dials(Dials, usize),
+    /// Saves to choose from. When saving, the last line is for a new one, and a
+    /// name can be typed.
+    Files { save: bool, heads: Vec<Head>, pick: usize, first: usize, name: Option<String>, fresh: String },
+}
+
+/// The bar and the windows, the last one on top.
+#[derive(Default)]
+pub struct Front { bar: Option<Bar>, pub windows: Vec<Window>, hot: Option<usize>, grip: bool }
+
+impl Front {
+    pub fn open(&self) -> bool { self.bar.is_some() || !self.windows.is_empty() }
+    /// A name is being typed, so letters aren't shortcuts.
+    pub fn typing(&self) -> bool { matches!(self.windows.last(), Some(Window::Files { name: Some(_), .. })) }
+    pub fn toggle(&mut self) { self.bar = if self.bar.is_some() { None } else { Some(Bar { item: Some(0), ..Default::default() }) }; }
+    /// The bar alone, as when the pointer touches the top of the screen.
+    pub fn peek(&mut self) { if self.bar.is_none() { self.bar = Some(Bar::default()); } }
+    pub fn show(&mut self, w: Window) { self.bar = None; self.hot = None; self.windows.push(w); }
+
+    /// Takes one frame of input and draws what's open. `book` has the game's
+    /// pages, `wide` the width of the screen in the original's pixels.
+    pub fn run(&mut self, d: &mut Pen, wide: f32, nav: &Nav, hands: &Hands, book: &Book, s: &State, o: &mut Options) -> Option<Ask> {
+        let at = hands.at / d.s;
+        if let Some(b) = self.bar {
+            let menus = menus(s, o);
+            let (next, act) = steer(b, &menus, nav, |b| places(d, &menus, b), at);
+            self.bar = next;
+            if let Some(b) = next { draw_bar(d, wide, &menus, b); }
+            return act.map(Ask::Do);
+        }
+        let n = self.windows.len();
+        let mut ask = None;
+        for i in 0..n {
+            let top = i + 1 == n;
+            let none = Nav::default();
+            let mut keep = true;
+            let w = &mut self.windows[i];
+            let mut cx = Cx { d, wide, nav: if top { nav } else { &none }, at: if top { at } else { Vec2::splat(-1.0) }, held: hands.held, pad: hands.pad, hot: if top { &mut self.hot } else { &mut None }, grip: &mut self.grip };
+            let a = w.run(&mut cx, book, o, &mut keep);
+            if !keep { self.windows.truncate(i); self.hot = None; }
+            ask = ask.or(a);
+        }
+        ask
+    }
+}
+
+// ---- The bar --------------------------------------------------------------
+
+/// Where a list of items is drawn: its panel, where names start and where keys do.
+struct Place { r: [f32; 4], text: f32, key: f32 }
+fn place(d: &Pen, x: f32, y: f32, items: &[Item]) -> Place {
+    let w = |f: fn(&Item) -> &'static str| items.iter().map(|i| d.a.width(FONT, f(i))).fold(0.0, f32::max);
+    let (names, keys) = (w(|i| i.text), w(|i| i.key));
+    let text = x + 17.0;
+    let key = text + names + if keys > 0.0 { 7.0 } else { 0.0 };
+    Place { r: [x, y, key + keys + 15.0 - x, items.len() as f32 * ROW + 5.0], text, key }
+}
+/// The titles, the open menu and the open sub-menu.
+struct Places { titles: Vec<[f32; 4]>, list: Place, sub: Option<Place> }
+fn places(d: &Pen, menus: &[(&'static str, Vec<Item>)], b: Bar) -> Places {
+    let mut x = 20.0;
+    let titles: Vec<[f32; 4]> = menus.iter().map(|m| { let w = d.a.width(FONT, m.0); let r = [x, 0.0, w, 18.0]; x += w + 10.0; r }).collect();
+    let list = place(d, titles[b.menu][0] - 18.0, 21.0, &menus[b.menu].1);
+    let sub = b.sub.and(b.item).map(|i| place(d, list.r[0] + list.r[2] - 4.0, list.r[1] + i as f32 * ROW + 2.0, &menus[b.menu].1[i].sub));
+    Places { titles, list, sub }
+}
+fn row(p: &Place, at: Vec2, n: usize) -> Option<usize> { (inside(p.r, at)).then(|| ((at.y - p.r[1] - 2.0) / ROW).max(0.0) as usize).filter(|i| *i < n) }
+
+/// Moves through the menus; gives what is open afterwards and what was chosen.
+fn steer(mut b: Bar, menus: &[(&'static str, Vec<Item>)], nav: &Nav, places: impl Fn(Bar) -> Places, at: Vec2) -> (Option<Bar>, Option<Act>) {
+    let around = |i: usize, by: i32, n: usize| (i as i32 + by).rem_euclid(n.max(1) as i32) as usize;
+    let mut choose = nav.ok;
+    if nav.back { return (if b.sub.is_some() { Some(Bar { sub: None, ..b }) } else { None }, None); }
+    if nav.x != 0 {
+        if let Some(i) = b.item.filter(|&i| nav.x > 0 && b.sub.is_none() && menus[b.menu].1[i].on && !menus[b.menu].1[i].sub.is_empty()) { (b.item, b.sub) = (Some(i), Some(0)); }
+        else if b.sub.is_some() && nav.x < 0 { b.sub = None; }
+        else { b = Bar { menu: around(b.menu, nav.x, menus.len()), item: Some(0), sub: None }; }
+    }
+    if nav.y != 0 {
+        let items = &menus[b.menu].1;
+        match (b.item, b.sub) {
+            (Some(i), Some(s)) => b.sub = Some(around(s, nav.y, items[i].sub.len())),
+            (Some(i), None) => b.item = Some(around(i, nav.y, items.len())),
+            _ => b.item = Some(0),
+        }
+    }
+    if nav.moved {
+        let p = places(b);
+        let over = |p: &Place, n| row(p, at, n);
+        if let Some(t) = p.titles.iter().position(|r| inside(*r, at)) {
+            // Titles follow the pointer once a menu is open.
+            if t != b.menu || (nav.click && b.item.is_none()) { b = Bar { menu: t, item: (nav.click || b.item.is_some()).then_some(0), sub: None }; }
+            else if nav.click { return (None, None); }
+            choose = false;
+        } else if let Some(s) = p.sub.as_ref().zip(b.item).and_then(|(p, i)| over(p, menus[b.menu].1[i].sub.len())) { b.sub = Some(s); choose |= nav.click; }
+        else if let Some(i) = b.item.and_then(|_| over(&p.list, menus[b.menu].1.len())) { if b.item != Some(i) { b.sub = None; } b.item = Some(i); choose |= nav.click; }
+        else if nav.click || (b.item.is_none() && at.y > 24.0) { return (None, None); }
+    }
+    if choose && let Some(i) = b.item {
+        let i = &menus[b.menu].1[i];
+        if !i.on { return (Some(b), None); }
+        if i.sub.is_empty() { return (None, i.act); }
+        match b.sub { Some(s) => return (None, i.sub[s].act), None => b.sub = Some(0) }
+    }
+    (Some(b), None)
+}
+
+fn draw_bar(d: &mut Pen, wide: f32, menus: &[(&'static str, Vec<Item>)], b: Bar) {
+    let p = places(d, menus, b);
+    pages::strip(d, wide);
+    for (i, (m, r)) in menus.iter().zip(&p.titles).enumerate() { d.text(FONT, r[0], 2.0, m.0, if i == b.menu { Vec4::ONE } else { INK }); }
+    let mut list = |p: &Place, items: &[Item], pick: Option<usize>| {
+        panel(d, p.r[0], p.r[1], p.r[2], p.r[3]);
+        for (i, it) in items.iter().enumerate() {
+            let y = p.r[1] + 3.0 + i as f32 * ROW;
+            let c = match (it.on, Some(i) == pick) { (true, true) => Vec4::ONE, (true, _) => INK, (_, true) => vec4(1.0, 1.0, 1.0, 0.5), _ => FAINT };
+            d.text(FONT, p.text, y, it.text, c);
+            d.text(FONT, p.key, y, it.key, c);
+            match it.mark { "" => {} MORE => d.text(FONT, p.r[0] + p.r[2] - 14.0, y, MORE, c), m => d.aligned(FONT, p.text, y, 1.0, m, c) }
+        }
+    };
+    if let Some(i) = b.item {
+        let items = &menus[b.menu].1;
+        list(&p.list, items, Some(i));
+        if let Some(s) = &p.sub { list(s, &items[i].sub, b.sub); }
+    }
+}
+
+// ---- Windows --------------------------------------------------------------
+
+/// What a window works with for one frame.
+struct Cx<'a, 'b> { d: &'a mut Pen<'b>, wide: f32, nav: &'a Nav, at: Vec2, held: bool, pad: bool, hot: &'a mut Option<usize>, grip: &'a mut bool }
+
+/// Lines in the window that lists saves, and how far apart they are.
+const LINES: usize = 7;
+const PITCH: f32 = 21.0;
+
+impl Window {
+    pub fn files(save: bool, heads: Vec<Head>, fresh: String) -> Self { Window::Files { save, pick: 0, first: 0, name: None, heads, fresh } }
+
+    fn run(&mut self, cx: &mut Cx, book: &Book, o: &mut Options, keep: &mut bool) -> Option<Ask> {
+        let (nav, at) = (cx.nav, cx.at);
+        // The cross closes any window that has one.
+        let mut close = |cross: [f32; 4]| if nav.click && inside(cross, at) { *keep = false; };
+        let near = |r: [f32; 4]| Some(inside(r, at));
+        match self {
+            Window::Note { text, ok, cross } => {
+                let [b, r] = pages::note(cx.d, cx.wide, "Game", text, at, cx.held, *cross);
+                if nav.ok || (nav.click && inside(b, at)) { *keep = false; return ok.map(Ask::Do); }
+                if *cross { close(r); }
+                if nav.back { *keep = false; }
+                None
+            }
+            Window::Book { title, open, fill, report } => {
+                let page = &book.pages[*open.last()?];
+                let l = lay(book, page, cx.d.a, fill);
+                let o = pages::origin(cx.wide, l.size);
+                let hot = pointed(&l, cx, o);
+                let cross = [o.x + l.size.x - 20.0, o.y - 32.0, 20.0, 20.0];
+                let (o, r) = window(cx.d, cx.wide, l.size, title, if *report { None } else { near(cross) });
+                l.draw(cx.d, book, page, o, hot, cx.held, false);
+                if !*report { close(r); if nav.back { *keep = false; } }
+                let link = |to: i32| l.spots.iter().find(|s| s.link == to).map(|s| s.link);
+                let forward = l.spots.iter().find(|s| (0..BACK).contains(&s.link)).map(|s| s.link);
+                let picked = if nav.click { hot.map(|h| l.spots[h].link) } else if *report {
+                    // Enter goes on, or tries again; Escape gives up.
+                    if nav.ok { if cx.pad || hot.is_some() { hot.map(|h| l.spots[h].link) } else { link(NEXT).or(link(REPLAY)) } } else if nav.back { link(EXIT) } else { None }
+                } else if nav.ok || nav.x > 0 { forward } else if nav.x < 0 { link(BACK) } else { None };
+                match picked? {
+                    REPLAY => Some(Ask::Again), EXIT => Some(Ask::Leave), NEXT => Some(Ask::Next), SAVE => Some(Ask::Do(Act::Save)), LOAD => Some(Ask::Do(Act::Load)),
+                    to if to >= BACK => { for _ in BACK..=to { if open.len() > 1 { open.pop(); } } None }
+                    to => { if (to as usize) < book.pages.len() { open.push(to as usize); } None }
+                }
+            }
+            Window::Help(rows) => {
+                let text = rows.iter().map(|r| format!("{}\r{}\n", r.0, r.1)).collect::<String>();
+                let style = book.styles.iter().position(|s| s.name == "IngameNoTabs").unwrap_or(0);
+                let page = Page { name: String::new(), elements: vec![Element { what: What::Text([vec![Bit::Style(style)], plain(&text)].concat()), at: [0.0, 0.0, 350.0, 0.0], near: [None; 4], edge: [0, 0] }] };
+                let l = lay(book, &page, cx.d.a, &Inserts::new());
+                let o = pages::origin(cx.wide, l.size);
+                let hit = [o.x + l.size.x - 20.0, o.y - 32.0, 20.0, 20.0];
+                let (o, r) = window(cx.d, cx.wide, l.size, "Help", near(hit));
+                l.draw(cx.d, book, &page, o, None, false, false);
+                close(r);
+                if nav.ok || nav.back { *keep = false; }
+                None
+            }
+            Window::Dials(kind, pick) => { dials(cx, *kind, pick, o, keep); None }
+            Window::Files { save, heads, pick, first, name, fresh } => files(cx, *save, heads, (pick, first), name, fresh, keep),
+        }
+    }
+}
+
+/// The spot under the pointer, or the one that keys or a controller moved to.
+fn pointed(l: &Laid, cx: &mut Cx, o: Vec2) -> Option<usize> {
+    let n = l.spots.len();
+    if cx.nav.moved { *cx.hot = l.spot(cx.at - o); }
+    else if cx.pad && n > 0 { *cx.hot = Some(match *cx.hot { None => 0, Some(h) => (h as i32 + cx.nav.x + cx.nav.y).rem_euclid(n as i32) as usize }); }
+    cx.hot.filter(|h| *h < n)
+}
+
+fn dials(cx: &mut Cx, kind: Dials, pick: &mut usize, set: &mut Options, keep: &mut bool) {
+    enum Dial<'a> { Slide(&'a mut u8), Tick(&'a mut bool) }
+    let (title, mut rows) = match kind {
+        Dials::Volume => ("Volume", vec![("Effects: ", Dial::Slide(&mut set.effects)), ("Music: ", Dial::Slide(&mut set.music)), ("Voice: ", Dial::Slide(&mut set.voice))]),
+        Dials::Mouse => ("Mouse Options", vec![("Sensitivity: ", Dial::Slide(&mut set.mouse)), ("Invert: ", Dial::Tick(&mut set.invert))]),
+        Dials::Joystick => ("Joystick Options", vec![("Dead zone: ", Dial::Slide(&mut set.dead)), ("Sensitivity: ", Dial::Slide(&mut set.stick))]),
+    };
+    let (nav, at) = (cx.nav, cx.at);
+    let label = rows.iter().map(|r| cx.d.a.width(FONT, r.0)).fold(0.0, f32::max);
+    let size = vec2(label + 109.0, rows.len() as f32 * 30.0 - 5.0);
+    let o = pages::origin(cx.wide, size);
+    let hit = [o.x + size.x - 20.0, o.y - 32.0, 20.0, 20.0];
+    let (org, r) = window(cx.d, cx.wide, size, title, Some(inside(hit, at)));
+    let n = rows.len();
+    if !cx.held { *cx.grip = false; }
+    *pick = (*pick as i32 + nav.y).rem_euclid(n as i32) as usize;
+    for (i, (name, dial)) in rows.iter_mut().enumerate() {
+        let y = org.y + 5.0 + i as f32 * 30.0;
+        let x = org.x + label;
+        let zone = [x + 2.0, y - 5.0, 104.0, 25.0];
+        if nav.click && inside(zone, at) { *pick = i; *cx.grip = true; }
+        cx.d.aligned(FONT, x, y, 1.0, name, INK);
+        let on = i == *pick;
+        if on { let c = vec4(0.1, 0.12, 0.1, 0.6); for r in [[zone[0], zone[1], 104.0, 1.0], [zone[0], zone[1] + 24.0, 104.0, 1.0], [zone[0], zone[1], 1.0, 25.0], [zone[0] + 103.0, zone[1], 1.0, 25.0]] { cx.d.rect(r[0], r[1], r[2], r[3], c); } }
+        match dial {
+            Dial::Slide(v) => {
+                if on && *cx.grip { **v = ((at.x - x - 10.0) / 88.0 * 100.0).round().clamp(0.0, 100.0) as u8; }
+                if on { **v = (**v as i32 + nav.x * 5).clamp(0, 100) as u8; }
+                cx.d.rect(x + 5.0, y + 4.0, 98.0, 4.0, vec4(0.1, 0.12, 0.1, 0.65));
+                cx.d.frame("TrackBar", 0, vec2(x + 4.0 + **v as f32 * 0.88, y - 3.0), Vec4::ONE);
+            }
+            Dial::Tick(v) => {
+                if on && (nav.x != 0 || nav.ok || (nav.click && inside(zone, at))) { **v = !**v; }
+                cx.d.frame("CheckBox", **v as usize, vec2(x + 5.0, y - 1.0), Vec4::ONE);
+            }
+        }
+    }
+    let ticked = matches!(rows[*pick].1, Dial::Tick(_));
+    if nav.back || (nav.ok && !ticked) || (nav.click && inside(r, at)) { *keep = false; }
+}
+
+fn files(cx: &mut Cx, save: bool, heads: &[Head], (pick, first): (&mut usize, &mut usize), name: &mut Option<String>, fresh: &str, keep: &mut bool) -> Option<Ask> {
+    let (nav, at) = (cx.nav, cx.at);
+    let n = heads.len() + save as usize;
+    let size = vec2(334.0, 147.0);
+    let o = pages::origin(cx.wide, size);
+    let hit = [o.x + size.x - 20.0, o.y - 32.0, 20.0, 20.0];
+    let (o, r) = window(cx.d, cx.wide, size, if save { "Save Game" } else { "Load Game" }, Some(inside(hit, at)));
+    let (up, down) = ([o.x + 300.0, o.y, 34.0, 34.0], [o.x + 300.0, o.y + 113.0, 34.0, 34.0]);
+    let line = |i: usize| [o.x, o.y + i as f32 * PITCH, 298.0, PITCH];
+    if let Some(t) = name {
+        edit(t, nav, NAME);
+        if nav.back { *name = None; }
+        else if nav.ok { let t = t.trim().to_string(); *keep = false; return Some(Ask::Save(if t.is_empty() { fresh.into() } else { t })); }
+    } else {
+        let step = nav.y + nav.wheel + (nav.click && inside(down, at)) as i32 - (nav.click && inside(up, at)) as i32;
+        *pick = (*pick as i32 + step).clamp(0, n.max(1) as i32 - 1) as usize;
+        let over = (0..LINES).find(|&i| inside(line(i), at) && *first + i < n);
+        if nav.click && let Some(i) = over { *pick = *first + i; }
+        if nav.back || (nav.click && inside(r, at)) { *keep = false; }
+        else if n > 0 && (nav.ok || (nav.click && over.is_some())) {
+            if !save { *keep = false; return Some(Ask::Open(heads[*pick].clone())); }
+            // A controller can't type, so it gets a name to start from.
+            *name = Some(match heads.get(*pick) { Some(h) => h.name.clone(), None if cx.pad => fresh.into(), None => String::new() });
+        }
+        *first = (*first).clamp((*pick + 1).saturating_sub(LINES), *pick);
+    }
+    for i in 0..LINES.min(n - *first) {
+        let k = *first + i;
+        let y = o.y + 1.0 + i as f32 * PITCH;
+        let c = if k == *pick { Vec4::ONE } else { INK };
+        let t = match &*name { Some(t) if k == *pick => t.as_str(), _ => heads.get(k).map_or("<new>", |h| &h.name) };
+        cx.d.text(FONT, o.x + 3.0, y, t, c);
+        if name.is_some() && k == *pick { let x = o.x + 4.0 + cx.d.a.width(FONT, t); cx.d.rect(x, y, 1.0, 13.0, vec4(0.1, 0.1, 0.1, 1.0)); }
+    }
+    for (pic, r) in [("GameSBUpArrow", up), ("GameSBDownArrow", down)] { cx.d.frame(pic, inside(r, at) as usize * (1 + cx.held as usize), vec2(r[0], r[1]), Vec4::ONE); }
+    let far = if n > LINES { *first as f32 / (n - LINES) as f32 } else { 0.0 };
+    cx.d.frame("GameSBVerThumb", 0, vec2(o.x + 300.0, o.y + 39.0 + far * 59.0), Vec4::ONE);
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn all() -> Vec<(&'static str, Vec<Item>)> { menus(&State { wingmen: true, guns: vec![1, 2], ..Default::default() }, &Options::default()) }
+    fn go(b: Bar, nav: Nav) -> (Option<Bar>, Option<Act>) { steer(b, &all(), &nav, |_| Places { titles: vec![], list: Place { r: [0.0; 4], text: 0.0, key: 0.0 }, sub: None }, Vec2::ZERO) }
+    fn names(s: &State) -> Vec<&'static str> { menus(s, &Options::default()).iter().map(|m| m.0).collect() }
+
+    #[test]
+    fn menus_suit_the_battle() {
+        assert_eq!(names(&State::default()), ["Game", "View", "Options", "Weapon", "Misc"]);
+        assert_eq!(names(&State { wingmen: true, ..Default::default() })[4], "Wingmen");
+        let m = menus(&State { training: true, ..Default::default() }, &Options::default());
+        assert_eq!(m[0].1.iter().map(|i| i.text).collect::<Vec<_>>(), ["Exit"]);
+        let m = all();
+        assert_eq!(m[3].1.iter().map(|i| i.on).collect::<Vec<_>>(), [false, true, true, false, false, false]);
+        assert!(!m[0].1[4].on && menus(&State { done: true, ..Default::default() }, &Options::default())[0].1[4].on);
+    }
+    #[test]
+    fn keys_walk_the_bar() {
+        let at = |menu, item, sub| Bar { menu, item: Some(item), sub };
+        assert_eq!(go(at(0, 0, None), Nav { y: -1, ..Default::default() }).0, Some(at(0, 6, None)));
+        assert_eq!(go(at(0, 3, None), Nav { x: -1, ..Default::default() }).0, Some(at(5, 0, None)));
+        assert_eq!(go(at(0, 1, None), Nav { ok: true, ..Default::default() }), (None, Some(Act::Load)));
+        // Items that can't be used now do nothing.
+        assert_eq!(go(at(0, 4, None), Nav { ok: true, ..Default::default() }), (Some(at(0, 4, None)), None));
+        // The key layout has a menu of its own.
+        assert_eq!(go(at(2, 6, None), Nav { x: 1, ..Default::default() }).0, Some(at(2, 6, Some(0))));
+        assert_eq!(go(at(2, 6, Some(0)), Nav { ok: true, ..Default::default() }), (None, Some(Act::Keys(Layout::Original))));
+        assert_eq!(go(at(2, 6, Some(0)), Nav { back: true, ..Default::default() }).0, Some(at(2, 6, None)));
+        assert_eq!(go(at(2, 6, None), Nav { back: true, ..Default::default() }), (None, None));
+    }
+    #[test]
+    fn the_pointer_opens_and_chooses() {
+        let place = |_| Places { titles: vec![[20.0, 0.0, 42.0, 18.0], [72.0, 0.0, 38.0, 18.0]], list: Place { r: [2.0, 21.0, 196.0, 117.0], text: 19.0, key: 133.0 }, sub: None };
+        let go = |b, click, at| steer(b, &all(), &Nav { moved: true, click, ..Default::default() }, place, at);
+        assert_eq!(go(Bar::default(), true, vec2(80.0, 8.0)).0, Some(Bar { menu: 1, item: Some(0), sub: None }));
+        assert_eq!(go(Bar::default(), false, vec2(300.0, 200.0)).0, None);
+        let open = Bar { menu: 0, item: Some(0), sub: None };
+        assert_eq!(go(open, false, vec2(50.0, 45.0)).0, Some(Bar { item: Some(1), ..open }));
+        assert_eq!(go(open, true, vec2(50.0, 45.0)), (None, Some(Act::Load)));
+        assert_eq!(go(open, true, vec2(400.0, 300.0)), (None, None));
+    }
+}

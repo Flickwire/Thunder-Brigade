@@ -1,68 +1,95 @@
-//! Menus, briefings and campaign progress, drawn with the original's art.
-use crate::{Shell, hud::{Pen, wrap}, mixer::Audio, render::{Batch, Camera, Renderer, Scene, Layers}};
-use glam::{Mat4, Vec2, Vec3, Vec4, vec2, vec4};
-use thunder_brigade::{assets::{cach::Archive, scenario::{Page, Scenario}, source::Source, ui::Atlas}, input::{PadState, read_pad}, sim::{DIFFICULTIES, Score, Standing}};
-use sdl3::{event::{Event as Sdl, WindowEvent}, keyboard::Keycode, mouse::MouseButton};
+//! The main menu, briefings, debriefings and information pages, and the pilot's
+//! record, drawn with the original's art in the original's places.
+use crate::{Shell, holo::{Desk, Go, Holo}, hud::Pen, mixer::Audio, nav::{Hands, Nav}, options::{Options, replace}, pages::{Inserts, inside, lay}, render::{Batch, Camera, Layers, Renderer, Scene, look, perspective}, report, saves::{Ratings, Resume, Shelf}};
+use glam::{Mat4, Vec2, Vec3, Vec4, vec2, vec3, vec4};
+use sdl3::{event::{Event as Sdl, WindowEvent}, keyboard::Keycode};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf, time::Instant};
+use std::{fs, path::PathBuf, time::{Duration, Instant}};
+use thunder_brigade::{assets::{cach::Archive, model::{Model, Pose}, page::{BACK, Book, VOICE, What}, scenario::{Bonus, Page, Scenario}, source::Source, ui::Atlas}, input::read_pad, sim::{Score, Standing}};
 
-const TEXT: Vec4 = vec4(0.80, 0.90, 1.0, 0.95);
-const PICKED: Vec4 = vec4(1.0, 0.75, 0.05, 1.0);
-const DIM: Vec4 = vec4(0.55, 0.68, 0.85, 0.6);
-const PANEL: Vec4 = vec4(0.0, 0.03, 0.12, 0.62);
+const RANKS: [&str; 8] = ["Recruit", "Private", "Corporal", "Sergeant", "Lieutenant", "Captain", "Major", "Colonel"];
+const SHORT: [&str; 8] = ["Rct.", "Pvt.", "Cpl.", "Sgt.", "Lt.", "Cpt.", "Maj.", "Col."];
+/// Medals by the names that mission files use, in the order of their pictures.
+const MEDALS: [(&str, &str); 12] = [
+    ("CombatI", "Combat Star First Degree"), ("CombatII", "Marksman Combat Star"), ("CombatIII", "Top Shot Combat Star"),
+    ("CrossI", "Cross of Gratitude First Degree"), ("CrossII", "Cross of Gratitude Second Degree"), ("CrossIII", "Cross of Gratitude Third Degree"),
+    ("HonorI", "Ruby Cross of Honor"), ("HonorII", "Emerald Cross of Honor"), ("HonorIII", "Diamond Cross of Honor"),
+    ("Torch", "Torch of Freedom"), ("Claws", "Claws of Steel"), ("Wings", "Angel Wings"),
+];
 
 /// The pilot's record, kept between sessions.
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub struct Career { pub done: usize, pub ratings: Vec<f32>, pub rank: String, pub medals: Vec<String>, pub difficulty: Option<usize> }
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Career {
+    pub done: usize, pub ratings: Vec<f32>, pub rank: String, pub medals: Vec<String>, pub difficulty: Option<usize>,
+    #[serde(default)]
+    pub name: String,
+    /// Rank and number of medals before each mission, for going back to it.
+    #[serde(default)]
+    past: Vec<(String, usize)>,
+}
 
 impl Career {
+    pub fn new(name: &str) -> Self { Career { name: name.into(), ..Default::default() } }
     fn file() -> PathBuf { crate::data_dir().join("campaign.json") }
+    pub fn exists() -> bool { Self::file().exists() }
     /// A damaged file is reported, not silently replaced with a new career.
     pub fn load() -> Result<Self, String> {
         match fs::read(Self::file()) { Ok(d) => serde_json::from_slice(&d).map_err(|e| format!("Your campaign record ({}) can't be read: {e}", Self::file().display())), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()), Err(e) => Err(e.to_string()) }
     }
-    pub fn save(&self) -> Result<(), String> {
-        let (to, part) = (Self::file(), Self::file().with_extension("part"));
-        fs::create_dir_all(to.parent().unwrap()).and_then(|_| fs::write(&part, serde_json::to_vec_pretty(self).unwrap())).and_then(|_| fs::rename(&part, &to)).map_err(|e| format!("couldn't save your campaign: {e}"))
-    }
+    pub fn save(&self) -> Result<(), String> { replace(&Self::file(), &serde_json::to_vec_pretty(self).unwrap()).map_err(|e| { eprintln!("{}: {e}", Self::file().display()); "File write error".into() }) }
     pub fn standing(&self) -> Standing { Standing { rating: self.ratings.iter().fold(0.0, |a, b| a + b) / self.ratings.len().max(1) as f32, rank: self.rank_name().into() } }
     pub fn rank_name(&self) -> &str { if self.rank.is_empty() { "Recruit" } else { &self.rank } }
+    fn grade(&self) -> usize { RANKS.iter().position(|r| r.eq_ignore_ascii_case(self.rank_name())).unwrap_or(0) }
+    /// Short rank and name, as at the top of the Campaign screen.
+    pub fn title(&self) -> String { format!("{} {}", SHORT[self.grade()], self.name).trim_end().into() }
+    pub fn level(&self) -> usize { self.difficulty.unwrap_or(2).min(4) }
     /// Records a win. Replaying a mission only ever improves its rating.
-    pub fn won(&mut self, mission: usize, s: &Score, awards: &[(String, String, String)]) {
-        if mission < self.ratings.len() { self.ratings[mission] = self.ratings[mission].max(s.total); } else if mission == self.ratings.len() { self.ratings.push(s.total); }
-        self.done = self.done.max(mission + 1);
-        const ORDER: [&str; 8] = ["Recruit", "Private", "Corporal", "Sergeant", "Lieutenant", "Captain", "Major", "Colonel"];
-        let at = |r: &str| ORDER.iter().position(|o| o.eq_ignore_ascii_case(r)).unwrap_or(0);
-        for (rank, medal, _) in awards {
-            if at(rank) > at(self.rank_name()) { self.rank = rank.clone(); }
-            if !medal.is_empty() && !self.medals.contains(medal) { self.medals.push(medal.clone()); }
+    pub fn won(&mut self, mission: usize, s: &Score, awards: &[Bonus]) {
+        if mission < self.ratings.len() { self.ratings[mission] = self.ratings[mission].max(s.total); }
+        else if mission == self.ratings.len() {
+            self.ratings.push(s.total);
+            // Records from before this was kept have no past to go back to.
+            self.past.resize(mission, (self.rank.clone(), self.medals.len()));
+            self.past.push((self.rank.clone(), self.medals.len()));
         }
+        self.done = self.done.max(mission + 1);
+        let at = |r: &str| RANKS.iter().position(|o| o.eq_ignore_ascii_case(r)).unwrap_or(0);
+        for a in awards {
+            if at(&a.rank) > at(self.rank_name()) { self.rank = a.rank.clone(); }
+            if !a.medal.is_empty() && !self.medals.contains(&a.medal) { self.medals.push(a.medal.clone()); }
+        }
+    }
+    /// Goes back to the last mission, as if it had never been won.
+    pub fn step_back(&mut self) {
+        if self.done == 0 { return; }
+        self.done -= 1;
+        self.ratings.truncate(self.done);
+        if let Some((rank, medals)) = self.past.get(self.done).cloned() { self.rank = rank; self.medals.truncate(medals); }
+        self.past.truncate(self.done);
     }
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind { Single, Campaign(usize) }
-pub enum Choice { Play { mission: String, kind: Kind, difficulty: usize }, Quit }
+/// `resume` is a saved battle to go on with.
+pub enum Choice { Play { mission: String, kind: Kind, difficulty: usize, resume: Option<Resume> }, Quit }
 
-enum At { Main(usize), List { campaign: bool, pick: usize }, Pages { title: String, art: String, pages: Vec<Page>, page: usize, next: Option<(String, Kind)> } }
+/// What to open the menus on. A scenario may come with a result for the list of
+/// the best ones.
+pub enum Start { Main, List(bool, Option<(f32, f32)>), Debrief { art: String, pages: Vec<Page>, awards: Vec<Bonus> } }
 
-/// What to open the menus on.
-pub enum Start { Main, List(bool), Debrief { title: String, art: String, pages: Vec<Page> } }
-
-#[derive(Default)]
-struct Nav { x: i32, y: i32, ok: bool, back: bool, mouse: Option<Vec2>, click: bool, wheel: i32 }
-
-/// Drops the tags, keeping paragraph breaks.
-fn plain(s: &str) -> String {
-    let (mut out, mut tag) = (String::new(), None::<String>);
-    for c in s.replace("\\n", "\n").replace("\\/", "/").replace("\\\"", "\"").chars() { match (&mut tag, c) {
-        (None, '<') => tag = Some(String::new()),
-        (Some(t), '>') => { if t.eq_ignore_ascii_case("br") { out.push('\n'); } tag = None; }
-        (Some(t), c) => t.push(c),
-        (None, c) => out.push(c),
-    } }
-    out.trim().into()
+/// The game's pages, and what the player has open of them.
+struct Reader {
+    /// A mission's briefing, or its debriefing, which has no mission to start.
+    brief: Option<Brief>,
+    /// Information pages opened on top, by number.
+    open: Vec<usize>, hot: Option<usize>,
+    /// Recordings still to be played, and when to go on.
+    queue: Vec<String>, wait: Instant, told: Option<(usize, usize)>,
 }
+struct Brief { art: String, pages: Vec<Page>, page: usize, next: Option<(String, Kind)>, awards: Vec<Bonus> }
+
+enum At { Main { pick: usize, dot: Vec2, leave: Option<Instant> }, Holo(Box<Holo>), Read(Box<Reader>) }
 
 /// The mission's own name, from its path.
 pub fn short(path: &str) -> String {
@@ -77,205 +104,408 @@ pub fn briefing(src: &Source, mission: &str) -> Result<(Scenario, Vec<Page>), St
     Ok((s, pages))
 }
 
-pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, career: &mut Career, start: Start) -> Result<Choice, String> {
+pub fn campaign(src: &Source) -> Vec<String> { src.read("campaign.ini").map(|d| String::from_utf8_lossy(&d).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).map(|l| format!("campaign scenarios/{}", l.to_ascii_lowercase())).collect()).unwrap_or_default() }
+
+const INSTANT: &str = "single player scenarios/instant action";
+
+#[allow(clippy::too_many_arguments)]
+pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, career: &mut Career, options: &mut Options, start: Start) -> Result<Choice, String> {
     let _gl = sh.context()?;
     let mut r = Renderer::new(sh.gl())?;
-    let high = |sh: &Shell| sh.window.size_in_pixels().1.div_ceil(480) as usize;
-    let campaign: Vec<String> = src.read("campaign.ini").map(|d| String::from_utf8_lossy(&d).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).map(|l| format!("campaign scenarios/{}", l.to_ascii_lowercase())).collect()).unwrap_or_default();
-    let single: Vec<String> = crate::missions(src).into_iter().filter(|m| m.starts_with("single player")).collect();
+    let book = Book::parse(wrapper)?;
+    let (missions, shelf, mut ratings) = (campaign(src), Shelf::open(), Ratings::load());
+    let singles: Vec<String> = crate::missions(src).into_iter().filter(|m| m.starts_with("single player")).collect();
+    if !singles.contains(&options.scenario) && let Some(m) = singles.first() { options.scenario = m.clone(); }
+    let mut desk = Desk { src, career, options, missions: &missions, singles: &singles, shelf: &shelf, ratings: &mut ratings };
+    let home = |pick: usize| At::Main { pick, dot: ROWS[pick], leave: None };
     let mut at = match start {
-        Start::Main => At::Main(0),
-        Start::List(c) => At::List { campaign: c, pick: if c { career.done.min(campaign.len().saturating_sub(1)) } else { 0 } },
-        Start::Debrief { title, art, pages } => At::Pages { title, art, pages, page: 0, next: None },
+        Start::Main => home(0),
+        Start::List(true, _) => At::Holo(Box::new(Holo::campaign(&desk))),
+        Start::List(_, best) => At::Holo(Box::new(Holo::scenario(&desk, best))),
+        Start::Debrief { art, pages, awards } => At::Read(Box::new(Reader::new(Some(Brief { art, pages, page: 0, next: None, awards })))),
     };
     sound.engine(None);
     sound.pause(false);
-    sound.music(crate::track(src, 2));
+    sound.levels(desk.options);
+    let mut tune = 0;
     sh.sdl.mouse().set_relative_mouse_mode(&sh.window, false);
-    let mut loaded = (String::new(), 0);
-    let mut atlas: Option<Atlas> = None;
-    let mut was = sh.pad.as_ref().map(read_pad).unwrap_or_default();
-    let (mut stick, mut said, mut pad_used, mut frame, mut held) = (0, None::<usize>, false, 0, Instant::now());
+    let typing = sh.video.text_input();
+    let mut hands = Hands::new(sh.pad.as_ref().map(read_pad));
+    let (mut loaded, mut atlas, mut models) = ((vec![], 0), None::<Atlas>, std::collections::HashMap::<String, f32>::new());
+    let (mut frame, mut last, begun) = (0, Instant::now(), Instant::now());
     loop {
-        // One backdrop at a time keeps the picture memory small.
-        let art = match &at { At::Main(_) => "MainScreenBackground".to_string(), At::List { .. } => "HoloScreen".into(), At::Pages { art, .. } => art.clone() };
-        let s = high(sh);
+        // One screen's art at a time keeps the picture memory small.
+        let art = at.pictures(&book, wrapper);
+        let size = sh.window.size_in_pixels();
+        let s = size.1.div_ceil(480) as usize;
         if loaded != (art.clone(), s) {
-            let art = if wrapper.names.contains_key(&art) { art.clone() } else { "HoloScreen".into() };
-            let a = Atlas::pictures(wrapper, &[&art, "MainScreenText"], s)?;
+            let a = Atlas::pictures(wrapper, &art.iter().map(String::as_str).collect::<Vec<_>>(), s)?;
             r.set_atlas(a.size, &a.rgba)?;
-            atlas = Some(a);
-            loaded = (match &at { At::Main(_) => "MainScreenBackground".into(), At::List { .. } => "HoloScreen".into(), At::Pages { art, .. } => art.clone() }, s);
+            (atlas, loaded) = (Some(a), (art, s));
         }
         let a = atlas.as_ref().unwrap();
+        let want = if matches!(&at, At::Read(p) if p.brief.is_some()) { 3 } else { 2 };
+        if tune != want { tune = want; sound.music(crate::track(src, want)); }
 
-        let size = sh.window.size_in_pixels();
-        // Backdrops fill the screen; what falls outside is trimmed.
-        let k = (size.0 as f32 / 640.0).max(size.1 as f32 / 480.0);
-        let (dx, dy) = ((size.0 as f32 / k - 640.0) / 2.0, (size.1 as f32 / k - 480.0) / 2.0);
         let mut nav = Nav::default();
         for e in sh.events.poll_iter() {
-            let to = |x: f32, y: f32| { let d = size.0 as f32 / sh.window.size().0.max(1) as f32; vec2(x * d / k - dx, y * d / k - dy) };
+            hands.event(&mut nav, &e, &sh.window);
             match e {
                 Sdl::Quit { .. } => return Ok(Choice::Quit),
-                Sdl::KeyDown { keycode: Some(c), .. } => { pad_used = false; match c {
-                    Keycode::Up | Keycode::W => nav.y = -1, Keycode::Down | Keycode::S => nav.y = 1,
-                    Keycode::Left | Keycode::A => nav.x = -1, Keycode::Right | Keycode::D => nav.x = 1,
-                    Keycode::Return | Keycode::KpEnter | Keycode::Space => nav.ok = true,
-                    Keycode::Escape | Keycode::Backspace => nav.back = true, _ => {}
-                } }
-                Sdl::MouseMotion { x, y, .. } => nav.mouse = Some(to(x, y)),
-                Sdl::MouseButtonDown { x, y, mouse_btn: MouseButton::Left, .. } => { nav.mouse = Some(to(x, y)); nav.click = true; pad_used = false; }
-                Sdl::MouseButtonDown { mouse_btn: MouseButton::Right, .. } => nav.back = true,
-                Sdl::MouseWheel { y, .. } => nav.wheel -= y.signum() as i32,
                 Sdl::GamepadAdded { which, .. } if sh.pad.is_none() => sh.pad = sh.pads.open(which).ok(),
                 Sdl::GamepadRemoved { which, .. } if sh.pad.as_ref().and_then(|p| p.id().ok()) == Some(which) => sh.pad = None,
-                Sdl::Window { win_event: WindowEvent::FocusLost, .. } => {}
+                Sdl::Window { win_event: WindowEvent::FocusLost, .. } => hands.held = false,
                 _ => {}
             }
         }
-        if let Some(p) = &sh.pad {
-            let now = read_pad(p);
-            if now != PadState::default() { pad_used = true; }
-            let edge = |i: usize| (now.dpad[i] && !was.dpad[i]) as i32;
-            nav.y += edge(2) - edge(0);
-            nav.x += edge(1) - edge(3);
-            // Holding the stick repeats, so long lists don't need many flicks.
-            let dir = if now.left.y.abs() > 0.5 { -now.left.y.signum() as i32 } else { 0 };
-            let side = if now.left.x.abs() > 0.6 && dir == 0 { now.left.x.signum() as i32 * 2 } else { dir };
-            if side != 0 && (side != stick || held.elapsed().as_secs_f32() > 0.18) { if side.abs() == 2 { nav.x += side / 2 } else { nav.y += side } held = Instant::now() + std::time::Duration::from_millis(if side != stick { 220 } else { 0 }); }
-            stick = side;
-            nav.ok |= now.climb && !was.climb;
-            nav.back |= now.descend && !was.descend;
-            was = now;
-        }
-        let over = |x: f32, y: f32, w: f32, h: f32| nav.mouse.is_some_and(|m| m.x >= x && m.x < x + w && m.y >= y && m.y < y + h);
+        if let Some(p) = &sh.pad { hands.pad(&mut nav, read_pad(p)); }
+        let dt = last.elapsed().as_secs_f32().min(0.1);
+        last = Instant::now();
 
-        let mut d = Pen { b: Batch::new(a.white), glass: Batch::new(a.white), a, s: k, dx, dy };
-        d.frame(&loaded_name(wrapper, &art), 0, Vec2::ZERO, Vec4::ONE);
-        // The part of the 640x480 screen that's always visible.
-        let (top, bottom) = (-dy + 8.0, 480.0 + dy - 8.0);
-        let mut go: Option<At> = None;
-        let difficulty = career.difficulty.unwrap_or(2).min(4);
+        // The original's whole screen is in sight, in the middle of wider ones.
+        let fit = (size.0 as f32 / 640.0).min(size.1 as f32 / 480.0);
+        let mut d = Pen { b: Batch::new(a.white), glass: Batch::new(a.white), a, s: fit, dx: (size.0 as f32 / fit - 640.0) / 2.0, dy: (size.1 as f32 / fit - 480.0) / 2.0 };
         let click = |t: &str| sound.play(t, 0.6);
+        let mut go: Option<At> = None;
+        let mut play: Option<(String, Kind, Option<Resume>)> = None;
+        let (mut model, mut asks) = (None, false);
         match &mut at {
-            At::Main(pick) => {
-                // Rows of the original's lettering. Multiplayer isn't here yet.
-                const ROWS: [(usize, f32); 5] = [(0, 293.0), (1, 293.0), (2, 293.0), (3, 293.0), (5, 60.0)];
+            At::Main { pick, dot, leave } => {
+                // This picture has nothing at its edges, so it can fill the screen.
+                let k = (size.0 as f32 / 640.0).max(size.1 as f32 / 480.0);
+                (d.s, d.dx, d.dy) = (k, (size.0 as f32 / k - 640.0) / 2.0, (size.1 as f32 / k - 480.0) / 2.0);
+                d.frame("MainScreenBackground", 0, Vec2::ZERO, Vec4::ONE);
                 let old = *pick;
-                *pick = (*pick as i32 + nav.y).rem_euclid(5) as usize;
-                let mut hit = false;
-                for (i, &(row, w)) in ROWS.iter().enumerate() {
-                    let y = bottom - 176.0 + i as f32 * 34.0;
-                    if over(330.0, y, 293.0, 34.0) { *pick = i; hit = true; }
-                    let c = if i == *pick { PICKED } else { vec4(1.0, 1.0, 1.0, 0.85) };
-                    d.part("MainScreenText", vec2(334.0, y) + 1.5, [0.0, row as f32 * 34.0, w, 34.0], vec4(0.0, 0.0, 0.0, 0.75));
-                    d.part("MainScreenText", vec2(334.0, y), [0.0, row as f32 * 34.0, w, 34.0], c);
+                let mut chosen = nav.ok;
+                if leave.is_none() {
+                    if nav.y != 0 { *pick = (*pick as i32 + nav.y).rem_euclid(6) as usize; if *pick == MULTIPLAYER { *pick = (*pick as i32 + nav.y) as usize; } }
+                    let p = hands.at / k - vec2(d.dx, d.dy);
+                    if nav.moved { *pick = ROWS.iter().take(5).position(|r| p.y < r.y + 21.0).unwrap_or(5); }
+                    chosen |= nav.click;
+                    if let Some(i) = [Keycode::T, Keycode::I, Keycode::C, Keycode::S, Keycode::M, Keycode::E].iter().position(|k| Some(*k) == nav.key) { *pick = i; chosen = true; }
+                    if *pick != old { click("WrapperMenuMove"); }
                 }
-                if old != *pick { click("WrapperMenuMove"); }
-                if nav.ok || (nav.click && hit) {
-                    click("WrapperMainSelect");
+                // The dot glides to the choice.
+                let way = ROWS[*pick] - *dot;
+                *dot += way.clamp_length_max(dt * 600.0);
+                d.frame("LaserDot", 0, *dot, Vec4::ONE);
+                for i in 0..6 { d.part("MainScreenText", vec2(205.0, 94.0 + i as f32 * 34.0), [0.0, i as f32 * 34.0, 293.0, 34.0], vec4(1.0, 1.0, 1.0, if i == MULTIPLAYER { 0.4 } else { 1.0 })); }
+                if leave.is_none() && chosen && *pick != MULTIPLAYER { click("WrapperMainSelect"); *leave = Some(Instant::now()); }
+                if leave.is_some_and(|t| t.elapsed() >= Duration::from_millis(800)) {
                     match *pick {
-                        0 => go = Some(brief(src, "training", Kind::Single)?),
-                        1 => go = Some(brief(src, "single player scenarios/instant action", Kind::Single)?),
-                        2 => go = Some(At::List { campaign: true, pick: career.done.min(campaign.len().saturating_sub(1)) }),
-                        3 => go = Some(At::List { campaign: false, pick: 0 }),
+                        0 => play = Some(("training".into(), Kind::Single, None)),
+                        1 => play = Some((INSTANT.into(), Kind::Single, None)),
+                        2 => go = Some(At::Holo(Box::new(Holo::campaign(&desk)))),
+                        3 => go = Some(At::Holo(Box::new(Holo::scenario(&desk, None)))),
                         _ => return Ok(Choice::Quit),
                     }
                 }
             }
-            At::List { campaign: camp, pick } => {
-                let (camp, all) = (*camp, if *camp { &campaign } else { &single });
-                let open = if camp { (career.done + 1).min(all.len()) } else { all.len() };
-                if all.is_empty() { return Err("your copy has no missions of this kind".into()); }
-                d.rect(150.0, top + 20.0, 340.0, bottom - top - 60.0, PANEL);
-                d.aligned("BigHudFont", 320.0, top + 28.0, 0.5, if camp { "Campaign" } else { "Single Scenario" }, PICKED);
-                let old = *pick;
-                *pick = (*pick as i32 + nav.y + nav.wheel).clamp(0, open as i32 - 1) as usize;
-                let head = if camp { 84.0 } else { 56.0 };
-                if camp {
-                    let st = career.standing();
-                    d.aligned("SmallHudFont", 320.0, top + 50.0, 0.5, &format!("{}   rating {:.0}%   {} of {} missions   {} medals", career.rank_name(), st.rating, career.done.min(all.len()), all.len(), career.medals.len()), TEXT);
+            At::Holo(h) => {
+                backdrop(&mut d, "HoloScreen", size);
+                d.frame("HoloAnim", (begun.elapsed().as_secs_f32() * 15.0) as usize % a.frames("HoloAnim").len().max(1), Vec2::ZERO, Vec4::ONE);
+                let next = h.run(&mut d, &nav, &hands, &mut desk, &click);
+                h.trouble(&mut d, &nav, &hands);
+                asks = h.asks();
+                match next {
+                    None => {}
+                    Some(Go::Main) => go = Some(home(if h.campaign { 2 } else { 3 })),
+                    Some(Go::Decorations) => go = Some(At::Read(Box::new(Reader { open: book.find("Decorations").into_iter().collect(), ..Reader::new(None) }))),
+                    Some(Go::Brief(i)) => { let (s, pages) = briefing(src, &missions[i])?; go = Some(At::Read(Box::new(Reader::new(Some(Brief { art: s.backdrop, pages, page: 0, next: Some((missions[i].clone(), Kind::Campaign(i))), awards: vec![] }))))); }
+                    Some(Go::Play(m)) => play = Some((m, Kind::Single, None)),
+                    Some(Go::Battle(c, r)) => play = Some((r.battle.mission.clone(), c.map_or(Kind::Single, Kind::Campaign), Some(r))),
                 }
-                let rows = ((bottom - top - 50.0 - head) / 18.0) as usize;
-                let first = (*pick + rows / 2 + 1).saturating_sub(rows).min(all.len().saturating_sub(rows));
-                let mut hit = false;
-                for (i, m) in all.iter().enumerate().skip(first).take(rows) {
-                    let y = top + head + (i - first) as f32 * 18.0;
-                    if i < open && over(160.0, y, 320.0, 18.0) { *pick = i; hit = true; }
-                    let c = if i == *pick { PICKED } else if i < open { TEXT } else { DIM };
-                    d.text("BigHudFont", 170.0, y, &if camp && i >= open { format!("{}.  Locked", i + 1) } else if camp { format!("{}.  {}", i + 1, short(m)) } else { short(m) }, c);
-                    if camp && let Some(v) = career.ratings.get(i) { d.aligned("BigHudFont", 474.0, y, 1.0, &format!("{v:.0}%"), c); }
-                }
-                if old != *pick { click("WrapperMenuMove"); }
-                if nav.back { click("WrapperMenuBack"); go = Some(At::Main(if camp { 2 } else { 3 })); }
-                else if nav.ok || (nav.click && hit) { click("WrapperMenuSelect"); go = Some(brief(src, &all[*pick], if camp { Kind::Campaign(*pick) } else { Kind::Single })?); }
             }
-            At::Pages { title, pages, page, next, .. } => {
-                if said != Some(*page) { said = Some(*page); let v = &pages[*page].voice; sound.say(if v.is_empty() { None } else { src.read(&format!("voiceover/{v}")).ok() }); }
-                let last = *page + 1 == pages.len();
-                let lines: Vec<String> = plain(&pages[*page].text).split('\n').flat_map(|p| wrap(a, "BigHudFont", p, 500.0)).collect();
-                let tall = lines.len() as f32 * 18.0 + 16.0;
-                let y0 = (bottom - 62.0 - tall).max(top + 40.0);
-                d.rect(60.0, y0, 520.0, tall, PANEL);
-                for (i, l) in lines.iter().enumerate() { d.text("BigHudFont", 70.0, y0 + 8.0 + i as f32 * 18.0, l, Vec4::ONE); }
-                d.rect(60.0, top + 4.0, 520.0, 24.0, PANEL);
-                d.text("BigHudFont", 70.0, top + 8.0, title, PICKED);
-                if pages.len() > 1 { d.aligned("BigHudFont", 570.0, top + 8.0, 1.0, &format!("{} of {}", *page + 1, pages.len()), TEXT); }
-                d.rect(60.0, bottom - 54.0, 520.0, 24.0, PANEL);
-                if next.is_some() {
-                    d.text("BigHudFont", 70.0, bottom - 50.0, &format!("Difficulty: {}", DIFFICULTIES[difficulty]), TEXT);
-                    let step = nav.y + (nav.click && over(60.0, bottom - 54.0, 240.0, 24.0)) as i32;
-                    if step != 0 { career.difficulty = Some((difficulty as i32 + step).rem_euclid(5) as usize); click("WrapperMenuMove"); }
+            At::Read(p) => {
+                let next = p.run(&mut d, &book, &nav, &hands, desk.career, desk.options, size, &click);
+                p.speak(src, &book, sound, desk.options.read_aloud);
+                model = p.model(&book);
+                match next {
+                    None => {}
+                    Some(Turn::Leave) => { sound.say(None); go = Some(At::Holo(Box::new(Holo::campaign(&desk)))); }
+                    Some(Turn::On) => {
+                        sound.say(None);
+                        match p.brief.as_mut().and_then(|b| b.next.take()) {
+                            Some((m, k)) => play = Some((m, k, None)),
+                            // A debriefing leads to the next mission.
+                            None => match missions.get(desk.career.done) {
+                                Some(m) if p.brief.is_some() => { let (s, pages) = briefing(src, m)?; go = Some(At::Read(Box::new(Reader::new(Some(Brief { art: s.backdrop, pages, page: 0, next: Some((m.clone(), Kind::Campaign(desk.career.done))), awards: vec![] }))))); }
+                                _ => go = Some(At::Holo(Box::new(Holo::campaign(&desk)))),
+                            },
+                        }
+                    }
                 }
-                let go_on = nav.ok || (nav.click && over(400.0, bottom - 54.0, 180.0, 24.0));
-                d.aligned("BigHudFont", 570.0, bottom - 50.0, 1.0, if !last { "Next" } else if next.is_some() { "Start mission" } else { "Done" }, PICKED);
-                if nav.x < 0 && *page > 0 { *page -= 1; click("WrapperMenuMove"); }
-                else if (nav.x > 0 || go_on) && !last { *page += 1; click("WrapperMenuMove"); }
-                else if go_on {
-                    sound.say(None);
-                    career.save()?;
-                    match next.take() { Some((mission, kind)) => { click("WrapperMainSelect"); return Ok(Choice::Play { mission, kind, difficulty: career.difficulty.unwrap_or(2) }); } None => go = Some(At::List { campaign: true, pick: career.done.min(campaign.len().saturating_sub(1)) }) }
-                }
-                if nav.back { sound.say(None); click("WrapperMenuBack"); go = Some(match next { Some((_, Kind::Campaign(i))) => At::List { campaign: true, pick: *i }, Some((m, _)) if m.contains("instant") || m == "training" => At::Main(0), Some(_) => At::List { campaign: false, pick: 0 }, None => At::Main(0) }); }
             }
         }
-        let hint = match (&at, pad_used) {
-            (At::Pages { next: Some(_), .. }, true) => "A  continue     B  back     Left / right  pages     Up / down  difficulty",
-            (At::Pages { next: Some(_), .. }, false) => "Enter  continue     Esc  back     Left / right  pages     Up / down  difficulty",
-            (_, true) => "A  select     B  back", (_, false) => "Enter  select     Esc  back",
-        };
-        if !matches!(at, At::Main(_)) { d.rect(60.0, bottom - 24.0, 520.0, 20.0, PANEL); d.aligned("SmallHudFont", 320.0, bottom - 18.0, 0.5, hint, TEXT); }
-        let cam = Camera { eye: Vec3::ZERO, view: Mat4::IDENTITY, proj: Mat4::IDENTITY };
-        let done = d.b;
+        if asks != typing.is_active(&sh.window) { if asks { typing.start(&sh.window) } else { typing.stop(&sh.window) } }
+
+        // A model turns in front of the page, so the page goes far behind it.
         let none = Batch::new(a.white);
-        r.draw(size, &cam, &Scene { fog: Vec3::ZERO, fade: (0.0, 1.0), light: 1.0, time: 0.0 }, None, &[], &Layers { shadows: &none, fx: &none, glass: &none, hud: &done })?;
+        let mut cam = Camera { eye: Vec3::ZERO, view: Mat4::IDENTITY, proj: Mat4::IDENTITY };
+        let (mut items, mut behind) = (vec![], None);
+        if let Some((name, at)) = model {
+            if let std::collections::hash_map::Entry::Vacant(e) = models.entry(name.clone()) {
+                let store = Archive::parse(src.read("3dmodels.dat").map_err(|e| e.to_string())?)?;
+                let mut wide = 0.0f32;
+                for (n, x, y, _) in crate::parts(&name, side(&name), false) { if let Ok(m) = Model::parse(&store, &n) { wide = wide.max(m.max.truncate().abs().max(m.min.truncate().abs()).length() + vec2(x, y).length() * thunder_brigade::assets::model::SCALE); r.add_model(&n, &m)?; } }
+                e.insert(wide);
+            }
+            let wide = models[&name];
+            if wide > 0.0 {
+                let (w, h) = (size.0 as f32, size.1 as f32);
+                let mid = (vec2(at[0] + at[2] / 2.0 + d.dx, at[1] + at[3] / 2.0 + d.dy) * fit / vec2(w, h) * 2.0 - Vec2::ONE) * vec2(1.0, -1.0);
+                let dist = wide * 3.4;
+                let view = look(Vec3::Y * dist * 0.105, vec3(0.0, -0.105, -1.0).normalize());
+                let scale = vec3(at[2] * fit / w, at[3] * fit / h, 1.0);
+                let proj = Mat4::from_translation(mid.extend(0.0)) * Mat4::from_scale(scale) * perspective(0.628, at[2] / at[3], dist * 0.1, dist * 4.0);
+                cam = Camera { eye: Vec3::Y * dist * 0.105, view, proj };
+                let turn = Mat4::from_translation(vec3(0.0, 0.0, -dist)) * Mat4::from_rotation_y(begun.elapsed().as_secs_f32() * 0.6);
+                items = crate::parts(&name, side(&name), false).into_iter().map(|(n, x, y, half)| (n, turn * crate::MODEL_AXES * Mat4::from_translation(vec3(x, y, 0.0) * thunder_brigade::assets::model::SCALE) * Mat4::from_rotation_z(if half { std::f32::consts::PI } else { 0.0 }), Pose::Doors(0.0))).collect();
+                behind = Some(d.b.sent_back((cam.proj * cam.view).inverse(), size));
+            }
+        }
+        let front = if behind.is_some() { &none } else { &d.b };
+        r.draw(size, &cam, &Scene { fog: Vec3::ZERO, fade: (1e6, 2e6), light: 0.4, time: 0.0 }, None, &items, &Layers { shadows: behind.as_ref().unwrap_or(&none), fx: &none, glass: &none, hud: front })?;
         frame += 1;
         if let Some(f) = &sh.shot && frame >= 3 { fs::write(f, r.capture(size)).map_err(|e| e.to_string())?; return Ok(Choice::Quit); }
         sh.window.gl_swap_window();
-        if let Some(n) = go { at = n; said = None; }
+        if let Some((mission, kind, resume)) = play {
+            typing.stop(&sh.window);
+            loading(sh, &mut r, wrapper)?;
+            let difficulty = match (&resume, kind) { (Some(r), _) => r.battle.difficulty, (_, Kind::Campaign(_)) => desk.career.level(), _ if mission == INSTANT => 0, _ => desk.options.difficulty };
+            return Ok(Choice::Play { mission, kind, difficulty, resume });
+        }
+        if let Some(n) = go { at = n; }
     }
 }
 
-fn loaded_name(w: &Archive, art: &str) -> String { if w.names.contains_key(art) { art.into() } else { "HoloScreen".into() } }
+/// Where the dot stands for each line of the main menu, and the one that isn't
+/// here yet.
+const ROWS: [Vec2; 6] = [vec2(210.0, 109.0), vec2(210.0, 141.0), vec2(210.0, 176.0), vec2(210.0, 210.0), vec2(210.0, 244.0), vec2(210.0, 278.0)];
+const MULTIPLAYER: usize = 4;
 
-fn brief(src: &Source, mission: &str, kind: Kind) -> Result<At, String> {
-    let (s, pages) = briefing(src, mission)?;
-    Ok(At::Pages { title: short(mission), art: s.backdrop, pages, page: 0, next: Some((mission.into(), kind)) })
+fn side(kind: &str) -> u8 { match kind.as_bytes().first() { Some(b'M') => 1, Some(b'T') => 2, _ => 0 } }
+
+/// Shown while a battle loads.
+fn loading(sh: &Shell, r: &mut Renderer, wrapper: &Archive) -> Result<(), String> {
+    let size = sh.window.size_in_pixels();
+    let a = Atlas::pictures(wrapper, &["LoadingBackground", "LoadingText", "LaserDot"], size.1.div_ceil(480) as usize)?;
+    r.set_atlas(a.size, &a.rgba)?;
+    let k = (size.0 as f32 / 640.0).max(size.1 as f32 / 480.0);
+    let mut d = Pen { b: Batch::new(a.white), glass: Batch::new(a.white), a: &a, s: k, dx: (size.0 as f32 / k - 640.0) / 2.0, dy: (size.1 as f32 / k - 480.0) / 2.0 };
+    d.frame("LoadingBackground", 0, Vec2::ZERO, Vec4::ONE);
+    d.frame("LaserDot", 0, vec2(275.0, 331.0), Vec4::ONE);
+    d.frame("LoadingText", 0, Vec2::ZERO, Vec4::ONE);
+    let none = Batch::new(a.white);
+    r.draw(size, &Camera { eye: Vec3::ZERO, view: Mat4::IDENTITY, proj: Mat4::IDENTITY }, &Scene { fog: Vec3::ZERO, fade: (0.0, 1.0), light: 1.0, time: 0.0 }, None, &[], &Layers { shadows: &none, fx: &none, glass: &none, hud: &d.b })?;
+    sh.window.gl_swap_window();
+    Ok(())
+}
+
+/// A whole-screen picture. Wider screens show a dim, larger copy at the sides,
+/// except for landscapes, which fill the screen.
+fn backdrop(d: &mut Pen, name: &str, size: (u32, u32)) {
+    let Some(f) = d.a.frames(name).first().copied() else { return };
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let k = (w / 640.0).max(h / 480.0);
+    let land = name.ends_with("Bkgr");
+    d.b.image((w - 640.0 * k) / 2.0, (h - 480.0 * k) / 2.0, 640.0 * k, 480.0 * k, f.uv, if land { Vec4::ONE } else { vec4(0.35, 0.35, 0.35, 1.0) });
+    if !land { d.frame(name, 0, Vec2::ZERO, Vec4::ONE); }
+}
+
+impl At {
+    fn pictures(&self, book: &Book, wrapper: &Archive) -> Vec<String> {
+        let mut v: Vec<String> = match self {
+            At::Main { .. } => ["MainScreenBackground", "MainScreenText", "LaserDot"].map(Into::into).into(),
+            At::Holo(_) => ["HoloScreen", "HoloAnim", "HoloSBUpArrow", "HoloSBDownArrow", "HoloSBVerThumb", "HoloExit", "GameDoneButton"].map(Into::into).into(),
+            At::Read(p) => {
+                let mut v = vec!["BackButton".to_string(), "MoreButton".into(), "StartButton".into(), "NextButton".into()];
+                if let Some(b) = &p.brief { v.push(b.art.clone()); }
+                if let Some(p) = p.page(book) { for e in &book.pages[p].elements { match &e.what { What::Picture(n, _) => v.push(n.clone()), What::Medals => v.extend(["Medals", "RankBadge", "LoRankCap", "HiRankCap1", "HiRankCap2", "HiRankCap3"].map(Into::into)), _ => {} } } }
+                v
+            }
+        };
+        v.retain(|n| wrapper.names.contains_key(n));
+        v.sort();
+        v.dedup();
+        v
+    }
+}
+
+/// How a reader leaves the pages.
+enum Turn { Leave, On }
+
+impl Reader {
+    fn new(brief: Option<Brief>) -> Self { Reader { brief, open: vec![], hot: None, queue: vec![], wait: Instant::now(), told: None } }
+
+    /// The page to show, by number.
+    fn page(&self, book: &Book) -> Option<usize> { self.open.last().copied().or_else(|| book.find(if self.brief.as_ref()?.next.is_some() { "Briefing" } else { "Debriefing" })) }
+
+    /// The turning model on the page: its name, and where it stands.
+    fn model(&self, book: &Book) -> Option<(String, [f32; 4])> { book.pages[self.page(book)?].elements.iter().find_map(|e| if let What::Model(m) = e.what { Some((book.models.get(m)?.clone(), e.at)) } else { None }) }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(&mut self, d: &mut Pen, book: &Book, nav: &Nav, hands: &Hands, career: &Career, options: &mut Options, size: (u32, u32), click: &dyn Fn(&str)) -> Option<Turn> {
+        let Some(number) = self.page(book) else { return Some(Turn::Leave) };
+        let page = &book.pages[number];
+        let mut fill = Inserts::new();
+        // The buttons that turn the pages of a briefing: a picture, where, and by
+        // how much, or 0 to go on from the last page.
+        let mut turns: Vec<(&str, [f32; 4], i32)> = vec![];
+        if let Some(b) = &self.brief && self.open.is_empty() {
+            let p = &b.pages[b.page];
+            fill = report::awards(book, &p.text, if b.page == 0 { &b.awards } else { &[] });
+            fill.insert(31, book.text(&p.text));
+            backdrop(d, if d.a.frames(&b.art).is_empty() { "HoloScreen" } else { &b.art }, size);
+        } else if let Some(b) = &self.brief { backdrop(d, &b.art, size); }
+        let l = lay(book, page, d.a, &fill);
+        for (i, e) in page.elements.iter().enumerate() {
+            let r = l.rect(i).unwrap();
+            match &e.what {
+                What::Picture(n, _) if r[2] >= 640.0 => backdrop(d, n, size),
+                What::Turn => if let Some(b) = &self.brief {
+                    let w = |n: &str| d.a.frames(n).first().map_or(0.0, |f| f.w);
+                    if b.page > 0 { turns.push(("BackButton", [r[0], r[1], w("BackButton"), r[3]], -1)); }
+                    let (n, by) = if b.page + 1 < b.pages.len() { ("MoreButton", 1) } else if b.next.is_some() { ("StartButton", 0) } else { ("NextButton", 0) };
+                    turns.push((n, [r[0] + r[2] - w(n), r[1], w(n), r[3]], by));
+                },
+                _ => {}
+            }
+        }
+        // Links come first when moving through a page with keys or a controller.
+        let p = hands.at / d.s - vec2(d.dx, d.dy);
+        let n = l.spots.len();
+        let over = turns.iter().position(|t| inside(t.1, p)).map(|i| n + i).or_else(|| l.spot(p));
+        if nav.moved { self.hot = over; }
+        else if nav.y != 0 { let all = (n + turns.len()) as i32; self.hot = (all > 0).then(|| self.hot.map_or(if nav.y > 0 { 0 } else { all - 1 }, |h| (h as i32 + nav.y).rem_euclid(all)) as usize); }
+        self.hot = self.hot.filter(|h| *h < n + turns.len());
+        let plain = |n: &str| page.elements.iter().any(|e| matches!(&e.what, What::Picture(p, _) if p == n));
+        d_page(d, book, page, &l, self.hot, hands.held, options.read_aloud);
+        for (i, t) in turns.iter().enumerate() { d.frame(t.0, (self.hot == Some(n + i)) as usize * (1 + hands.held as usize), vec2(t.1[0], t.1[1]), Vec4::ONE); }
+        if page.elements.iter().any(|e| e.what == What::Medals) { medals(d, career, p); }
+
+        // Keys, as the original has them: Enter starts, Escape leaves, and the
+        // arrows turn pages.
+        let find = |to: &dyn Fn(i32) -> bool| l.spots.iter().find(|s| to(s.link)).map(|s| s.link);
+        let mut link = None;
+        let mut turn = None;
+        let mut pick = |h: usize| if h < n { link = Some(l.spots[h].link) } else { turn = Some(turns[h - n].2) };
+        if nav.click { if let Some(h) = over { pick(h); } }
+        else if nav.ok && let Some(h) = self.hot { pick(h); }
+        else if nav.ok && hands.pad && let Some(t) = turns.last() { turn = Some(t.2); }
+        else if nav.ok { link = find(&|l| l == START || l == NEXT_MISSION); }
+        else if nav.back || nav.erase > 0 { link = Some(if self.open.is_empty() { LEAVE } else { BACK }); }
+        else if nav.x > 0 { turn = turns.iter().find(|t| t.2 > 0).map(|t| t.2); if turns.is_empty() { link = find(&|l| (0..BACK).contains(&l)).filter(|_| page.elements.iter().any(|e| matches!(&e.what, What::Picture(n, Some(_)) if n.ends_with("More")))); } }
+        else if nav.x < 0 { turn = turns.iter().find(|t| t.2 < 0).map(|t| t.2); if turns.is_empty() && plain("BriefBackButton") { link = Some(BACK); } }
+        if let Some(by) = turn {
+            if by == 0 { click("WrapperMainSelect"); return Some(Turn::On); }
+            click("WrapperMenuMove");
+            let b = self.brief.as_mut().unwrap();
+            b.page = (b.page as i32 + by) as usize;
+            self.hot = None;
+        }
+        match link? {
+            LEAVE => { click("WrapperMenuBack"); return Some(Turn::Leave); }
+            START | NEXT_MISSION => { click("WrapperMainSelect"); return Some(Turn::On); }
+            VOICE => { options.read_aloud = !options.read_aloud; options.save(); click("WrapperMenuSelect"); self.told = None; }
+            to if to >= BACK => {
+                click("WrapperMenuBack");
+                for _ in BACK..=to { self.open.pop(); }
+                self.hot = None;
+                if self.open.is_empty() && self.brief.is_none() { return Some(Turn::Leave); }
+            }
+            to if (0..book.pages.len() as i32).contains(&to) => { click("WrapperMenuSelect"); self.open.push(to as usize); self.hot = None; }
+            _ => {}
+        }
+        None
+    }
+
+    /// Plays the page's recordings, one after another, a moment after it opens.
+    fn speak(&mut self, src: &Source, book: &Book, sound: &Audio, on: bool) {
+        let now = (self.open.len() * 1000 + self.open.last().copied().unwrap_or(0), self.brief.as_ref().map_or(0, |b| b.page));
+        if self.told != Some(now) {
+            self.told = Some(now);
+            sound.say(None);
+            self.wait = Instant::now() + Duration::from_secs(1);
+            self.queue.clear();
+            if let Some(p) = self.open.last() { self.queue.extend(book.pages[*p].elements.iter().filter_map(|e| if let What::Voice(v) = e.what { book.voices.get(v).cloned() } else { None })); }
+            else if let Some(b) = &self.brief {
+                let p = &b.pages[b.page];
+                let own = [p.voice.clone()];
+                let more: Vec<String> = if b.page == 0 { b.awards.iter().map(|a| a.voice.clone()).collect() } else { vec![] };
+                // Awards are read first if their text comes first.
+                if p.text.trim_start().starts_with("<usertext") { self.queue.extend(more.into_iter().chain(own)); } else { self.queue.extend(own.into_iter().chain(more)); }
+            }
+            self.queue.retain(|v| !v.is_empty());
+            if !on { self.queue.clear(); }
+        }
+        if !self.queue.is_empty() && Instant::now() >= self.wait && !sound.talking() { let v = self.queue.remove(0); sound.say(src.read(&format!("voiceover/{v}")).ok()); }
+    }
+}
+
+// What a briefing's own buttons do; `page` has the rest.
+const LEAVE: i32 = -1;
+const START: i32 = -2;
+const NEXT_MISSION: i32 = -3;
+
+/// Draws a page without its backdrop, which is there already.
+fn d_page(d: &mut Pen, book: &Book, page: &thunder_brigade::assets::page::Page, l: &crate::pages::Laid, hot: Option<usize>, down: bool, voice: bool) {
+    // The map has its place in briefings, but nothing to show there yet.
+    for (i, e) in page.elements.iter().enumerate() { if e.what == What::Map { let r = l.rect(i).unwrap(); d.rect(r[0], r[1], r[2], r[3], vec4(0.03, 0.06, 0.2, 0.75)); } }
+    l.draw(d, book, page, Vec2::ZERO, hot, down, voice);
+}
+
+fn medals(d: &mut Pen, c: &Career, at: Vec2) {
+    let grade = c.grade();
+    d.frame(["LoRankCap", "LoRankCap", "LoRankCap", "LoRankCap", "LoRankCap", "HiRankCap1", "HiRankCap2", "HiRankCap3"][grade], 0, Vec2::ZERO, Vec4::ONE);
+    d.frame("RankBadge", grade, Vec2::ZERO, Vec4::ONE);
+    let mut say = (at.x > 340.0 && at.y > 270.0 || inside([312.0, 395.0, 171.0, 79.0], at)).then(|| format!("{} {}", RANKS[grade], c.name));
+    for (i, m) in c.medals.iter().filter_map(|m| MEDALS.iter().position(|k| k.0.eq_ignore_ascii_case(m))).enumerate().take(12) {
+        let p = vec2((i % 4) as f32 * 76.0 + 46.0, (i / 4) as f32 * 115.0 + 85.0);
+        d.frame("Medals", m, p, Vec4::ONE);
+        if inside([p.x, p.y, 72.0, 95.0], at) { say = Some(MEDALS[m].1.into()); }
+    }
+    if let Some(t) = say { d.aligned("SmallFont", 196.0, 64.0, 0.5, t.trim_end(), Vec4::ONE); }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn prize(rank: &str, medal: &str) -> Bonus { Bonus { rank: rank.into(), medal: medal.into(), ..Default::default() } }
+    fn score(t: f32) -> Score { Score { total: t, ..Default::default() } }
     #[test]
-    fn tags_become_plain_text() { assert_eq!(plain("<link=Enora>Enora</l>, moon<br>of <usertext=0>it"), "Enora, moon\nof it"); assert_eq!(short("campaign scenarios/l-brus peace talks"), "L-Brus Peace Talks"); }
+    fn missions_have_readable_names() { assert_eq!(short("campaign scenarios/l-brus peace talks"), "L-Brus Peace Talks"); }
     #[test]
     fn careers_only_improve() {
         let mut c = Career::default();
-        let s = |t| Score { total: t, ..Default::default() };
-        c.won(0, &s(80.0), &[("Private".into(), "".into(), "".into())]);
-        c.won(1, &s(120.0), &[("Captain".into(), "Wings".into(), "".into())]);
-        c.won(0, &s(40.0), &[("Private".into(), "Wings".into(), "".into())]);
+        c.won(0, &score(80.0), &[prize("Private", "")]);
+        c.won(1, &score(120.0), &[prize("Captain", "Wings")]);
+        c.won(0, &score(40.0), &[prize("Private", "Wings")]);
         assert_eq!((c.done, c.rank_name(), c.medals.len(), c.standing().rating), (2, "Captain", 1, 100.0));
+    }
+    #[test]
+    fn going_back_undoes_the_last_mission() {
+        let mut c = Career { name: "Ann".into(), ..Default::default() };
+        assert_eq!(c.title(), "Rct. Ann");
+        c.won(0, &score(80.0), &[prize("Private", "Torch")]);
+        let before = c.clone();
+        c.won(1, &score(20.0), &[prize("Captain", "Wings")]);
+        assert_eq!((c.title().as_str(), c.past.len()), ("Cpt. Ann", 2));
+        c.step_back();
+        assert_eq!(c, before);
+        c.step_back();
+        c.step_back();
+        assert_eq!((c.done, c.rank_name(), c.medals.len()), (0, "Recruit", 0));
+    }
+    #[test]
+    fn records_from_older_versions_still_load() {
+        let mut c: Career = serde_json::from_str(r#"{"done": 3, "ratings": [90.0, 80.0, 70.0], "rank": "Corporal", "medals": ["Torch"], "difficulty": 1}"#).unwrap();
+        assert_eq!((c.title().as_str(), c.level(), c.standing().rating), ("Cpl.", 1, 80.0));
+        // Nothing is known of what came before, so rank and medals stay.
+        c.step_back();
+        assert_eq!((c.done, c.ratings.len(), c.rank_name(), c.medals.len()), (2, 2, "Corporal", 1));
+        c.won(2, &score(50.0), &[prize("Sergeant", "Wings")]);
+        c.step_back();
+        assert_eq!((c.rank_name(), c.medals.len()), ("Corporal", 1));
     }
 }

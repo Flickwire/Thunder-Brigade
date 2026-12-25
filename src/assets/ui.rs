@@ -49,10 +49,22 @@ pub fn font(d: &[u8]) -> Result<Vec<Bitmap>, String> {
     }).collect()
 }
 
+/// The main menu's red glow, drawn at full size with the falloff of the original.
+fn laser(s: usize) -> Bitmap {
+    let (n, s) = (87 * s, s as f32);
+    let rgba = (0..n * n).flat_map(|i| {
+        let r = ((i % n) as f32 + 0.5 - n as f32 / 2.0).hypot((i / n) as f32 + 0.5 - n as f32 / 2.0) / s;
+        [248, 79, 6, ((-(r / 22.9).powf(3.4)).exp() * 255.0) as u8]
+    }).collect();
+    Bitmap { x: -45, y: -43, w: n, h: n, rgba }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Frame { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub uv: [f32; 4] }
 
 pub struct Atlas { pub size: usize, pub rgba: Vec<u8>, frames: HashMap<String, Vec<Frame>>, pub white: [f32; 2] }
+
+pub const WINDOWS: [&str; 7] = ["GameCloseButton", "GameDoneButton", "GameSBUpArrow", "GameSBDownArrow", "GameSBVerThumb", "TrackBar", "CheckBox"];
 
 impl Atlas {
     /// `s` is how many screen pixels one original pixel covers, rounded up.
@@ -62,14 +74,16 @@ impl Atlas {
             all.push((name.clone(), sprite(sprites.named(name)?).map_err(|e| format!("{name}: {e}"))?));
         }
         for name in ["SmallHudFont", "BigHudFont", "NumHudFont", "ChatFont"] { all.push((name.into(), font(wrapper.named(name)?)?)); }
+        // Buttons of the windows that open over a battle.
+        for name in wrapper.names.keys().filter(|n| WINDOWS.contains(&n.as_str()) || (n.starts_with("Scenario") || n.ends_with("PageButton")) && n.ends_with("Button")) { all.push((name.clone(), image::frames(wrapper.named(name)?).map_err(|e| format!("{name}: {e}"))?)); }
         Self::build(all, s)
     }
 
     /// Interface pictures, with the fonts to go over them.
     pub fn pictures(wrapper: &Archive, names: &[&str], s: usize) -> Result<Self, String> {
         let mut all = vec![];
-        for name in names { all.push((name.to_string(), image::frames(wrapper.named(name)?).map_err(|e| format!("{name}: {e}"))?)); }
-        for name in ["SmallHudFont", "BigHudFont"] { all.push((name.into(), font(wrapper.named(name)?)?)); }
+        for name in names { all.push((name.to_string(), if *name == "LaserDot" { vec![laser(s.clamp(1, 6))] } else { image::frames(wrapper.named(name)?).map_err(|e| format!("{name}: {e}"))? })); }
+        for name in ["SmallFont", "BigFont", "MediumFont", "SmallHudFont", "BigHudFont"] { all.push((name.into(), font(wrapper.named(name)?)?)); }
         Self::build(all, s)
     }
 
@@ -77,6 +91,7 @@ impl Atlas {
         // Explosions are blurry and drawn at any size, so they gain nothing.
         let all: Vec<_> = all.into_iter().map(|(n, v)| {
             let s = if matches!(n.as_str(), "RExplosion" | "building_explosion" | "plasma" | "ground") { 1 } else { s.clamp(1, 6) };
+            if n == "LaserDot" { return (n, s, v); }
             let v: Vec<Bitmap> = v.iter().enumerate().map(|(i, b)| scale::enlarge(&n, i, b, s)).collect();
             (n, s, v)
         }).collect();
@@ -105,7 +120,9 @@ impl Atlas {
     }
 
     pub fn frames(&self, name: &str) -> &[Frame] { self.frames.get(name).map_or(&[], |f| f) }
-    pub fn width(&self, font: &str, text: &str) -> f32 { let f = self.frames(font); text.bytes().filter_map(|b| f.get(b as usize)).map(|g| g.w).sum() }
+    pub fn width(&self, font: &str, text: &str) -> f32 { let f = self.frames(font); text.chars().filter_map(|c| f.get(c as usize)).map(|g| g.w).sum() }
+    /// Sizes without pictures, for trying out layouts.
+    pub fn blank(frames: Vec<(String, Vec<Frame>)>) -> Self { Self { size: 1, rgba: vec![255; 4], white: [0.5; 2], frames: frames.into_iter().collect() } }
 }
 
 #[cfg(test)]

@@ -58,6 +58,12 @@ impl Batch {
     fn corners(x: f32, y: f32, w: f32, h: f32) -> [Vec3; 4] { [vec3(x, y, 0.), vec3(x + w, y, 0.), vec3(x + w, y + h, 0.), vec3(x, y + h, 0.)] }
     /// A soft-edged shape on the ground: a middle, and a ring of corners.
     pub fn fan(&mut self, mid: Vec3, ring: &[Vec3], c: Vec4) { let w = self.white; for i in 0..ring.len() { self.push(mid, w, c); for p in [ring[i], ring[(i + 1) % ring.len()]] { self.push(p, w, c.with_w(c.w * 0.55)); } } }
+    /// Things laid out in pixels, moved far behind whatever a camera shows.
+    /// `inv` turns the camera's clip space back into places.
+    pub fn sent_back(&self, inv: Mat4, (w, h): (u32, u32)) -> Self {
+        let v = self.v.chunks_exact(9).flat_map(|p| { let at = inv.project_point3(vec3(p[0] / w as f32 * 2.0 - 1.0, 1.0 - p[1] / h as f32 * 2.0, 0.999)); [at.x, at.y, at.z].into_iter().chain(p[3..].iter().copied()) }).collect();
+        Self { v, white: self.white }
+    }
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Vec4) { self.quad(Self::corners(x, y, w, h), c); }
     pub fn image(&mut self, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], c: Vec4) { self.sprite(Self::corners(x, y, w, h), uv, c); }
 }

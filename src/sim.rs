@@ -407,7 +407,7 @@ impl Default for Rules { fn default() -> Self { Self { movement: true, firing: t
 #[derive(Clone, Copy, Default, Debug, Serialize, Deserialize)]
 pub struct Tally { pub destroyed: (u32, u32), pub lost: (u32, u32), pub rating: f32 }
 #[derive(Clone, Copy, Default, Debug, Serialize, Deserialize)]
-pub struct Score { pub wingmen: Tally, pub tanks: Tally, pub vehicles: Tally, pub buildings: Tally, pub difficulty: f32, pub saving: f32, pub total: f32, pub time: f32 }
+pub struct Score { pub targets: Tally, pub wingmen: Tally, pub tanks: Tally, pub vehicles: Tally, pub buildings: Tally, pub difficulty: f32, pub saving: f32, pub total: f32, pub time: f32 }
 
 /// The pilot's standing in the campaign, which some triggers ask about.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -484,6 +484,12 @@ impl World {
 
     /// Restores what isn't kept in a save.
     pub fn resume(&mut self, terrain: Terrain, mission: Scenario) { (self.terrain, self.mission) = (terrain, mission); }
+
+    /// A battle goes on at the easier of the saved setting and the one chosen now.
+    pub fn ease(&mut self, difficulty: usize) {
+        self.difficulty = self.difficulty.min(difficulty);
+        self.rules.free_ammo |= self.difficulty == 0;
+    }
 
     /// Gives every unit its solid shape, by kind and owner.
     pub fn shape(&mut self, of: impl Fn(&str, u8) -> Vec<(Vec3, Vec3)>) {
@@ -668,11 +674,17 @@ impl World {
         let gone = self.wrecks.iter().filter(|u| u.wingman).count() as u32;
         let wingmen = Tally { destroyed: (0, 0), lost: (gone, self.wingmen), rating: if self.wingmen == 0 { 15.0 } else { 30.0 * (1.0 - gone as f32 / self.wingmen as f32) } };
         let (tanks, vehicles, buildings) = (tally(0, 35.0), tally(1, 12.0), tally(2, 28.0));
+        let marked = |ours: bool| {
+            let is = |u: &&Unit| u.target && (u.team == mine) == ours;
+            let gone = self.wrecks.iter().filter(is).count() as u32;
+            (gone, gone + self.units.iter().chain(&self.reserve).filter(is).count() as u32)
+        };
+        let targets = Tally { destroyed: marked(false), lost: marked(true), rating: 0.0 };
         let k = 93.0 / self.mission.normal_score;
         let raw = (wingmen.rating + tanks.rating + vehicles.rating + buildings.rating) * k;
         let difficulty = raw * [0.0, 0.5, 1.0, 1.5, 2.0][self.difficulty];
         let saving = raw * match self.saves { 0 => 0.5, 1 => 0.25, _ => 0.0 };
-        Score { wingmen, tanks, vehicles, buildings, difficulty, saving, total: raw + difficulty + saving, time: self.time }
+        Score { targets, wingmen, tanks, vehicles, buildings, difficulty, saving, total: raw + difficulty + saving, time: self.time }
     }
 
     // ---- Computer pilots -------------------------------------------------
@@ -1181,6 +1193,8 @@ mod tests {
         run(&mut a, 6.0, go);
         let mut b: World = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
         b.resume(Terrain::flat(256), a.mission.clone());
+        // A harder setting now doesn't change a battle begun on an easier one.
+        b.ease(4);
         run(&mut a, 6.0, go);
         run(&mut b, 6.0, go);
         assert_eq!(a.units.iter().map(|u| (u.id, u.pos)).collect::<Vec<_>>(), b.units.iter().map(|u| (u.id, u.pos)).collect::<Vec<_>>());

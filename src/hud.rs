@@ -2,15 +2,13 @@
 //! On wider screens the left and right groups keep to their edges.
 use crate::render::{Batch, Camera};
 use glam::{Vec2, Vec3, Vec4, vec2, vec3, vec4};
-use thunder_brigade::{assets::ui::Atlas, sim::{Class, Gear, Outcome, REACH, Unit, WEAPONS, World, forward, right}};
+use thunder_brigade::{assets::ui::Atlas, sim::{Class, Gear, REACH, Unit, WEAPONS, World, forward, right}};
 
 const HUD: Vec4 = vec4(0.69, 0.71, 0.73, 1.0);
 const HOSTILE: Vec4 = vec4(1.0, 0.30, 0.12, 0.95);
 const FRIEND: Vec4 = vec4(0.25, 0.85, 0.25, 0.95);
 const AMBER: Vec4 = vec4(1.0, 0.75, 0.05, 1.0);
 const ALERT: Vec4 = vec4(1.0, 0.39, 0.0, 1.0);
-const SHADE: Vec4 = vec4(0.05, 0.07, 0.12, 0.55);
-
 
 /// Draws in 640x480 units, shifted so a group can follow a screen edge.
 /// `glass` holds the see-through parts, which brighten what is behind them.
@@ -33,7 +31,8 @@ impl Pen<'_> {
     }
     pub fn text(&mut self, font: &str, x: f32, y: f32, t: &str, c: Vec4) {
         let mut x = x + self.dx;
-        for ch in t.bytes() {
+        // The fonts go by Latin-1, with a few signs of their own.
+        for ch in t.chars() {
             let Some(g) = self.a.frames(font).get(ch as usize).copied() else { continue };
             if g.w > 0.0 { self.b.image(x * self.s, (y + self.dy) * self.s, g.w * self.s, g.h * self.s, g.uv, c); }
             x += g.w;
@@ -63,7 +62,7 @@ pub fn title(kind: &str) -> String {
     format!("{side} {thing}")
 }
 
-pub struct View<'a> { pub world: &'a World, pub cam: &'a Camera, pub size: (u32, u32), pub paused: bool, pub briefing: Option<&'a str>, pub primary: Option<&'a str>, pub secondary: Option<&'a str>, pub pad: bool, pub hint: Option<&'a str>,
+pub struct View<'a> { pub world: &'a World, pub cam: &'a Camera, pub size: (u32, u32), pub primary: Option<&'a str>, pub secondary: Option<&'a str>, pub hint: Option<&'a str>,
     /// Damage reports, newest last, and the mission's own colours if any.
     pub alerts: &'a [(String, f32)], pub tint: Option<[u8; 3]>, pub alert_tint: Option<[u8; 3]> }
 
@@ -159,48 +158,11 @@ pub fn draw(a: &Atlas, v: &View) -> (Batch, Batch) {
 
     // Messages, in the original's three places.
     d.dx = 0.0;
-    let mut top = 0.0;
-    if let Some(t) = v.briefing {
-        let lines = wrap(a, "ChatFont", t, wide - 20.0);
-        top = lines.len() as f32 * 11.0 + 8.0;
-        d.rect(0.0, 0.0, wide, top, SHADE);
-        d.rect(0.0, top, wide, 1.0, HUD);
-        for (i, l) in lines.iter().enumerate() { d.text("ChatFont", 8.0, 5.0 + i as f32 * 11.0, l, AMBER); }
-    }
-    if let Some(t) = v.secondary { d.text("BigHudFont", 8.0, top + 4.0, t, AMBER); }
+    if let Some(t) = v.secondary { d.text("BigHudFont", 10.0, 3.0, t, AMBER); }
     if let Some(t) = v.primary { for (i, l) in wrap(a, "BigHudFont", t, wide - 80.0).iter().enumerate() { d.aligned("BigHudFont", wide / 2.0, 157.0 + (v.alerts.len() + i) as f32 * 14.0, 0.5, l, alert); } }
     for (i, t) in v.alerts.iter().enumerate() { d.aligned("BigHudFont", wide / 2.0, 157.0 + i as f32 * 14.0, 0.5, &t.0, alert); }
 
     if let Some(t) = v.hint { d.aligned("BigHudFont", wide / 2.0, 340.0, 0.5, t, FRIEND); }
-    let again = if v.pad { "View  restart     B  leave" } else { "R  restart     Esc  leave" };
-    if w.outcome != Outcome::Playing {
-        let (t, col) = if w.outcome == Outcome::Won { ("Mission accomplished", FRIEND) } else { ("Mission failed", HOSTILE) };
-        d.rect(0.0, 0.0, wide, 480.0, vec4(0.0, 0.02, 0.06, 0.6));
-        d.aligned("BigHudFont", wide / 2.0, 90.0, 0.5, t, col);
-        d.aligned("BigHudFont", wide / 2.0, 110.0, 0.5, again, HUD);
-        let s = w.score();
-        let pair = |t: (u32, u32)| format!("{} of {}", t.0, t.1);
-        let rows = [("Enemy tanks destroyed", pair(s.tanks.destroyed)), ("Enemy vehicles destroyed", pair(s.vehicles.destroyed)), ("Enemy buildings destroyed", pair(s.buildings.destroyed)), ("Friendly tanks lost", pair(s.tanks.lost)), ("Friendly buildings lost", pair(s.buildings.lost)), ("Wingmen lost", pair(s.wingmen.lost)), ("Time", format!("{}:{:02}", s.time as u32 / 60, s.time as u32 % 60))];
-        let won = (w.outcome == Outcome::Won).then(|| ("Mission rating", format!("{:.0}%", s.total)));
-        for (i, (k, t)) in rows.into_iter().chain(won).enumerate() {
-            let y = 150.0 + i as f32 * 18.0;
-            d.aligned("BigHudFont", wide / 2.0 + 40.0, y, 1.0, k, HUD);
-            d.text("BigHudFont", wide / 2.0 + 60.0, y, &t, Vec4::ONE);
-        }
-    } else if v.paused {
-        d.rect(0.0, 0.0, wide, 480.0, vec4(0.0, 0.02, 0.06, 0.7));
-        d.aligned("BigHudFont", wide / 2.0, 90.0, 0.5, "Game paused", AMBER);
-        let help: &[(&str, &str)] = if v.pad {
-            &[("Left stick", "Thrust and strafe"), ("Right stick", "Aim"), ("RT", "Fire"), ("LT", "Precise aim"), ("LB / RB", "Select weapon"), ("A / B", "Hover up / down"), ("Y", "Next target"), ("X", "Sensors on / off"), ("D-pad", "Wingman commands"), ("Right stick click", "Change view"), ("Menu", "Resume"), ("View", "Restart"), ("B", "Leave mission")]
-        } else {
-            &[("W A S D", "Thrust and strafe"), ("Mouse or arrows", "Aim"), ("Left button", "Fire"), ("Right button", "Precise aim"), ("Q / E or 1 to 6", "Select weapon"), ("Space / Ctrl", "Hover up / down"), ("T", "Next target"), ("Tab", "Sensors on / off"), ("F5 to F8", "Wingman commands"), ("I", "Change view"), ("P", "Resume"), ("R", "Restart"), ("Esc", "Leave mission")]
-        };
-        for (i, (k, t)) in help.iter().enumerate() {
-            let y = 125.0 + i as f32 * 18.0;
-            d.aligned("BigHudFont", wide / 2.0 - 12.0, y, 1.0, k, HUD);
-            d.text("BigHudFont", wide / 2.0 + 12.0, y, t, Vec4::ONE);
-        }
-    }
     (d.glass, d.b)
 }
 

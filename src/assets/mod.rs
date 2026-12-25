@@ -8,6 +8,7 @@ pub mod image;
 pub mod inno;
 pub mod jpeg;
 pub mod model;
+pub mod page;
 pub mod planet;
 pub mod scenario;
 pub mod source;

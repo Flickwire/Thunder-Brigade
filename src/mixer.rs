@@ -1,6 +1,7 @@
 //! Mixes effects, speech and music in software, so it can also be recorded.
 use glam::Vec3;
 use thunder_brigade::{assets::{audio::{self, Sound}, cach::Archive}, sim::right};
+use crate::options::Options;
 use lewton::inside_ogg::OggStreamReader;
 use std::{collections::HashMap, io::Cursor, sync::{Arc, Mutex}};
 
@@ -11,8 +12,9 @@ struct Voice { sound: Arc<Sound>, at: f64, speed: f64, gain: [f32; 2] }
 /// `ogg` is absent for music from the CD, which is all in `buf` already.
 struct Music { ogg: Option<OggStreamReader<Cursor<Vec<u8>>>>, data: Vec<u8>, buf: Sound, at: f64 }
 
-#[derive(Default)]
-pub struct Mixer { voices: Vec<Voice>, speech: Option<Voice>, engine: Option<Voice>, music: Option<Music>, pub paused: bool }
+/// `levels` are for effects, music and speech, from 0 to 1.
+pub struct Mixer { voices: Vec<Voice>, speech: Option<Voice>, engine: Option<Voice>, music: Option<Music>, pub paused: bool, levels: [f32; 3] }
+impl Default for Mixer { fn default() -> Self { Mixer { voices: vec![], speech: None, engine: None, music: None, paused: false, levels: [1.0; 3] } } }
 
 impl Voice {
     fn new(sound: Arc<Sound>, gain: [f32; 2]) -> Self { Voice { speed: sound.rate as f64 / RATE as f64, sound, at: 0.0, gain } }
@@ -72,12 +74,13 @@ impl Mixer {
     pub fn mix(&mut self, out: &mut [f32]) {
         out.fill(0.0);
         // Music steps back while someone is talking.
-        let level = if self.speech.is_some() { 0.22 } else { 0.42 };
+        let [effects, music, speech] = self.levels;
+        let level = music * if self.speech.is_some() { 0.22 } else { 0.42 };
         if self.music.as_mut().is_some_and(|m| !m.add(out, level)) { self.music = None; }
         if self.paused { return; }
-        self.voices.retain_mut(|v| v.add(out, 0.6, false));
-        if self.speech.as_mut().is_some_and(|v| !v.add(out, 1.0, false)) { self.speech = None; }
-        if let Some(e) = &mut self.engine { e.add(out, 0.16, true); }
+        self.voices.retain_mut(|v| v.add(out, 0.6 * effects, false));
+        if self.speech.as_mut().is_some_and(|v| !v.add(out, speech, false)) { self.speech = None; }
+        if let Some(e) = &mut self.engine { e.add(out, 0.16 * effects, true); }
         for s in out { *s = s.clamp(-1.0, 1.0); }
     }
 }
@@ -104,7 +107,11 @@ impl Audio {
         let pan = (at - ear).normalize_or_zero().dot(right(yaw)) * 0.7 * (d / 30.0).min(1.0);
         self.start(name, [gain * (1.0 - pan).min(1.0), gain * (1.0 + pan).min(1.0)]);
     }
-    pub fn say(&self, wav: Option<Vec<u8>>) { if let Some(s) = wav.and_then(|w| audio::wav(&w).ok()) { self.with(|m| m.speech = Some(Voice::new(Arc::new(s), [1.0; 2]))); } }
+    /// Speaks, instead of whatever was being said; `None` only stops that.
+    pub fn say(&self, wav: Option<Vec<u8>>) { let v = wav.and_then(|w| audio::wav(&w).ok()).map(|s| Voice::new(Arc::new(s), [1.0; 2])); self.with(|m| m.speech = v); }
+    pub fn talking(&self) -> bool { self.mixer.lock().is_ok_and(|m| m.speech.is_some()) }
+    /// Volumes as the player set them. Half way sounds half as loud.
+    pub fn levels(&self, o: &Options) { let v = [o.effects, o.music, o.voice].map(|v| (v as f32 / 100.0).powi(2)); self.with(|m| m.levels = v); }
     pub fn music(&self, ogg: Option<Vec<u8>>) { let t = ogg.and_then(Music::new); self.with(|m| m.music = t); }
     /// `effort` 0 to 1 sets the pitch; `None` stops the engine.
     pub fn engine(&self, effort: Option<f32>) {
@@ -132,10 +139,13 @@ mod tests {
     #[test]
     fn voices_pan_play_once_and_end() {
         let s = Arc::new(Sound { rate: RATE, channels: 1, samples: vec![16384; 11], ..Default::default() });
-        let mut m = Mixer { voices: vec![Voice::new(s, [1.0, 0.5])], ..Default::default() };
+        let mut m = Mixer { voices: vec![Voice::new(s.clone(), [1.0, 0.5])], ..Default::default() };
         let mut out = [0.0; 40];
         m.mix(&mut out);
         assert!((out[0] - 0.3).abs() < 1e-5 && (out[1] - 0.15).abs() < 1e-5);
         assert!(out[20..].iter().all(|v| *v == 0.0) && m.voices.is_empty());
+        let mut m = Mixer { voices: vec![Voice::new(s, [1.0; 2])], levels: [0.25, 1.0, 1.0], ..Default::default() };
+        m.mix(&mut out);
+        assert!((out[0] - 0.075).abs() < 1e-5);
     }
 }

@@ -1,19 +1,30 @@
+mod bar;
+mod helm;
+mod holo;
 mod hud;
 mod menu;
 mod mixer;
+mod nav;
+mod options;
+mod pages;
 mod render;
+mod report;
+mod saves;
 
-use glam::{Mat4, Vec2, Vec3, Vec4, vec2, vec3, vec4};
+use glam::{Mat4, Vec3, Vec4, vec2, vec3, vec4};
 use thunder_brigade::{
-    assets::{cach::Archive, cd, inno, jpeg::Tables, model::{self, Model, Pose}, planet::{self, Planet}, scenario::{Page, Scenario}, source::Source, survey, ui::Atlas},
-    input::{Intent, PadState, read_pad, steam_handle},
+    assets::{cach::Archive, cd, inno, jpeg::Tables, model::{self, Model, Pose}, page::Book, planet::{self, Planet}, scenario::{Bonus, Scenario}, source::Source, survey, ui::Atlas},
+    input::{Intent, steam_handle},
     sim::{BlastKind, PLASMA, Class, Command, DT, Event, Outcome, MISSILE, RAIL, Score, Standing, WEAPONS, World, forward, right},
     terrain::{CELL, Terrain},
 };
+use helm::{Deed, Helm, Sortie};
 use menu::{Career, Choice, Kind, Start};
 use mixer::Audio;
+use options::{Act, Options};
+use saves::Resume;
 use render::{Batch, Camera, Layers, Renderer, Scene, look, perspective};
-use sdl3::{event::{Event as Sdl, WindowEvent}, gamepad::Gamepad, keyboard::{Keycode, Scancode}, mouse::MouseButton, video::{GLContext, Window}};
+use sdl3::{event::{Event as Sdl, WindowEvent}, gamepad::Gamepad, video::{GLContext, Window}};
 use std::{fs, path::PathBuf, time::Instant};
 
 const HELP: &str = "thunder-brigade: a native engine that plays from your own copy of the game
@@ -31,7 +42,7 @@ Developer options for play: --shot <file.ppm> --frames <n> --auto --chase
 
 type Res<T> = Result<T, String>;
 
-fn config() -> PathBuf {
+pub fn config() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")).join("thunder-brigade/source")
 }
@@ -219,47 +230,62 @@ fn play(args: &[String]) -> Res<()> {
     let src = open_copy()?;
     let read = |p: &str| src.read(p).map_err(|e| e.to_string());
     let sound = Audio::load(&Archive::parse(read("sound.dat")?)?);
-    let mut sh = Shell::open(&sound, flag("--window"), value("--shot").is_some() || value("--clip").is_some(), value("--size").and_then(|s| { let (w, h) = s.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?)) }))?;
+    let mut options = Options::load();
+    if flag("--window") { options.fullscreen = false; }
+    let mut sh = Shell::open(&sound, !options.fullscreen, value("--shot").is_some() || value("--clip").is_some(), value("--size").and_then(|s| { let (w, h) = s.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?)) }))?;
     // Naming a mission goes straight to it.
     if let Some(want) = args.first().filter(|a| !a.starts_with("--")).map(|a| a.to_ascii_lowercase()) {
         let mission = missions(&src).into_iter().find(|m| m.contains(&want)).ok_or(format!("No mission matches '{want}'. Try: thunder-brigade missions"))?;
         let difficulty = value("--difficulty").map_or(Ok(2), |v| v.parse().ok().filter(|d| *d < 5).ok_or("--difficulty takes 0 to 4"))?;
-        return battle(&mut sh, &src, &sound, &mission, difficulty, Standing::default(), args).map(|_| ());
+        return battle(&mut sh, &src, &sound, &mut options, Sortie { mission, kind: Kind::Single, difficulty, career: Career::default(), resume: None }, args).map(|_| ());
     }
     let wrapper = Archive::parse(read("wrapper.dat")?)?;
     let mut career = Career::load()?;
     let mut at = Start::Main;
     sh.shot = value("--shot").cloned();
-    if let Some(m) = value("--brief") { let (s, pages) = menu::briefing(&src, m)?; at = Start::Debrief { title: menu::short(m), art: s.backdrop, pages }; } else if flag("--campaign") { at = Start::List(true); }
+    if let Some(m) = value("--brief") { let (s, pages) = menu::briefing(&src, m)?; at = Start::Debrief { art: s.backdrop, pages, awards: vec![] }; } else if flag("--campaign") { at = Start::List(true, None); }
+    // A save made in battle goes straight back into it.
+    let mut next: Option<Sortie> = None;
     loop {
-        let Choice::Play { mission, kind, difficulty } = menu::run(&mut sh, &src, &wrapper, &sound, &mut career, at)? else { return Ok(()) };
-        let standing = if matches!(kind, Kind::Campaign(_)) { career.standing() } else { Standing::default() };
-        let end = battle(&mut sh, &src, &sound, &mission, difficulty, standing, &[])?;
+        let sortie = match next.take() {
+            Some(s) => s,
+            None => {
+                let Choice::Play { mission, kind, difficulty, resume } = menu::run(&mut sh, &src, &wrapper, &sound, &mut career, &mut options, at)? else { return Ok(()) };
+                Sortie { mission, kind, difficulty, career: career.clone(), resume }
+            }
+        };
+        let (mission, kind) = (sortie.mission.clone(), sortie.kind);
+        let end = battle(&mut sh, &src, &sound, &mut options, sortie, &[])?;
+        let single = mission.starts_with("single") && !(mission.ends_with("instant action") && options.scenario != mission);
         at = match (end, kind) {
             (End::Quit, _) => return Ok(()),
+            (End::Load(pilot, battle), kind) => {
+                if let Some(p) = pilot { career = p; career.save()?; }
+                if let Some(r) = battle { next = Some(Sortie { mission: r.battle.mission.clone(), kind: r.battle.campaign.map_or(Kind::Single, Kind::Campaign), difficulty: r.battle.difficulty, career: career.clone(), resume: Some(r) }); }
+                Start::List(kind != Kind::Single, None)
+            }
             (End::Won(score, awards), Kind::Campaign(i)) => {
                 career.won(i, &score, &awards);
                 career.save()?;
                 let s = Scenario::parse(&read(&format!("{mission}.sce"))?)?;
-                let mut pages = s.debriefing;
-                pages.extend(awards.into_iter().filter(|a| !a.2.is_empty()).map(|a| Page { text: a.2, ..Default::default() }));
-                if pages.is_empty() { Start::List(true) } else { Start::Debrief { title: menu::short(&mission), art: s.end_backdrop, pages } }
+                if s.debriefing.is_empty() { Start::List(true, None) } else { Start::Debrief { art: s.end_backdrop, pages: s.debriefing, awards } }
             }
-            (_, Kind::Campaign(_)) => Start::List(true),
-            (_, Kind::Single) if mission.starts_with("single") && !mission.ends_with("instant action") => Start::List(false),
+            (_, Kind::Campaign(_)) => Start::List(true, None),
+            (End::Won(score, _), Kind::Single) if single => Start::List(false, Some((score.total, score.time))),
+            (_, Kind::Single) if single => Start::List(false, None),
             _ => Start::Main,
         };
     }
 }
 
-/// How a battle was left: a win carries its score, and (rank, medal, text) awards.
-enum End { Quit, Left, Won(Score, Vec<(String, String, String)>) }
+/// How a battle was left: for a save to go on with, or with a win and its awards.
+enum End { Quit, Left, Load(Option<Career>, Option<Resume>), Won(Score, Vec<Bonus>) }
 
-fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty: usize, standing: Standing, args: &[String]) -> Res<End> {
+fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mut sortie: Sortie, args: &[String]) -> Res<End> {
     let flag = |f: &str| args.iter().any(|a| a == f);
     let value = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1));
     let read = |p: &str| src.read(p).map_err(|e| e.to_string());
-    let sce = Scenario::parse(&read(&format!("{mission}.sce"))?)?;
+    let sce = Scenario::parse(&read(&format!("{}.sce", sortie.mission))?)?;
     let planet = Planet::parse(read(&format!("planets/{}.lcs", sce.terrain))?)?;
     let models = Archive::parse(read("3dmodels.dat")?)?;
     let sky = Tables::default().decode(&read(&format!("planets/{}", sce.sky))?)?.ok_or("empty sky image")?;
@@ -270,13 +296,19 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
         let m = Model::parse(&models, &name).map_err(|e| format!("{name}: {e}"))?;
         loaded.insert(name, m);
     } } }
-    let start = || { let mut w = World::new(Terrain::from_planet(&planet), sce.clone(), difficulty, standing.clone()); w.shape(|kind, team| solid(&loaded, kind, team)); w };
-    let mut world = start();
+    let resume = sortie.resume.take();
+    let sortie = &sortie;
+    let standing = if sortie.kind == Kind::Single { Standing::default() } else { sortie.career.standing() };
+    let start = || { let mut w = World::new(Terrain::from_planet(&planet), sce.clone(), sortie.difficulty, standing.clone()); w.shape(|kind, team| solid(&loaded, kind, team)); w };
+    let mut world = match resume { Some(r) => { let mut w = *r.world; w.resume(Terrain::from_planet(&planet), sce.clone()); w.ease(sortie.difficulty); w } None => start() };
     if let Some(p) = value("--pitch").and_then(|p| p.parse::<f32>().ok()) { world.units[0].pitch = p.to_radians(); }
-    sound.music(track(src, sce.tracks.first().copied().unwrap_or(2)));
+    sound.levels(options);
+    sound.music(track(src, sce.tracks.first().copied().unwrap_or(6)));
     let offline = value("--shot").is_some() || value("--clip").is_some();
     let _ctx = sh.context()?;
-    let atlas = Atlas::load(&Archive::parse(read("sprites.dat")?)?, &Archive::parse(read("wrapper.dat")?)?, sh.window.size_in_pixels().1.div_ceil(480) as usize)?;
+    let wrapper = Archive::parse(read("wrapper.dat")?)?;
+    let book = Book::parse(&wrapper)?;
+    let atlas = Atlas::load(&Archive::parse(read("sprites.dat")?)?, &wrapper, sh.window.size_in_pixels().1.div_ceil(480) as usize)?;
     let mut clip = value("--clip").map(fs::File::create).transpose().map_err(|e| e.to_string())?;
     let mut clip_sound = value("--clip-sound").map(fs::File::create).transpose().map_err(|e| e.to_string())?;
     let mut r = Renderer::new(sh.gl())?;
@@ -290,112 +322,90 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
     let fog = Vec3::from_array(sce.fog.map(|c| c as f32 / 255.0));
     let mut scene = Scene { fog, fade: ((sce.fade * CELL).min(2200.0), 2240.0), light: sce.lighting.clamp(0.0, 1.0), time: 0.0 };
 
-    let (mut was, mut paused, mut chase) = (sh.pad.as_ref().map(read_pad).unwrap_or_default(), false, flag("--chase"));
-    let mut briefing = (tidy(&sce.description), 10.0f32);
+    let mut chase = flag("--chase");
+    let mut helm = Helm::new(sh, src, &book, sortie, options);
     let mut alerts: Vec<(String, f32)> = vec![];
     let (mut primary, mut secondary) = ((String::new(), 0.0f32), (String::new(), 0.0f32));
     let (mut shake, mut acc, mut last) = (0.0f32, 0.0f32, Instant::now());
     let frames: u32 = value("--frames").and_then(|v| v.parse().ok()).unwrap_or(120);
-    let mut frame = 0;
-    let mut keys = Intent::default();
-    let mut prompt_pad = false;
-    sh.sdl.mouse().set_relative_mouse_mode(&sh.window, true);
+    let (mut frame, mut quiet) = (0, false);
 
     loop {
-        let mut toggle = false;
-        let (mut restart, mut leave) = (false, false);
         let (mut finish, mut sensors, mut command) = (false, false, None);
-        for e in sh.events.poll_iter() {
+        let events: Vec<Sdl> = sh.events.poll_iter().collect();
+        for e in &events {
+            helm.event(e, &sh.window);
             match e {
                 Sdl::Quit { .. } => return Ok(End::Quit),
-                Sdl::KeyDown { keycode: Some(k), repeat: false, .. } => { prompt_pad = false; match k {
-                    Keycode::Escape if paused || world.outcome != Outcome::Playing => leave = true,
-                    Keycode::Escape | Keycode::P => toggle = true,
-                    Keycode::R => restart = paused || world.outcome != Outcome::Playing,
-                    Keycode::I | Keycode::V => chase = !chase,
-                    Keycode::T => keys.next_target = true,
-                    Keycode::F => finish = true,
-                    Keycode::Tab => sensors = true,
-                    Keycode::F5 | Keycode::F6 | Keycode::F7 | Keycode::F8 => command = [Keycode::F5, Keycode::F6, Keycode::F7, Keycode::F8].iter().position(|&n| n == k),
-                    Keycode::Q => keys.weapon_step = -1,
-                    Keycode::E => keys.weapon_step = 1,
-                    Keycode::_1 | Keycode::_2 | Keycode::_3 | Keycode::_4 | Keycode::_5 | Keycode::_6 => {
-                        // The original's numbers, one for each kind of weapon.
-                        let want = [Keycode::_1, Keycode::_2, Keycode::_3, Keycode::_4, Keycode::_5, Keycode::_6].iter().position(|&n| n == k);
-                        let p = world.player();
-                        if let Some(i) = p.guns.iter().position(|g| Some(g.kind) == want) { keys.weapon_step = i as i32 - p.slot as i32; }
-                    }
-                    _ => {}
-                } }
-                Sdl::MouseMotion { xrel, yrel, .. } if !paused => { keys.keys = false; keys.aim_delta += vec2(xrel, -yrel) * 0.0022 }
                 Sdl::GamepadAdded { which, .. } if sh.pad.is_none() => {
-                    sh.pad = sh.pads.open(which).ok();
+                    sh.pad = sh.pads.open(*which).ok();
                     if let Some(p) = &sh.pad { eprintln!("Controller: {}{}", p.name().unwrap_or_default(), if steam_handle(p) != 0 { " (through Steam Input)" } else { "" }); }
                 }
-                Sdl::GamepadRemoved { which, .. } if sh.pad.as_ref().and_then(|p| p.id().ok()) == Some(which) => {
-                    sh.pad = sh.pads.gamepads().ok().and_then(|l| l.into_iter().find(|i| *i != which)).and_then(|i| sh.pads.open(i).ok());
-                    toggle = !paused;
+                Sdl::GamepadRemoved { which, .. } if sh.pad.as_ref().and_then(|p| p.id().ok()) == Some(*which) => {
+                    sh.pad = sh.pads.gamepads().ok().and_then(|l| l.into_iter().find(|i| i != which)).and_then(|i| sh.pads.open(i).ok());
+                    helm.ask(Act::Pause);
                 }
                 // Also covers opening the Steam overlay.
-                Sdl::Window { win_event: WindowEvent::FocusLost, .. } if !offline => toggle = !paused,
+                Sdl::Window { win_event: WindowEvent::FocusLost, .. } if !offline => helm.ask(Act::Pause),
                 _ => {}
             }
         }
-        let k = sh.events.keyboard_state();
-        let down = |s| k.is_scancode_pressed(s) as i32 as f32;
-        keys.drive = vec2(down(Scancode::D) - down(Scancode::A), down(Scancode::W) - down(Scancode::S)).clamp_length_max(1.0);
-        keys.aim_rate = vec2(down(Scancode::Right) - down(Scancode::Left), down(Scancode::Up) - down(Scancode::Down));
-        if keys.aim_rate != Vec2::ZERO { keys.keys = true; }
-        keys.lift = down(Scancode::Space) - down(Scancode::LCtrl);
-        let mouse = sh.events.mouse_state();
-        keys.fire = mouse.is_mouse_button_pressed(MouseButton::Left);
-        keys.precise = mouse.is_mouse_button_pressed(MouseButton::Right);
-
-        let mut intent = keys;
-        if let Some(p) = &sh.pad {
-            let now = read_pad(p);
-            if now != PadState::default() { prompt_pad = true; }
-            intent = intent.merge(now.intent(&was));
-            toggle |= now.pause && !was.pause;
-            if now.camera && !was.camera { chase = !chase; }
-            restart |= now.restart && !was.restart && (paused || world.outcome != Outcome::Playing);
-            sensors |= now.sensors && !was.sensors;
-            finish |= now.restart && !was.restart && !paused;
-            command = command.or((0..4).find(|&i| now.dpad[i] && !was.dpad[i]));
-            leave |= now.descend && !was.descend && (paused || world.outcome != Outcome::Playing);
-            was = now;
+        let mut intent = helm.intent(sh);
+        for deed in helm.decide(sh, &mut world, sound) {
+            match deed {
+                Deed::Leave | Deed::Next => return Ok(if world.outcome == Outcome::Won { End::Won(helm.score(&world), helm::prizes(&world)) } else { End::Left }),
+                Deed::Load(pilot, battle) => return Ok(End::Load(pilot, battle)),
+                Deed::Restart => {
+                    world = start();
+                    helm.restart();
+                    sound.say(None);
+                    sound.music(track(src, sce.tracks.first().copied().unwrap_or(6)));
+                    (primary.1, secondary.1) = (0.0, 0.0);
+                    alerts.clear();
+                }
+                Deed::Skip => { helm.skipped = true; world.outcome = Outcome::Won; }
+                Deed::Finish => finish = true,
+                Deed::Sensors => sensors = true,
+                Deed::View => chase = !chase,
+                Deed::Order(i) => command = Some(i),
+                Deed::Tell(t) => secondary = (t.into(), 2.0),
+            }
         }
-        if leave { return Ok(if world.outcome == Outcome::Won { End::Won(world.score(), world.awards().iter().map(|b| (b.rank.clone(), b.medal.clone(), b.text.clone())).collect()) } else { End::Left }); }
         if flag("--auto") { intent = autopilot(&world); }
-        (keys.aim_delta, keys.next_target, keys.weapon_step) = (Vec2::ZERO, false, 0);
-        if toggle { paused = !paused; sound.pause(paused); sh.sdl.mouse().set_relative_mouse_mode(&sh.window, !paused); }
-        if restart { world = start(); paused = false; sound.pause(false); sound.say(None); (briefing.1, primary.1, secondary.1) = (0.0, 0.0, 0.0); alerts.clear(); sh.sdl.mouse().set_relative_mouse_mode(&sh.window, true); }
+        let paused = helm.paused();
+        let hush = paused && world.outcome == Outcome::Playing;
+        if quiet != hush { quiet = hush; sound.pause(hush); }
 
         let dt = if offline { 1.0 / 30.0 } else { last.elapsed().as_secs_f32().min(0.1) };
         last = Instant::now();
         if !paused { acc += dt; }
         let mut happened = vec![];
         if finish && !paused { happened = world.finish(); }
-        if sensors && !paused { world.active_sensors = !world.active_sensors; secondary = (format!("Sensors {}", if world.active_sensors { "active" } else { "passive" }), 2.5); }
+        if sensors && !paused { world.active_sensors = !world.active_sensors; }
         if let Some(i) = command && !paused {
-            world.command = [Command::FireAtWill, Command::GroupFire, Command::CoverMe, Command::CeaseFire][i];
-            world.orders.clear();
-            secondary = (format!("Wingmen: {}", world.command.label()), 2.5);
-            sound.play("WrapperMenuSelect", 0.5);
+            let any = world.units.iter().any(|u| u.wingman);
+            if any {
+                world.command = [Command::FireAtWill, Command::GroupFire, Command::CoverMe, Command::CeaseFire][i];
+                world.orders.clear();
+            }
+            primary = (if any { bar::ORDERS[i] } else { "There are no wingmen in formation" }.into(), 5.0);
+            sound.say(read(&format!("voiceover/{}.wav", if any { ["IngameFireAtWill", "IngameGroupFire", "IngameCoverMe", "IngameCeaseFire"][i] } else { "IngameNoWingmen" })).ok());
         }
         while acc >= DT || !happened.is_empty() {
             if happened.is_empty() { acc -= DT; happened = world.step(&intent); }
             let (ear, yaw) = (world.player().pos, world.player().yaw);
+            if world.outcome == Outcome::Playing { helm.why.clear(); }
             for e in std::mem::take(&mut happened) {
                 let rumble = match &e {
                     Event::Fired(w) => { sound.play(WEAPONS[*w].sound, 0.8); if matches!(*w, MISSILE | PLASMA) { (0.5, 0.3, 120) } else { (0.0, 0.25, 50) } }
                     Event::Sound(n, at) => { sound.play_at(n, *at, ear, yaw); continue }
                     Event::Notice(t) => { secondary = (t.clone(), 4.0); continue }
-                    Event::Accomplished => (0.3, 0.3, 250),
+                    // The mission's own words come just before this, if it has any.
+                    Event::Accomplished => { if helm.why.is_empty() { primary = ("Mission completed!".into(), 5.0); sound.say(read("voiceover/IngameMissionCompleted.wav").ok()); } (0.3, 0.3, 250) }
                     Event::Hurt(d) => { shake = (shake + d / 40.0).min(1.0); ((0.3 + d / 60.0).min(1.0), 0.4, 180) }
                     Event::Alert(t) => { alerts.push((t.clone(), 5.0)); if alerts.len() > 3 { alerts.remove(0); } continue }
                     Event::Killed(_) => (0.4, 0.0, 200),
-                    Event::Message(m, voice) => { if !m.is_empty() { primary = (tidy(m), 7.0); } if !voice.is_empty() { sound.say(read(&format!("voiceover/{voice}")).ok()); } continue }
+                    Event::Message(m, voice) => { if !m.is_empty() { primary = (tidy(m), 7.0); helm.why = tidy(m); } if !voice.is_empty() { sound.say(read(&format!("voiceover/{voice}")).ok()); } continue }
                     Event::Selected(n) => { secondary = (format!("{n} selected"), 2.5); sound.play("WrapperWeaponSel2", 0.5); (0.0, 0.12, 30) }
                     Event::Ended(_) => (0.8, 0.8, 500),
                 };
@@ -406,8 +416,9 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
         let p = world.player();
         sound.engine((world.outcome == Outcome::Playing).then(|| (p.vel.length() / p.top_speed.max(1.0)).min(1.2)));
         shake = (shake - dt * 2.5).max(0.0);
-        for t in [&mut briefing.1, &mut primary.1, &mut secondary.1] { *t -= dt; }
+        for t in [&mut primary.1, &mut secondary.1] { *t -= dt; }
         alerts.retain_mut(|a| { a.1 -= dt; a.1 > 0.0 });
+        if helm.wind_up(&world, dt) { sound.music(track(src, if world.outcome == Outcome::Won { 4 } else { 5 })); }
 
         let size = sh.window.size_in_pixels();
         let cam = camera(&world, size, chase, shake, intent.precise);
@@ -427,12 +438,15 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
         }
         let on = |m: &'_ (String, f32)| m.1 > 0.0 && !m.0.is_empty();
         let screen = hud::draw(&atlas, &hud::View {
-            world: &world, cam: &cam, size, paused, pad: prompt_pad, alerts: &alerts, tint: sce.hud, alert_tint: sce.alert,
-            hint: (world.accomplished && world.outcome == Outcome::Playing).then_some(if prompt_pad { "Mission objectives met. Press View to finish" } else { "Mission objectives met. Press F to finish" }),
-            briefing: on(&briefing).then_some(&briefing.0), primary: on(&primary).then_some(&primary.0), secondary: on(&secondary).then_some(&secondary.0),
+            world: &world, cam: &cam, size, alerts: &alerts, tint: sce.hud, alert_tint: sce.alert,
+            hint: (world.accomplished && world.outcome == Outcome::Playing).then_some(if helm.pad() { "Press 'View' to finish" } else { "Press 'F' to finish" }),
+            primary: on(&primary).then_some(&primary.0), secondary: on(&secondary).then_some(&secondary.0),
         });
         scene.time = world.time;
-        let (glass, screen) = screen;
+        let s = size.1 as f32 / 480.0;
+        let mut pen = hud::Pen { b: screen.1, glass: screen.0, a: &atlas, s, dx: 0.0, dy: 0.0 };
+        helm.draw(sh, &mut pen, size.0 as f32 / s, &world);
+        let (glass, screen) = (pen.glass, pen.b);
         r.draw(size, &cam, &scene, Some(&world.terrain), &items, &Layers { shadows: &shadows(&world, &atlas, chase), fx: &effects(&world, &cam, &atlas), glass: &glass, hud: &screen })?;
         frame += 1;
         if let Some(c) = &mut clip {

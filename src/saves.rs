@@ -1,0 +1,188 @@
+//! Saved games: a pilot's record, a battle, or both, each in a file of its own.
+use crate::{menu::Career, options::replace};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, fs, io::{BufRead, BufReader}, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
+use thunder_brigade::sim::World;
+
+/// Changes when older battles can no longer be read.
+const VERSION: u32 = 1;
+/// The most characters a name can have, as in the original.
+pub const NAME: usize = 31;
+
+/// What can be told about a save without reading the battle itself.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Head {
+    pub version: u32, pub name: String,
+    /// When it was made, in seconds since 1970.
+    pub date: u64,
+    pub pilot: Option<Career>, pub battle: Option<Battle>,
+    #[serde(skip)]
+    path: PathBuf,
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Battle {
+    pub mission: String,
+    /// Which mission of the campaign it is.
+    pub campaign: Option<usize>,
+    pub difficulty: usize, pub time: f32,
+    /// Fingerprints of the mission file, and of the battle that follows.
+    pub scenario: String, pub sum: String,
+}
+impl Head { pub fn named(name: String) -> Self { Head { name, ..Default::default() } } }
+/// A battle on its way back into play.
+pub struct Resume { pub battle: Battle, pub world: Box<World> }
+
+fn first_line(p: &Path) -> std::io::Result<Vec<u8>> { let mut l = vec![]; BufReader::new(fs::File::open(p)?).read_until(b'\n', &mut l)?; Ok(l) }
+pub fn sum(d: &[u8]) -> String { Sha256::digest(d).iter().take(16).map(|b| format!("{b:02x}")).collect() }
+
+/// A folder of saves. Tests have their own.
+pub struct Shelf(PathBuf);
+
+impl Shelf {
+    pub fn open() -> Self { Shelf(crate::data_dir().join("saves")) }
+
+    /// The file for a name: letters and figures stay, the rest is spelled out.
+    fn file(&self, name: &str) -> PathBuf {
+        let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || " _-".contains(c) { c.to_string() } else { format!("%{:02X}", c as u32) }).collect();
+        // Names that differ only in capitals would share a file on some systems.
+        let mark = if name.chars().any(|c| c.is_ascii_uppercase()) { format!(" {}", &sum(name.as_bytes())[..6]) } else { String::new() };
+        self.0.join(format!("save {safe}{mark}.save"))
+    }
+
+    /// All saves that `want` picks, newest first. Damaged ones are always among
+    /// them, by the name of their file, and say what's wrong when they are opened.
+    pub fn list(&self, want: impl Fn(&Head) -> bool) -> Vec<Head> {
+        let mut v: Vec<Head> = fs::read_dir(&self.0).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "save")).filter_map(|path| {
+            let read = || serde_json::from_slice::<Head>(&first_line(&path).ok()?).ok();
+            match read() {
+                Some(h) => want(&h).then_some(Head { path, ..h }),
+                None => Some(Head { name: path.file_stem()?.to_string_lossy().trim_start_matches("save ").chars().take(NAME).collect(), path, ..Default::default() }),
+            }
+        }).collect();
+        v.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.name.cmp(&b.name)));
+        v
+    }
+
+    /// A name nobody has used yet, for players without a keyboard.
+    pub fn fresh(&self, like: &str) -> String {
+        let taken = self.list(|_| true);
+        (1..).map(|n| { let end = format!(" {n}"); like.chars().take(NAME - end.len()).collect::<String>() + &end }).find(|n| !taken.iter().any(|t| t.name == *n)).unwrap()
+    }
+
+    /// Saves under a name, over any save that had it. The head is the first line
+    /// of the file and the battle the second.
+    pub fn save(&self, name: &str, pilot: Option<Career>, battle: Option<(Battle, &World)>) -> Result<(), String> {
+        let (battle, body) = match battle {
+            Some((mut b, w)) => { let body = serde_json::to_vec(w).map_err(|e| e.to_string())?; b.sum = sum(&body); (Some(b), body) }
+            None => (None, vec![]),
+        };
+        let date = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let mut data = serde_json::to_vec(&Head { version: VERSION, name: name.into(), date, pilot, battle, ..Default::default() }).map_err(|e| e.to_string())?;
+        data.push(b'\n');
+        data.extend(body);
+        replace(&self.file(name), &data).map_err(|e| if e.kind() == std::io::ErrorKind::StorageFull { "Disk full".into() } else { eprintln!("{}: {e}", self.file(name).display()); "File write error".to_string() })
+    }
+
+    /// Reads a save. `scenario` gives the fingerprint of a mission as it is now.
+    pub fn load(save: &Head, scenario: impl Fn(&str) -> Option<String>) -> Result<(Option<Career>, Option<Resume>), String> {
+        let data = fs::read(&save.path).map_err(|_| "File read error")?;
+        let cut = data.iter().position(|b| *b == b'\n').ok_or("File read error")?;
+        let (head, body) = (&data[..cut], &data[cut + 1..]);
+        #[derive(Deserialize)]
+        struct Version { version: u32 }
+        let v: Version = serde_json::from_slice(head).map_err(|_| "File read error")?;
+        if v.version != VERSION { return Err("Bad savegame version".into()); }
+        let head: Head = serde_json::from_slice(head).map_err(|_| "File read error")?;
+        let Some(battle) = head.battle else { return Ok((head.pilot, None)) };
+        if sum(body) != battle.sum { return Err("File read error".into()); }
+        // Missions can be edited, and a battle only fits the one it began in.
+        if scenario(&battle.mission).as_ref() != Some(&battle.scenario) { return Err("Invalid scenario".into()); }
+        let world = serde_json::from_slice(body).map_err(|e| { eprintln!("{}: {e}", save.path.display()); "Bad savegame version" })?;
+        Ok((head.pilot, Some(Resume { battle, world: Box::new(world) })))
+    }
+}
+
+/// One entry in a scenario's list of best results.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Rating { pub name: String, pub rating: f32, pub time: f32, scenario: String }
+
+/// The best results in single scenarios. The original keeps them in the scenario
+/// files; yours stay as they are.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Ratings(BTreeMap<String, Vec<Rating>>);
+
+impl Ratings {
+    fn file() -> PathBuf { crate::data_dir().join("ratings.json") }
+    pub fn load() -> Self { fs::read(Self::file()).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default() }
+    pub fn save(&self) { if let Err(e) = replace(&Self::file(), &serde_json::to_vec_pretty(self).unwrap()) { eprintln!("{}: {e}", Self::file().display()); } }
+    /// Best first. Results from before a scenario was changed don't count.
+    pub fn of(&self, mission: &str, scenario: &str) -> Vec<Rating> { self.0.get(mission).into_iter().flatten().filter(|r| r.scenario == scenario).cloned().collect() }
+    /// Whether a result is among the best ten.
+    pub fn worthy(&self, mission: &str, scenario: &str, rating: f32, time: f32) -> bool { let v = self.of(mission, scenario); v.len() < 10 || v.iter().any(|r| better((rating, time), (r.rating, r.time))) }
+    pub fn add(&mut self, mission: &str, scenario: &str, name: &str, rating: f32, time: f32) {
+        let mut v = self.of(mission, scenario);
+        let at = v.iter().position(|r| better((rating, time), (r.rating, r.time))).unwrap_or(v.len());
+        v.insert(at, Rating { name: name.into(), rating, time, scenario: scenario.into() });
+        v.truncate(10);
+        self.0.insert(mission.into(), v);
+    }
+}
+fn better(a: (f32, f32), b: (f32, f32)) -> bool { a.0 > b.0 || (a.0 == b.0 && a.1 < b.1) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thunder_brigade::{assets::scenario::Scenario, input::Intent, sim::Standing, terrain::Terrain};
+    fn shelf(n: &str) -> Shelf { let p = std::env::temp_dir().join(format!("thunder-brigade-saves-{n}-{}", std::process::id())); let _ = fs::remove_dir_all(&p); Shelf(p) }
+    fn world() -> World {
+        let s = Scenario::parse(b"#Map\nTerrain=\"a.dat\"\nSky=\"a.sky\"\n#Player\nCoords=0,0\nTank=UTB\nFederation=0\n").unwrap();
+        let mut w = World::new(Terrain::flat(256), s, 3, Standing::default());
+        for _ in 0..200 { w.step(&Intent { fire: true, ..Default::default() }); }
+        w
+    }
+    fn battle(m: &str) -> Battle { Battle { mission: m.into(), difficulty: 3, time: 1.0, scenario: "s".into(), ..Default::default() } }
+
+    fn open(s: &Shelf, n: &str, scenario: &str) -> Result<(Option<Career>, Option<Resume>), String> { Shelf::load(&s.list(|_| true).into_iter().find(|h| h.name == n).unwrap(), |_| Some(scenario.into())) }
+
+    #[test]
+    fn slots_keep_pilots_and_battles_apart() {
+        let (s, w) = (shelf("slots"), world());
+        let pilot = Career { done: 4, ratings: vec![90.0; 4], ..Default::default() };
+        s.save("one", Some(pilot.clone()), None).unwrap();
+        s.save("Two: é/..", Some(pilot), Some((battle("a"), &w))).unwrap();
+        s.save("ONE", None, Some((battle("b"), &w))).unwrap();
+        s.save("one", Some(Career { done: 5, ..Default::default() }), None).unwrap();
+        assert_eq!((s.list(|_| true).len(), s.list(|h| h.pilot.is_some()).len(), s.list(|h| h.battle.as_ref().is_some_and(|b| b.mission == "b")).len()), (3, 2, 1));
+        let (p, r) = open(&s, "Two: é/..", "s").unwrap();
+        let r = r.unwrap();
+        assert_eq!((p.unwrap().done, r.battle.difficulty, r.world.time), (4, 3, w.time));
+        assert_eq!(serde_json::to_string(&r.world.units).unwrap(), serde_json::to_string(&w.units).unwrap());
+        assert_eq!(open(&s, "one", "-").unwrap().0.unwrap().done, 5);
+        assert_eq!(s.fresh("one"), "one 1");
+        assert!(fs::read_dir(&s.0).unwrap().flatten().all(|f| f.path().extension().unwrap() == "save"));
+        fs::remove_dir_all(&s.0).unwrap();
+    }
+    #[test]
+    fn bad_files_are_told_apart() {
+        let (s, w) = (shelf("bad"), world());
+        s.save("x", None, Some((battle("a"), &w))).unwrap();
+        assert_eq!(open(&s, "x", "other").err().unwrap(), "Invalid scenario");
+        let good = fs::read(s.file("x")).unwrap();
+        fs::write(s.file("x"), &good[..good.len() - 9]).unwrap();
+        assert_eq!(open(&s, "x", "s").err().unwrap(), "File read error");
+        fs::write(s.file("x"), String::from_utf8(good).unwrap().replacen("\"version\":1", "\"version\":99", 1)).unwrap();
+        assert_eq!(open(&s, "x", "s").err().unwrap(), "Bad savegame version");
+        fs::write(s.file("x"), "").unwrap();
+        assert_eq!((open(&s, "x", "s").err().unwrap(), s.list(|h| h.pilot.is_some()).len()), ("File read error".into(), 1));
+        fs::remove_dir_all(&s.0).unwrap();
+    }
+    #[test]
+    fn ratings_rank_by_score_then_time() {
+        let mut r = Ratings::default();
+        for i in 0..12 { r.add("m", "s", &i.to_string(), (i % 6) as f32, 100.0 - i as f32); }
+        let v = r.of("m", "s");
+        assert_eq!((v.len(), v[0].name.as_str(), v[1].name.as_str(), v[9].rating), (10, "11", "5", 1.0));
+        assert!(r.worthy("m", "s", 9.0, 1.0) && !r.worthy("m", "s", 0.0, 1.0) && r.worthy("m", "changed", 0.0, 1.0));
+    }
+}
