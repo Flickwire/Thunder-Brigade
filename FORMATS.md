@@ -28,7 +28,7 @@ The `.dat` files are the same maps unpacked. Most ship zero-filled.
   Height is sample − 512.
 - **Height Correction**: run-coded, row by row; add byte − 128.
 - **Packed Attributes**: per tile, u8 count n and n × (u8 material, 3 bytes
-  unknown). If n > 1, a run-coded index for each of the 4096 cells follows.
+  unknown). Material 0 is water on planets with a `.wat`. If n > 1, a run-coded index for each of the 4096 cells follows.
 - **Colour images**: at each level a preview, a tables-only JPEG, then 128×128
   blocks that reuse those tables. Encoded as BGR. Lighting is baked in.
 

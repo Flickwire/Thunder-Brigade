@@ -1,5 +1,5 @@
 //! Menus, briefings and campaign progress, drawn with the original's art.
-use crate::{Shell, hud::{Pen, wrap}, mixer::Audio, render::{Batch, Camera, Renderer, Scene}};
+use crate::{Shell, hud::{Pen, wrap}, mixer::Audio, render::{Batch, Camera, Renderer, Scene, Layers}};
 use glam::{Mat4, Vec2, Vec3, Vec4, vec2, vec4};
 use thunder_brigade::{assets::{cach::Archive, scenario::{Page, Scenario}, source::Source, ui::Atlas}, input::{PadState, read_pad}, sim::{DIFFICULTIES, Score, Standing}};
 use sdl3::{event::{Event as Sdl, WindowEvent}, keyboard::Keycode, mouse::MouseButton};
@@ -151,7 +151,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
         }
         let over = |x: f32, y: f32, w: f32, h: f32| nav.mouse.is_some_and(|m| m.x >= x && m.x < x + w && m.y >= y && m.y < y + h);
 
-        let mut d = Pen { b: Batch::new(a.white), a, s: k, dx, dy, shadow: false };
+        let mut d = Pen { b: Batch::new(a.white), glass: Batch::new(a.white), a, s: k, dx, dy };
         d.frame(&loaded_name(wrapper, &art), 0, Vec2::ZERO, Vec4::ONE);
         // The part of the 640x480 screen that's always visible.
         let (top, bottom) = (-dy + 8.0, 480.0 + dy - 8.0);
@@ -248,7 +248,8 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
         if !matches!(at, At::Main(_)) { d.rect(60.0, bottom - 24.0, 520.0, 20.0, PANEL); d.aligned("SmallHudFont", 320.0, bottom - 18.0, 0.5, hint, TEXT); }
         let cam = Camera { eye: Vec3::ZERO, view: Mat4::IDENTITY, proj: Mat4::IDENTITY };
         let done = d.b;
-        r.draw(size, &cam, &Scene { fog: Vec3::ZERO, far: 1.0, light: 1.0 }, &[], &Batch::new(a.white), &done);
+        let none = Batch::new(a.white);
+        r.draw(size, &cam, &Scene { fog: Vec3::ZERO, fade: (0.0, 1.0), light: 1.0, time: 0.0 }, &[], &Layers { shadows: &none, fx: &none, glass: &none, hud: &done });
         frame += 1;
         if let Some(f) = &sh.shot && frame >= 3 { fs::write(f, r.capture(size)).map_err(|e| e.to_string())?; return Ok(Choice::Quit); }
         sh.window.gl_swap_window();

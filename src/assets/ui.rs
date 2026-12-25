@@ -58,7 +58,7 @@ impl Atlas {
     /// `s` is how many screen pixels one original pixel covers, rounded up.
     pub fn load(sprites: &Archive, wrapper: &Archive, s: usize) -> Result<Self, String> {
         let mut all = vec![];
-        for name in sprites.names.keys().filter(|n| !matches!(n.as_str(), "Header Block" | "touch_pads" | "regen")) {
+        for name in sprites.names.keys().filter(|n| !matches!(n.as_str(), "Header Block" | "regen")) {
             all.push((name.clone(), sprite(sprites.named(name)?).map_err(|e| format!("{name}: {e}"))?));
         }
         for name in ["SmallHudFont", "BigHudFont", "NumHudFont", "ChatFont"] { all.push((name.into(), font(wrapper.named(name)?)?)); }

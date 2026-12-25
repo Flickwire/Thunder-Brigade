@@ -13,6 +13,8 @@ pub struct Terrain {
     pub z0: f32,
     pub height: Vec<f32>,
     pub color: Vec<[u8; 3]>,
+    /// Whether each cell is open water.
+    pub wet: Vec<bool>,
 }
 
 impl Terrain {
@@ -26,6 +28,7 @@ impl Terrain {
             z0: -(p.origin.1 + p.h as i32 - 1) as f32 * CELL,
             height: rows().map(|i| p.height[i] as f32).collect(),
             color: rows().map(|i| [p.color[i * 3], p.color[i * 3 + 1], p.color[i * 3 + 2]]).collect(),
+            wet: rows().map(|i| p.material[i] == 0).collect(),
         }
     }
 
@@ -34,7 +37,7 @@ impl Terrain {
 
     pub fn flat(n: usize) -> Self {
         let o = -(n as f32) * CELL / 2.0;
-        Self { w: n, h: n, x0: o, z0: o, height: vec![0.0; n * n], color: vec![[120; 3]; n * n] }
+        Self { w: n, h: n, x0: o, z0: o, height: vec![0.0; n * n], color: vec![[120; 3]; n * n], wet: vec![false; n * n] }
     }
 
     pub fn height(&self, x: f32, z: f32) -> f32 {

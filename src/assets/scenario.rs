@@ -34,7 +34,7 @@ pub struct Federation { pub tendencies: Tendencies, pub disclose_targets: bool, 
 
 #[derive(Debug, Clone, Default)]
 pub struct Scenario {
-    pub terrain: String, pub sky: String, pub water: Option<String>, pub fog: [u8; 3], pub lighting: f32, pub tracks: Vec<u32>,
+    pub terrain: String, pub sky: String, pub water: Option<String>, pub fog: [u8; 3], pub fade: f32, pub hud: Option<[u8; 3]>, pub alert: Option<[u8; 3]>, pub lighting: f32, pub tracks: Vec<u32>,
     pub player: Unit, pub units: Vec<Unit>,
     pub locations: Vec<(String, Vec2)>, pub paths: HashMap<String, Vec<Vec2>>,
     pub triggers: Vec<Trigger>, pub actions: Vec<Action>, pub plans: HashMap<String, Vec<Condition>>, pub orders: Vec<Plan>,
@@ -201,6 +201,10 @@ impl Scenario {
             sky: map.get("Sky").ok_or("map has no sky")?.into(),
             water: map.get("WaterTexture").map(Into::into),
             fog: match fog[..] { [r, g, b] => [r, g, b].map(|v| v.min(255) as u8), [] => [0; 3], _ => return Err("bad FadeColor".into()) },
+            // In cells; the original starts its haze here.
+            fade: num(map, "FadeDistance").unwrap_or(15.0).max(0.0),
+            hud: { let c = list("HUDColor"); (c.len() >= 3).then(|| { let c = &c[c.len() - 3..]; [c[0], c[1], c[2]].map(|v| v.min(255) as u8) }) },
+            alert: { let c = list("PrimaryMsgColor"); (c.len() >= 3).then(|| { let c = &c[c.len() - 3..]; [c[0], c[1], c[2]].map(|v| v.min(255) as u8) }) },
             lighting: num(map, "Lighting").unwrap_or(100.0) / 100.0,
             tracks: list("CDTracks"),
             triggers: of("Trigger").map(|s| Trigger { name: s.name.clone(), latched: s.get("Type").is_none_or(|t| t == "Disposable"), conditions: s.calls() }).collect(),

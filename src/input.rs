@@ -18,6 +18,8 @@ pub struct Intent {
     pub lift: f32,
     pub fire: bool,
     pub precise: bool,
+    /// Aiming comes from keys, so turns build up and the nose levels itself.
+    pub keys: bool,
     pub weapon_step: i32,
     pub next_target: bool,
 }
@@ -94,6 +96,7 @@ impl PadState {
             lift: self.climb as i32 as f32 - self.descend as i32 as f32,
             fire: self.rt > 0.25,
             precise: self.lt > 0.25,
+            keys: false,
             weapon_step: (self.next && !was.next) as i32 - (self.prev && !was.prev) as i32,
             next_target: self.target && !was.target,
         }
@@ -109,6 +112,7 @@ impl Intent {
             lift: (self.lift + o.lift).clamp(-1.0, 1.0),
             fire: self.fire || o.fire,
             precise: self.precise || o.precise,
+            keys: self.keys && o.aim_rate == Vec2::ZERO,
             weapon_step: self.weapon_step + o.weapon_step,
             next_target: self.next_target || o.next_target,
         }

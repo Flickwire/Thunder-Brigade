@@ -1,7 +1,7 @@
 //! OpenGL 3.3 renderer.
 use glam::{Mat4, Vec3, Vec4, vec3, vec4};
 use glow::HasContext;
-use thunder_brigade::{assets::{jpeg::Image, model::Model}, terrain::{CELL, Terrain}};
+use thunder_brigade::{assets::{jpeg::Image, model::{Joint, Model, Pose, pose_parts}}, terrain::{CELL, Terrain}};
 use std::collections::HashMap;
 
 const HEAD: &str = "#version 330 core\n";
@@ -9,28 +9,37 @@ const HEAD: &str = "#version 330 core\n";
 // Vertices past `count` are lowered copies: skirts that hide gaps between
 // levels of detail.
 const TERRAIN_VS: &str = "uniform mat4 vp; uniform vec4 origin; uniform ivec2 grid; uniform float cell;
-layout(location=0) in float h; layout(location=1) in vec4 c; out vec3 col; out vec3 wp;
+layout(location=0) in float h; layout(location=1) in vec4 c; out vec3 col; out float wet; out vec3 wp;
 void main(){ int n=grid.x*grid.y; int i=gl_VertexID%n; bool low=gl_VertexID>=n;
- wp=vec3(origin.x+float(i%grid.x)*cell, h-(low?70.0:0.0), origin.z+float(i/grid.x)*cell); col=c.rgb; gl_Position=vp*vec4(wp,1);}";
-const TERRAIN_FS: &str = "in vec3 col; in vec3 wp; out vec4 o; uniform vec3 eye; uniform vec3 fog; uniform float far;
+ wp=vec3(origin.x+float(i%grid.x)*cell, h-(low?70.0:0.0), origin.z+float(i/grid.x)*cell); col=c.rgb; wet=c.a; gl_Position=vp*vec4(wp,1);}";
+const TERRAIN_FS: &str = "in vec3 col; in float wet; in vec3 wp; out vec4 o; uniform vec3 eye; uniform vec3 fog; uniform vec2 far; uniform float time; uniform sampler2D water;
 float hash(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
 float noise(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.0-2.0*f); return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y); }
-void main(){ float d=distance(eye,wp); float g=noise(wp.xz*0.45)*0.6+noise(wp.xz*1.7)*0.4;
- vec3 c=col*mix(0.80+0.40*g,1.0,smoothstep(60.0,500.0,d)); float f=1.0-exp(-pow(d/far,2.0)); o=vec4(mix(c,fog,f),1); }";
+void main(){ float d=distance(eye,wp); float g=noise(wp.xz*0.11)*0.4+noise(wp.xz*0.31)*0.35+noise(wp.xz*0.9)*0.25;
+ vec3 c=col*0.715*mix(0.86+0.28*g,1.0,smoothstep(200.0,1200.0,d));
+ if(wet>0.5){ vec2 u=wp.xz/vec2(64.0,32.0); vec2 k=vec2(sin(time*0.9+u.y*9.0),cos(time*0.7+u.x*11.0))*0.012;
+  c=0.98*mix(texture(water,u+k+time*vec2(0.021,0.013)).rgb,texture(water,u.xy*vec2(1.0,-1.0)-k.yx+vec2(0.37,0.61)-time*vec2(0.017,-0.019)).rgb,0.5); }
+ float f=clamp((d-far.x)/(far.y-far.x),0.0,1.0); o=vec4(mix(c,fog,f),1); }";
 const MODEL_VS: &str = "uniform mat4 vp; uniform mat4 m; layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in vec2 t;
 out vec3 nn; out vec2 uv; out vec3 wp; void main(){ vec4 w=m*vec4(p,1); wp=w.xyz; nn=mat3(m)*n; uv=t; gl_Position=vp*w; }";
-const MODEL_FS: &str = "in vec3 nn; in vec2 uv; in vec3 wp; out vec4 o; uniform sampler2D tex; uniform vec3 eye; uniform vec3 fog; uniform float far; uniform float light;
-void main(){ vec3 n=normalize(nn); float l=0.45+0.75*max(dot(n,normalize(vec3(-0.6,0.7,-0.4))),0.0); float d=distance(eye,wp);
- float f=1.0-exp(-pow(d/far,2.0)); o=vec4(mix(texture(tex,uv).rgb*l*light,fog,f),1); }";
+// Fitted to photographs of the original: a sun from the east, faded by the
+// mission's lighting towards a lamp at the eye.
+const MODEL_FS: &str = "in vec3 nn; in vec2 uv; in vec3 wp; out vec4 o; uniform sampler2D tex; uniform vec3 eye; uniform vec3 fog; uniform vec2 far; uniform float light;
+void main(){ vec3 n=-normalize(nn); float d=distance(eye,wp); float day=0.54+0.47*max(dot(n,vec3(0.456,0.89,-0.03)),0.0); float lamp=0.40+0.52*max(dot(n,(eye-wp)/d),0.0);
+ float f=clamp((d-far.x)/(far.y-far.x),0.0,1.0); o=vec4(mix(texture(tex,uv).rgb*mix(lamp,day,light),fog,f),1); }";
 const SKY_VS: &str = "out vec2 q; void main(){ q=vec2(gl_VertexID%2*4-1, gl_VertexID/2*4-1); gl_Position=vec4(q,0.99999,1); }";
 const SKY_FS: &str = "in vec2 q; out vec4 o; uniform mat4 inv; uniform sampler2D tex; uniform vec3 fog;
-void main(){ vec4 a=inv*vec4(q,1,1); vec3 d=normalize(a.xyz/a.w); float e=asin(clamp(d.y,-1.0,1.0))/1.5708; float az=atan(d.x,-d.z)/6.28318;
- vec3 c=textureLod(tex,vec2(clamp(e,0.002,0.998),az),0.0).rgb; o=vec4(mix(fog,c,smoothstep(-0.005,0.06,e)),1); }";
+void main(){ vec4 a=inv*vec4(q,1,1); vec3 d=normalize(a.xyz/a.w); float e=asin(clamp(d.y,-1.0,1.0))/1.5708; float az=atan(d.x,-d.z)/6.28318+0.0073;
+ float r=tan((1.5708-asin(clamp(d.y,0.0,1.0)))*0.5); vec3 c=textureLod(tex,vec2(0.998-r*0.992,az),0.0).rgb; o=vec4(mix(fog,c,smoothstep(-0.004,0.0,e)),1); }";
 const FLAT_VS: &str = "uniform mat4 vp; layout(location=0) in vec3 p; layout(location=1) in vec2 t; layout(location=2) in vec4 c; out vec4 col; out vec2 uv; void main(){ col=c; uv=t; gl_Position=vp*vec4(p,1); }";
 const FLAT_FS: &str = "in vec4 col; in vec2 uv; out vec4 o; uniform sampler2D tex; void main(){ o=col*texture(tex,uv); }";
+const GLASS_FS: &str = "in vec4 col; in vec2 uv; out vec4 o; uniform sampler2D tex; void main(){ o=vec4(col.rgb*col.a*texture(tex,uv).a,1); }";
 
 struct Program { id: glow::Program, at: HashMap<&'static str, Option<glow::UniformLocation>> }
-struct GpuMesh { vao: glow::VertexArray, count: i32, tex: glow::Texture }
+struct GpuMesh { part: usize, vao: glow::VertexArray, count: i32, tex: glow::Texture }
+struct GpuModel { joints: Vec<Joint>, meshes: Vec<GpuMesh> }
+/// A model to draw: its name, where, and how its moving parts are set.
+pub type Item = (String, Mat4, Pose);
 struct Chunk { x: usize, z: usize, min: Vec3, max: Vec3 }
 
 /// Coloured, optionally textured triangles, rebuilt each frame.
@@ -45,20 +54,26 @@ impl Batch {
         for i in [0, 1, 2, 0, 2, 3] { self.push(p[i], t[i], c); }
     }
     fn corners(x: f32, y: f32, w: f32, h: f32) -> [Vec3; 4] { [vec3(x, y, 0.), vec3(x + w, y, 0.), vec3(x + w, y + h, 0.), vec3(x, y + h, 0.)] }
+    /// A soft-edged shape on the ground: a middle, and a ring of corners.
+    pub fn fan(&mut self, mid: Vec3, ring: &[Vec3], c: Vec4) { let w = self.white; for i in 0..ring.len() { self.push(mid, w, c); for p in [ring[i], ring[(i + 1) % ring.len()]] { self.push(p, w, c.with_w(c.w * 0.55)); } } }
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Vec4) { self.quad(Self::corners(x, y, w, h), c); }
     pub fn image(&mut self, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], c: Vec4) { self.sprite(Self::corners(x, y, w, h), uv, c); }
 }
 
 pub struct Camera { pub eye: Vec3, pub view: Mat4, pub proj: Mat4 }
-pub struct Scene { pub fog: Vec3, pub far: f32, pub light: f32 }
+/// `fade` is where the fog starts, and where it hides everything.
+pub struct Scene { pub fog: Vec3, pub fade: (f32, f32), pub light: f32, pub time: f32 }
+/// Loose triangles, by when they are drawn: shadows on the ground, glowing
+/// effects, the parts of the display that brighten what is behind, and the rest.
+pub struct Layers<'a> { pub shadows: &'a Batch, pub fx: &'a Batch, pub glass: &'a Batch, pub hud: &'a Batch }
 
 pub struct Renderer {
     gl: glow::Context,
-    terrain: Program, model: Program, sky: Program, flat: Program,
+    terrain: Program, model: Program, sky: Program, flat: Program, glass: Program,
     terrain_vao: Option<glow::VertexArray>, lods: Vec<(i32, i32)>, chunks: Vec<Chunk>, grid: (usize, usize), origin: Vec3,
-    sky_tex: Option<glow::Texture>, atlas: Option<glow::Texture>, empty: glow::VertexArray,
+    sky_tex: Option<glow::Texture>, water: Option<glow::Texture>, atlas: Option<glow::Texture>, empty: glow::VertexArray,
     batch: (glow::VertexArray, glow::Buffer),
-    models: HashMap<String, Vec<GpuMesh>>,
+    models: HashMap<String, GpuModel>,
 }
 
 /// Pixels, with the origin at the top left, to clip space.
@@ -102,11 +117,11 @@ impl Renderer {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(batch.1));
             for (i, n, o) in [(0, 3, 0), (1, 2, 12), (2, 4, 20)] { gl.enable_vertex_attrib_array(i); gl.vertex_attrib_pointer_f32(i, n, glow::FLOAT, false, 36, o); }
             Ok(Self {
-                terrain: prog(TERRAIN_VS, TERRAIN_FS, &["vp", "origin", "grid", "cell", "eye", "fog", "far"])?,
+                terrain: prog(TERRAIN_VS, TERRAIN_FS, &["vp", "origin", "grid", "cell", "eye", "fog", "far", "time", "water"])?,
                 model: prog(MODEL_VS, MODEL_FS, &["vp", "m", "eye", "fog", "far", "light"])?,
                 sky: prog(SKY_VS, SKY_FS, &["inv", "fog"])?,
-                flat: prog(FLAT_VS, FLAT_FS, &["vp"])?,
-                terrain_vao: None, lods: vec![], chunks: vec![], grid: (0, 0), origin: Vec3::ZERO, sky_tex: None, atlas: None,
+                flat: prog(FLAT_VS, FLAT_FS, &["vp"])?, glass: prog(FLAT_VS, GLASS_FS, &["vp"])?,
+                terrain_vao: None, lods: vec![], chunks: vec![], grid: (0, 0), origin: Vec3::ZERO, sky_tex: None, water: None, atlas: None,
                 empty: gl.create_vertex_array()?, batch, models: HashMap::new(), gl,
             })
         }
@@ -124,6 +139,8 @@ impl Renderer {
 
     pub fn set_sky(&mut self, i: &Image) -> Result<(), String> { self.sky_tex = Some(Self::texture(&self.gl, i.w, i.h, &i.rgb())?); Ok(()) }
 
+    pub fn set_water(&mut self, w: usize, h: usize, rgb: &[u8]) -> Result<(), String> { self.water = Some(Self::texture(&self.gl, w, h, rgb)?); Ok(()) }
+
     pub fn set_atlas(&mut self, size: usize, rgba: &[u8]) -> Result<(), String> {
         let t = Self::texture(&self.gl, size, size, rgba)?;
         // Neighbours in the atlas would bleed together in smaller mips.
@@ -135,7 +152,7 @@ impl Renderer {
     pub fn set_terrain(&mut self, t: &Terrain) -> Result<(), String> {
         let gl = &self.gl;
         let mut v: Vec<u8> = Vec::with_capacity(t.height.len() * 16);
-        for _ in 0..2 { for (h, c) in t.height.iter().zip(&t.color) { v.extend(h.to_le_bytes()); v.extend([c[0], c[1], c[2], 255]); } }
+        for _ in 0..2 { for ((h, c), &wet) in t.height.iter().zip(&t.color).zip(&t.wet) { v.extend(h.to_le_bytes()); v.extend([c[0], c[1], c[2], if wet && self.water.is_some() { 255 } else { 0 }]); } }
         // One index list per level, shared by all chunks through a base vertex.
         let (mut idx, row, low) = (Vec::<u32>::new(), t.w as u32, (t.w * t.h) as u32);
         let mut lods = vec![];
@@ -175,28 +192,26 @@ impl Renderer {
         Ok(())
     }
 
-    pub fn has_model(&self, name: &str) -> bool { self.models.contains_key(name) }
     pub fn add_model(&mut self, name: &str, m: &Model) -> Result<(), String> {
         let gl = &self.gl;
-        let mut out = vec![];
-        for mesh in &m.meshes {
-            // Models are z-up with the nose along +y.
-            let v: Vec<f32> = mesh.tris.iter().flat_map(|v| [v.pos.x, v.pos.z, -v.pos.y, v.normal.x, v.normal.z, -v.normal.y, v.uv[0], v.uv[1]]).collect();
-            let tex = Self::texture(gl, mesh.texture.w, mesh.texture.h, &mesh.texture.rgb)?;
+        let mut meshes = vec![];
+        let tex = m.textures.iter().map(|t| Self::texture(gl, t.w, t.h, &t.rgb)).collect::<Result<Vec<_>, _>>()?;
+        for (part, mesh) in m.parts.iter().enumerate().flat_map(|(i, p)| p.meshes.iter().map(move |m| (i, m))) {
+            let v: Vec<f32> = mesh.tris.iter().flat_map(|v| [v.pos.x, v.pos.y, v.pos.z, v.normal.x, v.normal.y, v.normal.z, v.uv[0], v.uv[1]]).collect();
             unsafe {
                 let vao = gl.create_vertex_array()?;
                 gl.bind_vertex_array(Some(vao));
                 gl.bind_buffer(glow::ARRAY_BUFFER, Some(gl.create_buffer()?));
                 gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&v), glow::STATIC_DRAW);
                 for (i, n, o) in [(0, 3, 0), (1, 3, 12), (2, 2, 24)] { gl.enable_vertex_attrib_array(i); gl.vertex_attrib_pointer_f32(i, n, glow::FLOAT, false, 32, o); }
-                out.push(GpuMesh { vao, count: mesh.tris.len() as i32, tex });
+                meshes.push(GpuMesh { part, vao, count: mesh.tris.len() as i32, tex: tex[mesh.texture] });
             }
         }
-        self.models.insert(name.into(), out);
+        self.models.insert(name.into(), GpuModel { joints: m.joints(), meshes });
         Ok(())
     }
 
-    pub fn draw(&self, size: (u32, u32), cam: &Camera, s: &Scene, items: &[(String, Mat4)], fx: &Batch, hud: &Batch) { unsafe {
+    pub fn draw(&self, size: (u32, u32), cam: &Camera, s: &Scene, items: &[Item], l: &Layers) { unsafe {
         let gl = &self.gl;
         let vp = cam.proj * cam.view;
         let mat = |p: &Program, n: &'static str, m: Mat4| gl.uniform_matrix_4_f32_slice(p.at[n].as_ref(), false, &m.to_cols_array());
@@ -213,7 +228,9 @@ impl Renderer {
             let p = &self.terrain;
             gl.use_program(Some(p.id));
             mat(p, "vp", vp); v3(p, "eye", cam.eye); v3(p, "fog", s.fog);
-            gl.uniform_1_f32(p.at["far"].as_ref(), s.far);
+            gl.uniform_2_f32(p.at["far"].as_ref(), s.fade.0, s.fade.1);
+            gl.uniform_1_f32(p.at["time"].as_ref(), s.time);
+            gl.bind_texture(glow::TEXTURE_2D, self.water);
             gl.uniform_1_f32(p.at["cell"].as_ref(), CELL);
             gl.uniform_4_f32(p.at["origin"].as_ref(), self.origin.x, 0.0, self.origin.z, 0.0);
             gl.uniform_2_i32(p.at["grid"].as_ref(), self.grid.0 as i32, self.grid.1 as i32);
@@ -222,7 +239,7 @@ impl Renderer {
             for c in &self.chunks {
                 let d = (cam.eye.clamp(c.min, c.max) - cam.eye).length();
                 let seen = planes.iter().all(|p| { let n = p.truncate(); n.dot(Vec3::select(n.cmpge(Vec3::ZERO), c.max, c.min)) + p.w >= 0.0 });
-                if d > s.far * 2.4 || !seen { continue; }
+                if d > s.fade.1 || !seen { continue; }
                 let l = [700.0, 1500.0, 3000.0, 6000.0].iter().take_while(|&&r| d > r).count();
                 gl.draw_elements_base_vertex(glow::TRIANGLES, self.lods[l].1, glow::UNSIGNED_INT, self.lods[l].0, (c.z * self.grid.0 + c.x) as i32);
             }
@@ -231,12 +248,12 @@ impl Renderer {
         let p = &self.model;
         gl.use_program(Some(p.id));
         mat(p, "vp", vp); v3(p, "eye", cam.eye); v3(p, "fog", s.fog);
-        gl.uniform_1_f32(p.at["far"].as_ref(), s.far);
+        gl.uniform_2_f32(p.at["far"].as_ref(), s.fade.0, s.fade.1);
         gl.uniform_1_f32(p.at["light"].as_ref(), s.light);
-        for (name, m) in items {
-            let Some(meshes) = self.models.get(name) else { continue };
-            mat(p, "m", *m);
-            for g in meshes { gl.bind_texture(glow::TEXTURE_2D, Some(g.tex)); gl.bind_vertex_array(Some(g.vao)); gl.draw_arrays(glow::TRIANGLES, 0, g.count); }
+        for (name, m, pose) in items {
+            let Some(model) = self.models.get(name) else { continue };
+            let at = pose_parts(&model.joints, *pose);
+            for g in &model.meshes { mat(p, "m", *m * at[g.part]); gl.bind_texture(glow::TEXTURE_2D, Some(g.tex)); gl.bind_vertex_array(Some(g.vao)); gl.draw_arrays(glow::TRIANGLES, 0, g.count); }
         }
 
         gl.depth_func(glow::LEQUAL);
@@ -248,15 +265,17 @@ impl Renderer {
         gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
         gl.enable(glow::BLEND);
-        gl.use_program(Some(self.flat.id));
         gl.bind_vertex_array(Some(self.batch.0));
         gl.bind_texture(glow::TEXTURE_2D, self.atlas);
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.batch.1));
         gl.depth_mask(false);
-        for (b, m, add) in [(fx, vp, true), (hud, screen(size.0 as f32, size.1 as f32), false)] {
-            if !add { gl.disable(glow::DEPTH_TEST); }
-            gl.blend_func(glow::SRC_ALPHA, if add { glow::ONE } else { glow::ONE_MINUS_SRC_ALPHA });
-            mat(&self.flat, "vp", m);
+        let flat = screen(size.0 as f32, size.1 as f32);
+        for (b, m, from, to) in [(l.shadows, vp, glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA), (l.fx, vp, glow::SRC_ALPHA, glow::ONE), (l.glass, flat, glow::DST_COLOR, glow::ONE), (l.hud, flat, glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA)] {
+            if m == flat { gl.disable(glow::DEPTH_TEST); }
+            gl.blend_func(from, to);
+            let p = if from == glow::DST_COLOR { &self.glass } else { &self.flat };
+            gl.use_program(Some(p.id));
+            mat(p, "vp", m);
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&b.v), glow::STREAM_DRAW);
             gl.draw_arrays(glow::TRIANGLES, 0, (b.v.len() / 9) as i32);
         }

@@ -69,7 +69,7 @@ fn every_mission_runs() {
         let mut w = World::new(Terrain::from_planet(&p), m, 2, Standing::default());
         assert!(w.unsupported().is_empty(), "{f}: {:?}", w.unsupported());
         let (n, now) = (w.units.len(), std::time::Instant::now());
-        w.units[0].full = 1e9; w.units[0].core = 1e9;
+        for p in &mut w.units[0].parts { (p.left, p.full) = (1e9, 1e9); }
         for _ in 0..(600.0 / DT) as usize { w.step(&Intent::default()); }
         assert!(w.units.iter().all(|u| u.pos.is_finite()), "{f}");
         if verbose { println!("{f}: {n} units, {} left, {} lost, won {} {:?} at {:.0}s, {:.1}s to run", w.units.len(), w.wrecks.len(), w.accomplished, w.outcome, w.time, now.elapsed().as_secs_f32()); }

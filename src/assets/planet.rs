@@ -92,7 +92,8 @@ impl Planet {
             let (ox, oz) = (b % bw * 128, b / bw * 128);
             for z in 0..img.h.min(h - oz) {
                 let n = img.w.min(w - ox) * 3;
-                let to = ((oz + z) * w + ox) * 3;
+                // Unlike the heights, the pictures have north at the top.
+                let to = ((h - 1 - oz - z) * w + ox) * 3;
                 color[to..to + n].copy_from_slice(&rgb[z * img.w * 3..][..n]);
                 // The images were encoded with blue in the red channel.
                 color[to..to + n].chunks_exact_mut(3).for_each(|p| p.swap(0, 2));
@@ -102,9 +103,30 @@ impl Planet {
     }
 }
 
+/// A water surface (`.wat`): an 8-bit picture with a palette. Returns its size
+/// and RGB pixels.
+pub fn water(d: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    if d.len() < 32 || &d[..6] != b"mhwanh" { return Err("not a water picture".into()); }
+    let n = |i: usize| u16::from_be_bytes([d[8 + i * 2], d[9 + i * 2]]) as usize;
+    let (w, h, colours) = (n(0), n(1), n(2));
+    let (pal, px) = d[32..].split_at_checked(colours * 3).ok_or("short water palette")?;
+    let px = px.get(..w * h).ok_or("short water picture")?;
+    let rgb = px.iter().map(|&p| pal.get(p as usize * 3..p as usize * 3 + 3)).collect::<Option<Vec<_>>>().ok_or("water colour out of range")?.concat();
+    Ok((w, h, rgb))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn water_pictures() {
+        let mut d = b"mhwanh\0\x04\0\x02\0\x01\0\x02".to_vec();
+        d.resize(32, 0);
+        d.extend([1, 2, 3, 4, 5, 6, 1, 0]);
+        assert_eq!(water(&d).unwrap(), (2, 1, vec![4, 5, 6, 1, 2, 3]));
+        d.pop();
+        assert!(water(&d).is_err());
+    }
     #[test]
     fn run_codes() {
         let mut at = 0;

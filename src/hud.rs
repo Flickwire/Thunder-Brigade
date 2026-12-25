@@ -2,26 +2,27 @@
 //! On wider screens the left and right groups keep to their edges.
 use crate::render::{Batch, Camera};
 use glam::{Vec2, Vec3, Vec4, vec2, vec3, vec4};
-use thunder_brigade::{assets::ui::Atlas, sim::{Class, Outcome, Unit, WEAPONS, World, forward, right}};
+use thunder_brigade::{assets::ui::Atlas, sim::{Class, Gear, Outcome, REACH, Unit, WEAPONS, World, forward, right}};
 
-const HUD: Vec4 = vec4(1.0, 1.0, 1.0, 0.72);
+const HUD: Vec4 = vec4(0.69, 0.71, 0.73, 1.0);
 const HOSTILE: Vec4 = vec4(1.0, 0.30, 0.12, 0.95);
 const FRIEND: Vec4 = vec4(0.25, 0.85, 0.25, 0.95);
 const AMBER: Vec4 = vec4(1.0, 0.75, 0.05, 1.0);
+const ALERT: Vec4 = vec4(1.0, 0.39, 0.0, 1.0);
 const SHADE: Vec4 = vec4(0.05, 0.07, 0.12, 0.55);
 
-const SHADOW: Vec4 = vec4(0.02, 0.04, 0.10, 0.5);
-fn pale(c: Vec4) -> bool { c.truncate().min_element() > 0.7 }
 
 /// Draws in 640x480 units, shifted so a group can follow a screen edge.
-pub struct Pen<'a> { pub b: Batch, pub a: &'a Atlas, pub s: f32, pub dx: f32, pub dy: f32,
-    /// Darkens the edges of pale parts, which snow would otherwise hide.
-    pub shadow: bool }
+/// `glass` holds the see-through parts, which brighten what is behind them.
+pub struct Pen<'a> { pub b: Batch, pub glass: Batch, pub a: &'a Atlas, pub s: f32, pub dx: f32, pub dy: f32 }
 impl Pen<'_> {
     pub fn frame(&mut self, name: &str, i: usize, at: Vec2, c: Vec4) {
         let Some(f) = self.a.frames(name).get(i).copied() else { return };
-        if self.shadow && pale(c) { self.b.image((at.x + self.dx + f.x + 0.8) * self.s, (at.y + self.dy + f.y + 0.8) * self.s, f.w * self.s, f.h * self.s, f.uv, SHADOW); }
         self.b.image((at.x + self.dx + f.x) * self.s, (at.y + self.dy + f.y) * self.s, f.w * self.s, f.h * self.s, f.uv, c);
+    }
+    fn pane(&mut self, name: &str, i: usize) {
+        let Some(f) = self.a.frames(name).get(i).copied() else { return };
+        self.glass.image((self.dx + f.x) * self.s, (self.dy + f.y) * self.s, f.w * self.s, f.h * self.s, f.uv, vec4(0.5, 0.5, 0.5, 1.0));
     }
     /// Part of a picture, given as x, y, width and height within it.
     pub fn part(&mut self, name: &str, at: Vec2, r: [f32; 4], c: Vec4) {
@@ -34,7 +35,6 @@ impl Pen<'_> {
         let mut x = x + self.dx;
         for ch in t.bytes() {
             let Some(g) = self.a.frames(font).get(ch as usize).copied() else { continue };
-            if g.w > 0.0 && self.shadow && pale(c) { self.b.image((x + 0.8) * self.s, (y + self.dy + 0.8) * self.s, g.w * self.s, g.h * self.s, g.uv, SHADOW); }
             if g.w > 0.0 { self.b.image(x * self.s, (y + self.dy) * self.s, g.w * self.s, g.h * self.s, g.uv, c); }
             x += g.w;
         }
@@ -63,81 +63,98 @@ pub fn title(kind: &str) -> String {
     format!("{side} {thing}")
 }
 
-pub struct View<'a> { pub world: &'a World, pub cam: &'a Camera, pub size: (u32, u32), pub paused: bool, pub briefing: Option<&'a str>, pub primary: Option<&'a str>, pub secondary: Option<&'a str>, pub pad: bool, pub hint: Option<&'a str> }
+pub struct View<'a> { pub world: &'a World, pub cam: &'a Camera, pub size: (u32, u32), pub paused: bool, pub briefing: Option<&'a str>, pub primary: Option<&'a str>, pub secondary: Option<&'a str>, pub pad: bool, pub hint: Option<&'a str>,
+    /// Damage reports, newest last, and the mission's own colours if any.
+    pub alerts: &'a [(String, f32)], pub tint: Option<[u8; 3]>, pub alert_tint: Option<[u8; 3]> }
 
-pub fn draw(a: &Atlas, v: &View) -> Batch {
+/// Returns the see-through layer and the solid one.
+pub fn draw(a: &Atlas, v: &View) -> (Batch, Batch) {
     let (w, p) = (v.world, v.world.player());
     let s = v.size.1 as f32 / 480.0;
     let wide = v.size.0 as f32 / s;
-    let mut d = Pen { b: Batch::new(a.white), a, s, dx: 0.0, dy: 0.0, shadow: true };
+    let mut d = Pen { b: Batch::new(a.white), glass: Batch::new(a.white), a, s, dx: 0.0, dy: 0.0 };
+    let colour = |c: Option<[u8; 3]>, or: Vec4| c.map_or(or, |c| vec4(c[0] as f32, c[1] as f32, c[2] as f32, 255.0) / 255.0);
+    let (ink, alert) = (colour(v.tint, HUD), colour(v.alert_tint, ALERT));
     let vp = v.cam.proj * v.cam.view;
     let project = |at: Vec3| { let c = vp * at.extend(1.0); (c.w > 1.0).then(|| vec2((c.x / c.w * 0.5 + 0.5) * wide, (0.5 - c.y / c.w * 0.5) * 480.0)) };
 
     // Crosshair along the gun line, so it is right in both views.
-    if let Some(at) = project(p.centre() + forward(p.yaw, p.pitch) * 900.0) { d.frame("crosshair", 0, at, HOSTILE); }
+    if let Some(at) = project(p.centre() + forward(p.yaw, p.aim()) * 900.0) { d.frame("crosshair", 0, at, HOSTILE); }
     if let Some(t) = w.units.iter().find(|u| Some(u.id) == w.target) && let Some(at) = project(t.centre()) {
         let c = if t.team == p.team { FRIEND } else { HOSTILE };
-        if t.class == Class::Vehicle { for i in 0..4 { d.frame("missile_lock", i, at, c); } } else { d.frame("lock", 0, at, c); }
+        if t.class == Class::Vehicle && t.team != p.team && !t.stealthy() { for i in 0..4 { d.frame("missile_lock", i, at, c); } } else { d.frame("lock", 0, at, c); }
         let name = title(&t.kind);
         let n = a.width("SmallHudFont", &name);
         d.text("SmallHudFont", at.x - 34.0 - n, at.y - 51.0, &name, c);
         d.rect(at.x - 34.0 - n, at.y - 41.5, n + 4.0, 1.0, c);
-        d.text("NumHudFont", at.x + 8.0, at.y - 54.0, &format!("{:.0}%", (t.core / t.full * 100.0).max(1.0)), c);
+        d.text("NumHudFont", at.x + 8.0, at.y - 54.0, &format!("{:.0}%", (t.health() * 100.0).max(1.0)), c);
     }
 
     // Sensor display.
     let c = vec2(128.5, 395.5);
-    for i in 0..3 { d.frame("rdr_frame", i, Vec2::ZERO, HUD); }
-    d.frame("rdr_center", 0, Vec2::ZERO, HUD);
-    d.frame("rdr_tag", w.active_sensors as usize, Vec2::ZERO, HUD);
+    for i in 0..3 { d.pane("rdr_frame", i); }
+    d.frame("rdr_center", 0, Vec2::ZERO, ink);
+    d.frame("rdr_tag", w.active_sensors as usize, Vec2::ZERO, ink);
+    d.pane("map_frame", 0);
+    d.frame("map_tag", 0, Vec2::ZERO, ink);
+    // The display goes dark with the sensors.
+    let sees = p.works(Gear::Sensor) > 0.0;
     let local = |at: Vec3| { let o = at - p.pos; vec2(o.dot(right(p.yaw)), -o.dot(forward(p.yaw, 0.0))) };
     for u in &w.units[1..] {
-        let o = local(u.pos) * (52.0 / 1800.0);
-        if o.length() > 52.0 || !w.visible.contains(&u.id) { continue; }
+        let o = local(u.pos) * (52.0 / REACH);
+        if o.length() > 52.0 || !sees || !w.visible.contains(&u.id) { continue; }
         let col = if Some(u.id) == w.target { Vec4::ONE } else if u.team == p.team { FRIEND } else { HOSTILE };
-        if u.class == Class::Vehicle {
+        // Only active sensors tell which way a vehicle points.
+        if u.class == Class::Vehicle && w.active_sensors {
             let f = local(p.pos + forward(u.yaw, 0.0));
             let (tip, side) = (c + o + f * 4.5, f.perp() * 3.0);
             d.quad([tip, c + o - f * 3.0 + side, c + o - f * 3.0 - side, tip], col);
         } else { d.frame("rdr_blob", 0, c + o - vec2(24.0, 32.0), col); }
     }
-    for m in &w.shots { let o = local(m.pos) * (52.0 / 1800.0); if m.weapon == 2 && o.length() < 52.0 { d.rect(c.x + o.x - 1.0, c.y + o.y - 1.0, 2.0, 2.0, AMBER); } }
-    for m in &w.mines { let o = local(m.pos) * (52.0 / 1800.0); if m.team == p.team && o.length() < 52.0 { d.rect(c.x + o.x - 0.5, c.y + o.y - 0.5, 1.0, 1.0, FRIEND); } }
+    for m in &w.shots { let o = local(m.pos) * (52.0 / REACH); if m.weapon == 2 && o.length() < 52.0 { d.rect(c.x + o.x - 1.0, c.y + o.y - 1.0, 2.0, 2.0, AMBER); } }
+    for m in &w.mines { let o = local(m.pos) * (52.0 / REACH); if m.team == p.team && o.length() < 52.0 { d.rect(c.x + o.x - 0.5, c.y + o.y - 0.5, 1.0, 1.0, FRIEND); } }
     if let Some(wp) = w.waypoint {
         let o = local(wp);
         let n = a.frames("rdr_arrow").len().max(1);
         d.frame("rdr_arrow", (o.x.atan2(-o.y) / std::f32::consts::TAU * n as f32).round().rem_euclid(n as f32) as usize % n, Vec2::ZERO, AMBER);
     }
-    // Compass: red points north, blue south.
-    for (at, col) in [(-1.0, vec4(1.0, 0.25, 0.15, 0.9)), (1.0, vec4(0.25, 0.35, 1.0, 0.9))] { let n = local(p.pos + vec3(0.0, 0.0, at)); d.line(c + n * 34.0, c + n * 56.0, 1.5, col); }
+    // Compass: blue points north, red south.
+    for (at, col) in [(1.0, vec4(1.0, 0.25, 0.15, 0.9)), (-1.0, vec4(0.25, 0.35, 1.0, 0.9))] { let n = local(p.pos + vec3(0.0, 0.0, at)); d.line(c + n * 34.0, c + n * 55.0, 1.2, col); }
 
-    // Weapon selector: the original's four tabs, filled in slot order.
+    // Weapon selector: the original's four tabs, filled in slot order, with a
+    // line from the one in use down to its count.
     d.dx = (wide - 640.0) / 2.0;
-    for (i, &k) in p.weapons.iter().enumerate().take(4) {
+    for (i, g) in p.guns.iter().enumerate().take(4) {
         let on = i == p.slot;
-        let col = if on { vec4(1.0, 1.0, 1.0, 0.98) } else { vec4(1.0, 1.0, 1.0, 0.5) };
+        let broken = p.works(Gear::Gun(i)) == 0.0;
+        let col = if broken { HOSTILE } else { ink };
         d.frame(["wep1_tag", "wep2_tag", "wep3_tag", "wep4_tag"][i], on as usize, Vec2::ZERO, col);
-        let y = if i < 2 { 415.0 } else { 432.0 };
-        let name = WEAPONS[k].label;
-        if i % 2 == 0 { d.aligned("SmallHudFont", 307.0, y, 1.0, &format!("{name} {:.0}", p.rounds(i)), col); } else { d.text("SmallHudFont", 313.0, y, &format!("{:.0} {name}", p.rounds(i)), col); }
+        let (y, reach) = if i < 2 { (415.0, 87.0) } else { (432.0, 73.0) };
+        let name = WEAPONS[g.kind].label;
+        if i % 2 == 0 {
+            d.aligned("SmallHudFont", 306.0, y, 1.0, &format!("{name} {:.0}", p.rounds(i)), col);
+            d.rect(309.0 - reach, y + 8.0, reach, 1.0, col);
+        } else {
+            d.text("SmallHudFont", 313.0, y, &format!("{:.0}  {name}", p.rounds(i)), col);
+            d.rect(313.0 - if on { 4.0 } else { 0.0 }, y + 8.0, reach + 7.0 + if on { 4.0 } else { 0.0 }, 1.0, col);
+        }
+        if on { d.rect(309.0, y + 8.0, 1.0, 442.0 - y, col); }
     }
-    d.rect(228.0, 425.5, 160.0, 1.0, vec4(1.0, 1.0, 1.0, 0.5));
-    d.rect(287.0, 450.0, 42.0, 19.0, SHADE);
-    d.frame("ammo_frame", 0, Vec2::ZERO, HUD);
-    if !p.weapons.is_empty() { d.aligned("NumHudFont", 326.0, 453.0, 1.0, &format!("{:.0}", p.rounds(p.slot)), HUD); }
+    d.frame("ammo_frame", 0, Vec2::ZERO, ink);
+    if !p.guns.is_empty() { d.aligned("NumHudFont", 326.0, 453.0, 1.0, &format!("{:.0}", p.rounds(p.slot)), ink); }
 
     // Speed, status and energy.
     d.dx = wide - 640.0;
-    let kmh = vec2(p.vel.x, p.vel.z).length() * 3.6;
-    for (tag, value, full, x) in [("spd", kmh, p.top_speed * 3.6, 403.0), ("nrg", p.energy, thunder_brigade::sim::ENERGY, 577.0)] {
-        d.rect(x, 386.0, 42.0, 19.0, SHADE);
-        d.frame(&format!("{tag}_frame"), 0, Vec2::ZERO, HUD);
-        d.frame(&format!("{tag}_tag"), 0, Vec2::ZERO, HUD);
-        d.aligned("NumHudFont", x + 39.0, 389.0, 1.0, &format!("{value:.0}"), HUD);
-        for i in 0..10 { if value / full.max(1.0) > i as f32 / 10.0 + 0.02 { d.frame(&format!("{tag}_lids"), i, Vec2::ZERO, vec4(0.55, 0.8, 1.0, 0.6)); } }
+    let kmh = p.vel.length() * 3.6;
+    for (tag, value, full, x) in [("spd", kmh, p.top_speed * 3.6, 403.0), ("nrg", p.energy, p.battery, 577.0)] {
+        d.frame(&format!("{tag}_frame"), 0, Vec2::ZERO, ink);
+        d.frame(&format!("{tag}_tag"), 0, Vec2::ZERO, ink);
+        d.aligned("NumHudFont", x + 39.0, 389.0, 1.0, &format!("{value:.0}"), ink);
+        for i in 0..10 { if value / full.max(1.0) > i as f32 / 10.0 + 0.02 { d.frame(&format!("{tag}_lids"), i, Vec2::ZERO, ink); } }
     }
-    for i in 0..4 { d.frame("stat_frame", i, Vec2::ZERO, HUD); }
-    d.frame("stat_tag", 0, Vec2::ZERO, HUD);
+    for i in 0..3 { d.pane("stat_frame", i); }
+    d.pane("stat_frame", 3);
+    d.frame("stat_tag", 0, Vec2::ZERO, ink);
     status(&mut d, p);
 
     // Messages, in the original's three places.
@@ -151,7 +168,8 @@ pub fn draw(a: &Atlas, v: &View) -> Batch {
         for (i, l) in lines.iter().enumerate() { d.text("ChatFont", 8.0, 5.0 + i as f32 * 11.0, l, AMBER); }
     }
     if let Some(t) = v.secondary { d.text("BigHudFont", 8.0, top + 4.0, t, AMBER); }
-    if let Some(t) = v.primary { for (i, l) in wrap(a, "BigHudFont", t, wide - 80.0).iter().enumerate() { d.aligned("BigHudFont", wide / 2.0, 172.0 + i as f32 * 17.0, 0.5, l, HOSTILE); } }
+    if let Some(t) = v.primary { for (i, l) in wrap(a, "BigHudFont", t, wide - 80.0).iter().enumerate() { d.aligned("BigHudFont", wide / 2.0, 157.0 + (v.alerts.len() + i) as f32 * 14.0, 0.5, l, alert); } }
+    for (i, t) in v.alerts.iter().enumerate() { d.aligned("BigHudFont", wide / 2.0, 157.0 + i as f32 * 14.0, 0.5, &t.0, alert); }
 
     if let Some(t) = v.hint { d.aligned("BigHudFont", wide / 2.0, 340.0, 0.5, t, FRIEND); }
     let again = if v.pad { "View  restart     B  leave" } else { "R  restart     Esc  leave" };
@@ -183,23 +201,29 @@ pub fn draw(a: &Atlas, v: &View) -> Batch {
             d.text("BigHudFont", wide / 2.0 + 12.0, y, t, Vec4::ONE);
         }
     }
-    d.b
+    (d.glass, d.b)
 }
 
-/// Own drawing: the original's silhouette isn't in the data files.
+/// The plan of the tank: see-through where all is well, green to red as armour
+/// wears off, and red where equipment is gone. A spent plate vanishes.
 fn status(d: &mut Pen, p: &Unit) {
-    let c = vec2(511.0, 382.0);
-    let shade = |f: f32| if f <= 0.0 { vec4(0.6, 0.1, 0.08, 0.25) } else { vec4((2.0 - 2.0 * f).min(1.0), (2.0 * f).min(1.0), 0.25, 0.8) };
-    let armour = |i: usize| shade(p.armour[i] / thunder_brigade::sim::PLATE);
-    let shape = |d: &mut Pen, pts: &[(f32, f32)], col| for k in pts.windows(2) { d.line(c + Vec2::from(k[0]), c + Vec2::from(k[1]), 3.0, col); };
-    shape(d, &[(-20.0, -26.0), (-12.0, -36.0), (12.0, -36.0), (20.0, -26.0)], armour(0));
-    shape(d, &[(-18.0, 32.0), (18.0, 32.0)], armour(1));
-    shape(d, &[(-23.0, -22.0), (-25.0, 6.0), (-22.0, 29.0)], armour(2));
-    shape(d, &[(23.0, -22.0), (25.0, 6.0), (22.0, 29.0)], armour(3));
-    let hull = shade((p.core / p.full).max(0.05));
-    shape(d, &[(-15.0, -22.0), (15.0, -22.0), (18.0, 6.0), (15.0, 25.0), (-15.0, 25.0), (-18.0, 6.0), (-15.0, -22.0)], hull);
-    shape(d, &[(-8.0, -6.0), (8.0, -6.0), (8.0, 12.0), (-8.0, 12.0), (-8.0, -6.0)], hull);
-    shape(d, &[(0.0, -6.0), (0.0, -31.0)], hull);
+    let worn = |f: f32| { let t = 1.0 - f; vec4(0.15 + 0.55 * t, 0.50 * f, 0.02, 0.85) };
+    for (i, frame) in [14, 17, 15, 16].into_iter().enumerate() {
+        let f = p.armour[i] / p.plate.max(1.0);
+        if f > 0.99 { d.pane("touch_pads", frame); } else if f > 0.0 { d.frame("touch_pads", frame, Vec2::ZERO, worn(f)); }
+    }
+    // Pictures depend on how many of each piece there are.
+    let all = |g: Gear| p.parts.iter().filter(|x| x.gear == g).map(|x| x.left / x.full).collect::<Vec<_>>();
+    let (sensors, plants, engines, stealth) = (all(Gear::Sensor), all(Gear::Plant), all(Gear::Engine), all(Gear::Stealth));
+    let pick = |n: usize, one: usize, two: usize, three: usize| match n { 0 | 1 => one, 2 => two, _ => three };
+    let first = if stealth.is_empty() && sensors.len() < 2 { 30 } else { pick(sensors.len(), 27, 28, 28) };
+    for (list, first) in [(sensors, first), (plants.clone(), pick(plants.len(), 18, 19, 21)), (engines.clone(), pick(engines.len(), 24, 25, 25)), (stealth, 32)] {
+        for (i, f) in list.into_iter().enumerate() {
+            if f <= 0.0 { d.frame("touch_pads", first + i, Vec2::ZERO, vec4(0.70, 0.04, 0.02, 0.85)); }
+            else if f < 0.99 { d.frame("touch_pads", first + i, Vec2::ZERO, worn(1.0)); }
+            else { d.pane("touch_pads", first + i); }
+        }
+    }
 }
 
 pub fn wrap(a: &Atlas, font: &str, t: &str, max: f32) -> Vec<String> {
