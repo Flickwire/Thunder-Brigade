@@ -22,6 +22,7 @@ pub struct Planet {
 }
 
 /// The picture for the map screens: RGB, row by row from the south-west corner.
+#[derive(Default)]
 pub struct Picture {
     /// Size and south-west corner in cells.
     pub w: usize,

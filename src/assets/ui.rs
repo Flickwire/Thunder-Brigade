@@ -63,7 +63,8 @@ fn laser(s: usize) -> Bitmap {
 #[derive(Clone, Copy, Default)]
 pub struct Frame { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub uv: [f32; 4] }
 
-pub struct Atlas { pub size: usize, pub rgba: Vec<u8>, frames: HashMap<String, Vec<Frame>>, pub white: [f32; 2] }
+pub struct Atlas { pub size: usize, pub rgba: Vec<u8>, frames: HashMap<String, Vec<Frame>>, pub white: [f32; 2], /// Which pixels can be seen, a bit each: all that is needed once `rgba` is gone.
+    seen: Vec<u8> }
 
 pub const WINDOWS: [&str; 7] = ["GameCloseButton", "GameDoneButton", "GameSBUpArrow", "GameSBDownArrow", "GameSBVerThumb", "TrackBar", "CheckBox"];
 /// Pictures drawn at any size as they are, which would gain nothing from tracing.
@@ -124,23 +125,35 @@ impl Atlas {
             x += b.w + 2;
             row = row.max(b.h);
         }
-        Some(Self { size, rgba, white: [0.5 / size as f32; 2], frames: all.iter().map(|a| a.0.clone()).zip(frames).collect() })
+        let seen = rgba.chunks(32).map(|c| c.chunks(4).enumerate().fold(0, |m, (i, p)| m | ((p[3] > 127) as u8) << i)).collect();
+        Some(Self { size, rgba, seen, white: [0.5 / size as f32; 2], frames: all.iter().map(|a| a.0.clone()).zip(frames).collect() })
     }
 
     pub fn frames(&self, name: &str) -> &[Frame] { self.frames.get(name).map_or(&[], |f| f) }
     pub fn width(&self, font: &str, text: &str) -> f32 { let f = self.frames(font); text.chars().filter_map(|c| f.get(c as usize)).map(|g| g.w).sum() }
     /// Sizes without pictures, for trying out layouts.
-    pub fn blank(frames: Vec<(String, Vec<Frame>)>) -> Self { Self { size: 1, rgba: vec![255; 4], white: [0.5; 2], frames: frames.into_iter().collect() } }
+    pub fn blank(frames: Vec<(String, Vec<Frame>)>) -> Self { Self { size: 1, rgba: vec![255; 4], seen: vec![1], white: [0.5; 2], frames: frames.into_iter().collect() } }
+    /// The pixels, to hand to the graphics card; they aren't kept.
+    pub fn take_pixels(&mut self) -> Vec<u8> { std::mem::take(&mut self.rgba) }
     /// Whether a frame has something to see at a point inside it.
     pub fn solid(&self, f: &Frame, p: glam::Vec2) -> bool {
         let at = |k: usize, d: f32| ((f.uv[k] + (f.uv[k + 2] - f.uv[k]) * d) * self.size as f32) as usize;
-        self.rgba.get((at(1, p.y / f.h) * self.size + at(0, p.x / f.w)) * 4 + 3).is_some_and(|&a| a > 127)
+        let i = at(1, p.y / f.h) * self.size + at(0, p.x / f.w);
+        self.seen.get(i / 8).is_some_and(|m| m & 1 << (i % 8) != 0)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn what_can_be_seen_is_known_without_the_pixels() {
+        let b = Bitmap { x: 0, y: 0, w: 2, h: 1, rgba: vec![0, 0, 0, 255, 0, 0, 0, 0] };
+        let mut a = Atlas::pack(&[("a".into(), 1, vec![b])], 16).unwrap();
+        assert_eq!(a.take_pixels().len(), 16 * 16 * 4);
+        let f = a.frames("a")[0];
+        assert!(a.solid(&f, glam::vec2(0.5, 0.5)) && !a.solid(&f, glam::vec2(1.5, 0.5)));
+    }
     #[test]
     fn sprite_columns_are_transposed() {
         let mut d = vec![0u8; 1024];

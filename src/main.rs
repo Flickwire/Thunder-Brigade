@@ -276,9 +276,11 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
     let value = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1));
     let read = |p: &str| src.read(p).map_err(|e| e.to_string());
     let sce = Scenario::parse(&read(&format!("{}.sce", sortie.mission))?)?;
-    let planet = Planet::parse(read(&format!("planets/{}.lcs", sce.terrain))?)?;
+    let mut planet = Planet::parse(read(&format!("planets/{}.lcs", sce.terrain))?)?;
     let models = Archive::parse(read("3dmodels.dat")?)?;
     let sky = Tables::default().decode(&read(&format!("planets/{}", sce.sky))?)?.ok_or("empty sky image")?;
+    // Only the map screen wants the picture, and it gets it once.
+    let picture = std::mem::take(&mut planet.picture);
     // Models are needed first: units take their solid shapes from them.
     let mut stock = Stock::default();
     for u in std::iter::once(&sce.player).chain(&sce.units) { stock.add(&models, &u.kind, u.team)?; }
@@ -286,8 +288,8 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
     let resume = sortie.resume.take();
     let sortie = &sortie;
     let standing = if sortie.kind == Kind::Single { Standing::default() } else { sortie.career.standing() };
-    let start = || { let mut w = World::new(Terrain::from_planet(&planet), sce.clone(), sortie.difficulty, standing.clone()); w.shape(|kind, team| stock.shape(kind, team)); w };
-    let mut world = match resume { Some(r) => { let mut w = *r.world; w.resume(Terrain::from_planet(&planet), sce.clone()); w.ease(sortie.difficulty); w } None => start() };
+    let start = |stock: &Stock| { let mut w = World::new(Terrain::from_planet(&planet), sce.clone(), sortie.difficulty, standing.clone()); w.shape(|kind, team| stock.shape(kind, team)); w };
+    let mut world = match resume { Some(r) => { let mut w = *r.world; w.resume(Terrain::from_planet(&planet), sce.clone()); w.ease(sortie.difficulty); w } None => start(&stock) };
     // The training mission is led by the lessons in the player's copy.
     let mut lesson = if sortie.mission == "training" { Some(Training::new(training::parse(&read("training.ini")?)?, &mut world)) } else { None };
     if let Some(l) = &mut lesson { for _ in 1..value("--lesson").and_then(|n| n.parse().ok()).unwrap_or(1) { l.next(&mut world, &mut vec![]); } }
@@ -298,7 +300,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
     let _ctx = sh.context()?;
     let wrapper = Archive::parse(read("wrapper.dat")?)?;
     let book = Book::parse(&wrapper)?;
-    let atlas = Atlas::load(&Archive::parse(read("sprites.dat")?)?, &wrapper, &models, sh.window.size_in_pixels().1.div_ceil(480) as usize)?;
+    let mut atlas = Atlas::load(&Archive::parse(read("sprites.dat")?)?, &wrapper, &models, sh.window.size_in_pixels().1.div_ceil(480) as usize)?;
     let mut clip = value("--clip").map(fs::File::create).transpose().map_err(|e| e.to_string())?;
     let mut clip_sound = value("--clip-sound").map(fs::File::create).transpose().map_err(|e| e.to_string())?;
     let mut r = Renderer::new(sh.gl())?;
@@ -306,10 +308,13 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
     let wat = sce.water.clone().unwrap_or(format!("{}.wat", sce.terrain)).to_ascii_lowercase();
     if let Ok(d) = src.read(&format!("planets/{wat}")) { let (w, h, px) = planet::water(&d)?; r.set_water(w, h, &px)?; }
     r.set_sky(&sky)?;
-    r.set_atlas(atlas.size, &atlas.rgba)?;
-    let mut map = map::Map::new(&r, &planet.picture, &sce)?;
+    r.set_atlas(atlas.size, &atlas.take_pixels())?;
+    let mut map = map::Map::new(&r, &picture, &sce)?;
     if let Some(z) = value("--map") { map.show(z.parse().unwrap_or(0), value("--point").and_then(|p| thunder_brigade::assets::scenario::coords(p))); }
     for (name, m) in &stock.0 { r.add_model(name, m)?; }
+    // All of this is on the graphics card, or read, and isn't looked at again.
+    for t in stock.0.values_mut().flat_map(|m| &mut m.textures) { t.rgba = vec![]; }
+    drop((picture, models, sky, wrapper));
     let fog = Vec3::from_array(sce.fog.map(|c| c as f32 / 255.0));
     let mut scene = Scene { fog, fade: ((sce.fade * CELL).min(2200.0), 2240.0), light: sce.lighting.clamp(0.0, 1.0), time: 0.0, beam: false, lamps: vec![] };
     let (mut looks, mut turning, mut effort) = (looks::Looks::default(), std::collections::HashMap::new(), 0.0f32);
@@ -354,7 +359,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
                 Deed::Leave | Deed::Next => return Ok(if world.outcome == Outcome::Won { End::Won(helm.score(&world), helm::prizes(&world)) } else { End::Left }),
                 Deed::Load(pilot, battle) => return Ok(End::Load(pilot, battle)),
                 Deed::Restart => {
-                    world = start();
+                    world = start(&stock);
                     looks.clear();
                     map.close();
                     eye = Eye { out: chase as u8 as f32, ..Default::default() };

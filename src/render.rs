@@ -165,23 +165,24 @@ impl Renderer {
         }
     }
 
-    fn texture(gl: &glow::Context, w: usize, h: usize, px: &[u8]) -> Result<glow::Texture, String> { unsafe {
+    /// `mips` are smaller copies, for what is seen from far off.
+    fn texture(gl: &glow::Context, w: usize, h: usize, px: &[u8], mips: bool) -> Result<glow::Texture, String> { unsafe {
         let t = gl.create_texture()?;
         gl.bind_texture(glow::TEXTURE_2D, Some(t));
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
         gl.tex_image_2d(glow::TEXTURE_2D, 0, if px.len() == w * h * 4 { glow::RGBA8 } else { glow::RGB8 } as i32, w as i32, h as i32, 0, if px.len() == w * h * 4 { glow::RGBA } else { glow::RGB }, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(px)));
-        gl.generate_mipmap(glow::TEXTURE_2D);
+        if mips { gl.generate_mipmap(glow::TEXTURE_2D); }
         for (k, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::REPEAT), (glow::TEXTURE_WRAP_T, glow::REPEAT)] { gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32); }
         Ok(t)
     } }
 
-    pub fn set_sky(&mut self, i: &Image) -> Result<(), String> { self.sky_tex = Some(Self::texture(&self.gl, i.w, i.h, &i.rgb())?); Ok(()) }
+    pub fn set_sky(&mut self, i: &Image) -> Result<(), String> { self.sky_tex = Some(Self::texture(&self.gl, i.w, i.h, &i.rgb(), true)?); Ok(()) }
 
-    pub fn set_water(&mut self, w: usize, h: usize, rgb: &[u8]) -> Result<(), String> { self.water = Some(Self::texture(&self.gl, w, h, rgb)?); Ok(()) }
+    pub fn set_water(&mut self, w: usize, h: usize, rgb: &[u8]) -> Result<(), String> { self.water = Some(Self::texture(&self.gl, w, h, rgb, true)?); Ok(()) }
 
     pub fn set_atlas(&mut self, size: usize, rgba: &[u8]) -> Result<(), String> {
-        let t = Self::texture(&self.gl, size, size, rgba)?;
         // Neighbours in the atlas would bleed together in smaller mips.
+        let t = Self::texture(&self.gl, size, size, rgba, false)?;
         unsafe { self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32); }
         self.atlas = Some(t);
         Ok(())
@@ -195,7 +196,7 @@ impl Renderer {
             gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, w as i32, h as i32, glow::RGB, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(rgb)));
             return Ok(());
         }
-        self.atlas = Some(Self::texture(gl, w, h, rgb)?);
+        self.atlas = Some(Self::texture(gl, w, h, rgb, false)?);
         for (k, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] { gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32); }
         Ok(())
     } }
@@ -260,7 +261,7 @@ impl Renderer {
     pub fn add_model(&mut self, name: &str, m: &Model) -> Result<(), String> {
         let gl = &self.gl;
         let mut meshes = vec![];
-        let tex = m.textures.iter().map(|t| Self::texture(gl, t.w, t.h, &t.rgba)).collect::<Result<Vec<_>, _>>()?;
+        let tex = m.textures.iter().map(|t| Self::texture(gl, t.w, t.h, &t.rgba, true)).collect::<Result<Vec<_>, _>>()?;
         for (part, mesh) in m.parts.iter().enumerate().flat_map(|(i, p)| p.meshes.iter().map(move |m| (i, m))) {
             let v: Vec<f32> = mesh.tris.iter().flat_map(|v| [v.pos.x, v.pos.y, v.pos.z, v.normal.x, v.normal.y, v.normal.z, v.uv[0], v.uv[1]]).collect();
             unsafe {
