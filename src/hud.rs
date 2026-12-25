@@ -147,7 +147,7 @@ pub fn draw(a: &Atlas, v: &View) -> (Batch, Batch) {
     // Speed, status and energy.
     d.dx = wide - 640.0;
     let kmh = p.vel.length() * 3.6;
-    for (tag, value, full, x) in [("spd", kmh, p.top_speed * 3.6, 403.0), ("nrg", p.energy, p.battery, 577.0)] {
+    for (tag, value, full, x) in [("spd", kmh, p.top_speed() * 3.6, 403.0), ("nrg", p.energy, p.capacity(), 577.0)] {
         d.frame(&format!("{tag}_frame"), 0, Vec2::ZERO, ink);
         d.frame(&format!("{tag}_tag"), 0, Vec2::ZERO, ink);
         d.aligned("NumHudFont", x + 39.0, 389.0, 1.0, &format!("{value:.0}"), ink);
@@ -227,15 +227,12 @@ fn status(d: &mut Pen, p: &Unit) {
         if f > 0.99 { d.pane("touch_pads", frame); } else if f > 0.0 { d.frame("touch_pads", frame, Vec2::ZERO, worn(f)); }
     }
     // Pictures depend on how many of each piece there are.
-    let all = |g: Gear| p.parts.iter().filter(|x| x.gear == g).map(|x| x.left / x.full).collect::<Vec<_>>();
-    let (sensors, plants, engines, stealth) = (all(Gear::Sensor), all(Gear::Plant), all(Gear::Engine), all(Gear::Stealth));
+    let [plants, engines, sensors, stealth] = p.fitted.map(usize::from);
     let pick = |n: usize, one: usize, two: usize, three: usize| match n { 0 | 1 => one, 2 => two, _ => three };
-    let first = if stealth.is_empty() && sensors.len() < 2 { 30 } else { pick(sensors.len(), 27, 28, 28) };
-    for (list, first) in [(sensors, first), (plants.clone(), pick(plants.len(), 18, 19, 21)), (engines.clone(), pick(engines.len(), 24, 25, 25)), (stealth, 32)] {
-        for (i, f) in list.into_iter().enumerate() {
-            if f <= 0.0 { d.frame("touch_pads", first + i, Vec2::ZERO, vec4(0.70, 0.04, 0.02, 0.85)); }
-            else if f < 0.99 { d.frame("touch_pads", first + i, Vec2::ZERO, worn(1.0)); }
-            else { d.pane("touch_pads", first + i); }
+    let first = if stealth == 0 && sensors < 2 { 30 } else { pick(sensors, 27, 28, 28) };
+    for (i, first) in [pick(plants, 18, 19, 21), pick(engines, 24, 25, 25), first, 32].into_iter().enumerate() {
+        for k in 0..p.fitted[i] as usize {
+            if k < p.gear[i] as usize { d.pane("touch_pads", first + k); } else { d.frame("touch_pads", first + k, Vec2::ZERO, vec4(0.70, 0.04, 0.02, 0.85)); }
         }
     }
 }

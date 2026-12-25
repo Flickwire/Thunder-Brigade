@@ -2,7 +2,7 @@
 //! THUNDER_BRIGADE_GAME (installed folder) and THUNDER_BRIGADE_SETUP (ZOOM installer).
 use thunder_brigade::{
     assets::{audio, cach::Archive, image, inno, model::Model, planet::Planet, scenario::Scenario, source::Source},
-    input::Intent, sim::{Class, Event, Outcome, Standing, World, forward, right}, terrain::Terrain, training::{self, Training},
+    input::Intent, shape::Stock, sim::{Class, DT, Event, Outcome, Standing, World, forward, right}, terrain::Terrain, training::{self, Training},
 };
 use glam::{Vec2, vec2};
 use std::path::Path;
@@ -63,17 +63,20 @@ fn gauges_match_the_original_sprites() {
 /// Every mission's logic must be understood, and ten minutes must run cleanly.
 #[test]
 fn every_mission_runs() {
-    use thunder_brigade::{input::Intent, sim::{DT, Standing, World}, terrain::Terrain};
     let Some(s) = game() else { return };
     let list: Vec<String> = s.list().map(|f| f.0.to_string()).filter(|f| f.ends_with(".sce")).collect();
     let verbose = std::env::var_os("THUNDER_BRIGADE_VERBOSE").is_some();
+    let models = &Archive::parse(s.read("3dmodels.dat").unwrap()).unwrap();
     std::thread::scope(|t| for part in list.chunks(list.len().div_ceil(2)) { let s = &s; t.spawn(move || for f in part {
         let m = Scenario::parse(&s.read(f).unwrap()).unwrap();
         let p = Planet::parse(s.read(&format!("planets/{}.lcs", m.terrain)).unwrap()).unwrap();
+        let mut stock = Stock::default();
+        for u in std::iter::once(&m.player).chain(&m.units) { stock.add(models, &u.kind, u.team).unwrap(); }
         let mut w = World::new(Terrain::from_planet(&p), m, 2, Standing::default());
+        w.shape(|k, t| stock.shape(k, t));
         assert!(w.unsupported().is_empty(), "{f}: {:?}", w.unsupported());
         let (n, now) = (w.units.len(), std::time::Instant::now());
-        for p in &mut w.units[0].parts { (p.left, p.full) = (1e9, 1e9); }
+        w.units[0].armour = [1e9; 4];
         for _ in 0..(600.0 / DT) as usize { w.step(&Intent::default()); }
         assert!(w.units.iter().all(|u| u.pos.is_finite()), "{f}");
         if verbose { println!("{f}: {n} units, {} left, {} lost, won {} {:?} at {:.0}s, {:.1}s to run", w.units.len(), w.wrecks.len(), w.accomplished, w.outcome, w.time, now.elapsed().as_secs_f32()); }
@@ -139,7 +142,10 @@ fn training_can_be_finished() {
     let mission = Scenario::parse(&s.read("training.sce").unwrap()).unwrap();
     let planet = Planet::parse(s.read(&format!("planets/{}.lcs", mission.terrain)).unwrap()).unwrap();
     let steps = training::parse(&s.read("training.ini").unwrap()).unwrap();
+    let (models, mut stock) = (Archive::parse(s.read("3dmodels.dat").unwrap()).unwrap(), Stock::default());
+    for u in std::iter::once(&mission.player).chain(&mission.units) { stock.add(&models, &u.kind, u.team).unwrap(); }
     let mut w = World::new(Terrain::from_planet(&planet), mission, 2, Standing::default());
+    w.shape(|k, t| stock.shape(k, t));
     let mut t = Training::new(steps, &mut w);
     assert!(s.read("voiceover/ingameexercisecompleted.wav").is_ok());
     let rest = Intent::default();

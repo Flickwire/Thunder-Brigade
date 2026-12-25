@@ -209,14 +209,14 @@ mod tests {
 
     /// A tank with rail gun and missiles, two buildings and an enemy truck and tank.
     fn world() -> World {
-        let s = "#Map\nTerrain=\"a.dat\"\nSky=\"a.sky\"\n#Player\nCoords=0,0\nTank=UTB\nFederation=0\n#Federation 0\n#Installation Here\nCoords=0,60000\nDir=300\nType=UTurret\n#Federation 1\n#Installation There\nCoords=-30000,0\nDir=20\nType=MSensor\n#VehicleGroup Foe\nCoords=0,-30000\nTankType=MTS\nNumber=1\n#VehicleGroup Truck\nCoords=30000,-30000\nTankType=Jeep\nNumber=1\n";
+        let s = "#Map\nTerrain=\"a.dat\"\nSky=\"a.sky\"\n#Player\nCoords=0,0\nTank=UTB\nFederation=0\n#Federation 0\n#Installation Here\nCoords=0,60000\nDir=300\nType=UTurret\n#Federation 1\n#Installation There\nCoords=-30000,0\nDir=20\nType=MSensor\n#VehicleGroup Foe\nCoords=0,-30000\nTankType=MTB\nNumber=1\n#VehicleGroup Truck\nCoords=30000,-30000\nTankType=Jeep\nNumber=1\n";
         World::new(Terrain::flat(256), Scenario::parse(s.as_bytes()).unwrap(), 2, Standing::default())
     }
     fn start(script: &str) -> (World, Training) { let mut w = world(); let t = Training::new(parse(script.as_bytes()).unwrap(), &mut w); (w, t) }
     fn run(w: &mut World, t: &mut Training, secs: f32, i: Intent) -> Vec<Event> { (0..(secs / DT).round() as usize).flat_map(|_| { let mut ev = w.step(&i); t.tick(w, &i, &mut ev); ev }).collect() }
     fn done(e: &[Event]) -> usize { e.iter().filter(|e| matches!(e, Event::Message(m, v) if m == "Exercise completed!" && v == "IngameExerciseCompleted.wav")).count() }
     fn clicks(e: &[Event]) -> usize { e.iter().filter(|e| matches!(e, Event::Sound("WrapperMenuSelect", _))).count() }
-    const REST: Intent = Intent { drive: Vec2::ZERO, aim_rate: Vec2::ZERO, aim_delta: Vec2::ZERO, lift: 0.0, fire: false, precise: false, keys: false, weapon_step: 0, next_target: false };
+    const REST: Intent = Intent { drive: Vec2::ZERO, aim_rate: Vec2::ZERO, aim_delta: Vec2::ZERO, lift: 0.0, fire: false, precise: false, keys: false, weapon_step: 0, pick: None, next_target: false };
 
     #[test]
     fn reads_steps_options_and_text() {
@@ -235,17 +235,18 @@ mod tests {
         assert!(!r.movement && !r.map && !r.outside && !r.radar && !r.firing && r.free_ammo && r.enemies_still && r.turrets_off && !w.active_sensors);
         let busy = Intent { drive: vec2(0.0, 1.0), aim_rate: vec2(1.0, 0.0), fire: true, weapon_step: 1, next_target: true, ..REST };
         let (at, yaw) = (w.player().pos, w.player().yaw);
+        let gone = |w: &World| vec2(w.player().pos.x - at.x, w.player().pos.z - at.z).length();
         for _ in 0..2 {
             run(&mut w, &mut t, 1.0, busy);
-            assert!(w.player().pos.distance(at) < 0.1 && w.player().yaw == yaw && w.player().slot == 0 && w.shots.is_empty() && w.target.is_none());
+            assert!(gone(&w) < 0.1 && w.player().yaw == yaw && w.player().slot == 0 && w.shots.is_empty() && w.target.is_none());
             t.enter(&mut w, &mut vec![]);
         }
         run(&mut w, &mut t, 0.5, Intent { weapon_step: 0, ..busy });
-        assert!(w.player().pos.distance(at) > 1.0 && w.shots.is_empty() && w.target.is_none());
+        assert!(gone(&w) > 1.0 && w.shots.is_empty() && w.target.is_none());
         t.enter(&mut w, &mut vec![]);
-        w.units[0].yaw = 0.0;
-        run(&mut w, &mut t, 0.5, Intent { fire: true, ..REST });
-        assert!(!w.shots.is_empty() && w.target.is_some() && w.active_sensors && !w.rules.map);
+        w.units[0].yaw = std::f32::consts::PI; // towards the tank
+        let ev = run(&mut w, &mut t, 0.5, Intent { fire: true, ..REST });
+        assert!(ev.contains(&Event::Fired(RAIL)) && w.target.is_some() && w.active_sensors && !w.rules.map);
     }
 
     #[test]
@@ -283,16 +284,17 @@ mod tests {
         assert_eq!(done(&run(&mut w, &mut t, DT, step(1))), 0); // on missiles
         let mines = crate::sim::Gun { kind: crate::sim::MINE, ..w.player().guns[1] };
         w.units[0].guns.push(mines);
+        w.units[0].ammo[2] = 5;
         assert_eq!(done(&run(&mut w, &mut t, DT, step(1))), 0); // on mines
         assert_eq!(done(&run(&mut w, &mut t, DT, step(1))), 0); // back on the rail gun
         assert_eq!(done(&run(&mut w, &mut t, DT, step(1))), 0);
-        assert_eq!(done(&run(&mut w, &mut t, DT, step(-1))), 1);
+        assert_eq!(done(&run(&mut w, &mut t, DT, Intent { pick: Some(RAIL), ..REST })), 1);
     }
 
     #[test]
     fn a_tank_and_a_building_must_go_and_winning_is_off() {
         let (mut w, mut t) = start("#wait_some_enemies_destroyed, cpus_immobile=1\na\n#\nb");
-        let wreck = |w: &mut World, name: &str| { let u = w.units.iter_mut().find(|u| u.name == name).unwrap(); for p in &mut u.parts { p.left = 0.0; } };
+        let wreck = |w: &mut World, name: &str| { let u = w.units.iter().position(|u| u.name == name).unwrap(); w.units[u].dead = true; };
         for (name, want) in [("Truck", 0), ("There", 0), ("Foe", 1)] {
             wreck(&mut w, name);
             assert_eq!(done(&run(&mut w, &mut t, 1.0, REST)), want, "{name}");

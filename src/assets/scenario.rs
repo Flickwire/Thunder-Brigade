@@ -11,14 +11,31 @@ pub struct Unit {
     pub name: String, pub callsign: String, pub kind: String, pub team: u8, pub pos: Vec2, pub dir: f32,
     pub building: bool, pub target: bool, pub inactive: bool, pub destroyed: bool, pub decorative: bool, pub seen: bool,
     pub wingman: bool, pub skill: i32,
+    /// The building it starts inside.
+    pub base: Option<String>,
+    /// Its place in its group, which lines up to the east of the group's point.
+    pub rank: usize,
 }
 
 /// `Name(arg, arg)` as written in the file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Condition { pub call: String, pub args: Vec<String> }
 #[derive(Debug, Clone)]
-pub struct Trigger { pub name: String, /// Stays on once it has come on.
-    pub latched: bool, pub conditions: Vec<Condition> }
+pub struct Trigger { pub name: String, pub kind: Kind, pub conditions: Vec<Condition> }
+/// How a trigger behaves once its conditions have been met.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Stays on, and acts once.
+    Once,
+    /// Stays on, and acts each time it's looked at.
+    Always,
+    /// Follows its conditions, acting while they hold.
+    Follows,
+    /// Follows its conditions, acts once, and never comes on again.
+    FollowsOnce,
+    /// On only at the moment its conditions become true.
+    Edge,
+}
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Action { pub trigger: String, pub kind: String, pub param: String, pub voice: String }
 #[derive(Debug, Clone, Default)]
@@ -30,7 +47,7 @@ pub struct Plan { pub team: u8, pub trigger: String, pub plan: String, pub impor
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct Tendencies { pub idle: u32, pub patrol: u32, pub recon: u32, pub defend: u32, pub attack: u32, pub vehicles: u32, pub buildings: u32 }
 #[derive(Debug, Clone, Default)]
-pub struct Federation { pub tendencies: Tendencies, pub disclose_targets: bool, pub disclose_buildings: bool, pub disclose_vehicles: bool, pub regen_tanks: bool, pub regen_buildings: Option<f32> }
+pub struct Federation { pub tendencies: Tendencies, pub disclose_targets: bool, pub disclose_buildings: bool, pub disclose_vehicles: bool, pub regen_tanks: bool, pub regen_buildings: Option<f32>, pub ends: bool }
 
 #[derive(Debug, Clone, Default)]
 pub struct Scenario {
@@ -115,14 +132,12 @@ impl Scenario {
             let mut mine: Vec<Unit> = vec![];
             for (k, v) in w.pairs() {
                 if k == "Tank" {
-                    // Behind the leader, alternating sides.
                     let i = mine.len();
-                    let (side, back) = (if i % 2 == 0 { -1.0 } else { 1.0 }, (i / 2 + 1) as f32);
-                    let a = player.dir.to_radians();
-                    let (f, r) = (vec2(a.sin(), a.cos()), vec2(a.cos(), -a.sin()));
-                    mine.push(Unit { kind: v.into(), pos: player.pos + r * side * 2600.0 * back - f * 2200.0 * back, wingman: true, ..player.clone() });
+                    // In a line to the east, whichever way the player faces.
+                    let name = ["Alpha", "Beta", "Gamma", "Delta", "Omega"][i.min(4)];
+                    mine.push(Unit { kind: v.into(), callsign: name.into(), pos: player.pos + vec2(2000.0 * (i + 1) as f32, 0.0), dir: 0.0, wingman: true, ..player.clone() });
                 } else if let Some(u) = mine.last_mut() {
-                    match k { "Name" => u.callsign = v.into(), "AILevel" => u.skill = v.trim().parse().unwrap_or(0), "Location" => if let Some(l) = locations.iter().find(|l| l.0 == v) { u.pos = l.1 }, _ => {} }
+                    match k { "Name" => if !v.is_empty() { u.callsign = v.into() }, "AILevel" => u.skill = v.trim().parse().unwrap_or(0), "Location" => if let Some(l) = locations.iter().find(|l| l.0 == v) { u.pos = l.1 }, _ => {} }
                 }
             }
             units.extend(mine);
@@ -134,8 +149,9 @@ impl Scenario {
                 "Federation" => {
                     team = s.name.parse().unwrap_or(0).min(2);
                     let f = &mut federations[team as usize];
-                    (f.disclose_targets, f.disclose_buildings, f.disclose_vehicles) = (yes(s, "DiscloseTargets"), yes(s, "DiscloseInstallations"), yes(s, "DiscloseVehicles"));
+                    (f.disclose_targets, f.disclose_buildings, f.disclose_vehicles) = (num(s, "DiscloseTargets") != Some(0.0), yes(s, "DiscloseInstallations"), yes(s, "DiscloseVehicles"));
                     f.regen_tanks = yes(s, "RegenerateTanks");
+                    f.ends = yes(s, "EndIfDefeated");
                     f.regen_buildings = num(s, "InstallationRegenTime").filter(|t| *t >= 0.0);
                 }
                 "TOC" => {
@@ -150,13 +166,12 @@ impl Scenario {
                 "Installation" => if let (Some(pos), Some(kind)) = (place(s), s.get("Type")) {
                     units.push(Unit { name: s.name.clone(), kind: kind.into(), team, pos, dir: num(s, "Dir").unwrap_or(0.0), building: true, target: yes(s, "Target"), inactive: yes(s, "Inactive"), destroyed: yes(s, "Destroyed"), decorative: yes(s, "Decorative"), seen: yes(s, "Seen"), ..Default::default() });
                 },
-                "VehicleGroup" => if let Some(pos) = place(s) {
+                // A group may start inside a base instead of at a point.
+                "VehicleGroup" => if let Some((pos, base)) = place(s).map(|p| (p, None)).or_else(|| s.get("Base").map(|b| (Vec2::ZERO, Some(b.to_string())))) {
                     let mut kind = None;
                     let mut n = 0;
                     let mut add = |kind: &str, count: usize| for _ in 0..count.min(64) {
-                        // A loose grid around the group's point.
-                        let off = vec2((n % 4) as f32 - 1.5, (n / 4) as f32) * 2400.0 * (n > 0) as u8 as f32;
-                        units.push(Unit { name: s.name.clone(), kind: kind.into(), team, pos: pos + off, dir: num(s, "Dir").unwrap_or(0.0), target: yes(s, "Target"), inactive: yes(s, "Inactive"), skill: num(s, "AILevel").unwrap_or(0.0) as i32, ..Default::default() });
+                        units.push(Unit { name: s.name.clone(), kind: kind.into(), team, pos, base: base.clone(), rank: n, dir: 0.0, target: yes(s, "Target"), inactive: yes(s, "Inactive"), skill: num(s, "AILevel").unwrap_or(0.0) as i32, ..Default::default() });
                         n += 1;
                     };
                     for (k, v) in s.pairs() {
@@ -207,7 +222,7 @@ impl Scenario {
             alert: { let c = list("PrimaryMsgColor"); (c.len() >= 3).then(|| { let c = &c[c.len() - 3..]; [c[0], c[1], c[2]].map(|v| v.min(255) as u8) }) },
             lighting: num(map, "Lighting").unwrap_or(100.0) / 100.0,
             tracks: list("CDTracks"),
-            triggers: of("Trigger").map(|s| Trigger { name: s.name.clone(), latched: s.get("Type").is_none_or(|t| t == "Disposable"), conditions: s.calls() }).collect(),
+            triggers: of("Trigger").map(|s| Trigger { name: s.name.clone(), kind: match s.get("Type").unwrap_or("Disposable") { "Permanent" => Kind::Always, "Dynamic" => Kind::Follows, "DynamicDisposable" => Kind::FollowsOnce, "DynamicRamp" => Kind::Edge, _ => Kind::Once }, conditions: s.calls() }).collect(),
             plans: of("Plan").map(|s| (s.name.clone(), s.calls())).collect(),
             paths: of("Path").map(|s| (s.name.clone(), s.lines.iter().filter_map(|l| coords(l)).collect())).collect(),
             normal_score: num(p, "NormalScore").unwrap_or(100.0).max(1.0),
@@ -234,7 +249,7 @@ mod tests {
         assert_eq!(kinds, [("UTH", 0, false), ("MTurret", 1, true), ("MTB", 1, false), ("MTB", 1, false), ("Jeep", 1, false)]);
         assert_eq!((s.units[0].callsign.as_str(), s.units[0].wingman, s.units[1].target, s.units[1].inactive), ("A", true, true, true));
         assert_eq!(s.triggers[0].conditions.iter().map(|c| c.call.as_str()).collect::<Vec<_>>(), ["NotIntact", "Or", "IsPassed"]);
-        assert!(!s.triggers[0].latched);
+        assert_eq!(s.triggers[0].kind, Kind::Follows);
         assert_eq!(s.actions, [Action { trigger: "Won".into(), kind: "Win".into(), param: "".into(), voice: "w.wav".into() }]);
         assert_eq!(s.briefing.iter().map(|p| (p.text.as_str(), p.voice.as_str(), p.location.as_str())).collect::<Vec<_>>(), [("One page", "a.wav", "Start"), ("Two", "b.wav", "")]);
         assert_eq!((s.orders[0].plan.as_str(), s.orders[0].team, s.orders[0].group.as_deref()), ("Go", 1, Some("Foe1")));
