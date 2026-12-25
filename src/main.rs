@@ -24,7 +24,7 @@ mod steam;
 
 use glam::{Mat4, Vec3, vec2, vec3};
 use thunder_brigade::{
-    assets::{cach::Archive, cd, inno, jpeg::Tables, page::Book, planet::{self, Planet}, scenario::{Bonus, Scenario}, source::Source, survey, ui::Atlas},
+    assets::{cach::Archive, cd, inno, jpeg::Tables, page::Book, planet::{self, Planet}, scenario::{Bonus, Scenario}, source::{Later, Source}, survey, ui::Atlas},
     input::{Intent, PadState, read_pad, steam_handle},
     shape::{AXES, Stock, placed, sections},
     sim::{PLASMA, Class, Command, DT, Event, Outcome, MISSILE, RAIL, Score, Standing, World, forward, right},
@@ -227,14 +227,15 @@ impl Shell {
     }
 }
 
-fn track(src: &Source, n: u32) -> Option<Vec<u8>> { ["ogg", "wav"].iter().find_map(|e| src.read(&format!("music/track{n:02}.{e}")).ok()) }
+fn track(src: &Source, n: u32) -> Option<Later> { ["ogg", "wav"].iter().find_map(|e| src.later(&format!("music/track{n:02}.{e}")).ok()) }
 
 fn play(args: &[String]) -> Res<()> {
     let flag = |f: &str| args.iter().any(|a| a == f);
     let value = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1));
     let src = open_copy()?;
     let read = |p: &str| src.read(p).map_err(|e| e.to_string());
-    let sound = Audio::load(&Archive::parse(read("sound.dat")?)?);
+    let mut sound = Audio::load(&Archive::parse(read("sound.dat")?)?);
+    sound.wait = value("--clip-sound").is_some();
     let mut options = Options::load();
     if flag("--window") { options.fullscreen = false; }
     sound.levels(&options);
@@ -473,11 +474,11 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
                     }
                     Event::Notice(t) => { secondary = (t.clone(), 4.0); continue }
                     // The mission's own words come just before this, if it has any.
-                    Event::Accomplished => { if helm.why.is_empty() { primary = ("Mission completed!".into(), 5.0); sound.say(read("voiceover/IngameMissionCompleted.wav").ok()); } (0.3, 0.3, 250) }
+                    Event::Accomplished => { if helm.why.is_empty() { primary = ("Mission completed!".into(), 5.0); sound.say(src.later("voiceover/IngameMissionCompleted.wav").ok()); } (0.3, 0.3, 250) }
                     Event::Hurt(d, jolt) => { shake = shake.max(*jolt); ((0.3 + d / 60.0).min(1.0), 0.4, 180) }
                     Event::Alert(t) => { alerts.push((t.clone(), 5.0)); if alerts.len() > 3 { alerts.remove(0); } continue }
                     Event::Killed(_) => (0.4, 0.0, 200),
-                    Event::Message(m, voice) => { if !m.is_empty() { primary = (tidy(m), 7.0); helm.why = tidy(m); } if !voice.is_empty() { sound.say(read(&format!("voiceover/{voice}")).ok()); } continue }
+                    Event::Message(m, voice) => { if !m.is_empty() { primary = (tidy(m), 7.0); helm.why = tidy(m); } if !voice.is_empty() { sound.say(src.later(&format!("voiceover/{voice}")).ok()); } continue }
                     Event::Selected(n) => { secondary = (format!("{n} selected"), 2.5); sound.play("WrapperWeaponSel2", 0.5); (0.0, 0.12, 30) }
                     Event::Ended(_) => (0.8, 0.8, 500),
                 };

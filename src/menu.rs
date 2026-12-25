@@ -499,7 +499,7 @@ impl Reader {
             self.queue.retain(|v| !v.is_empty());
             if !on { self.queue.clear(); }
         }
-        if !self.queue.is_empty() && Instant::now() >= self.wait && !sound.talking() { let v = self.queue.remove(0); sound.say(src.read(&format!("voiceover/{v}")).ok()); }
+        if !self.queue.is_empty() && Instant::now() >= self.wait && !sound.talking() { let v = self.queue.remove(0); sound.say(src.later(&format!("voiceover/{v}")).ok()); }
     }
 }
 

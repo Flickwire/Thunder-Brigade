@@ -1,5 +1,6 @@
 //! Mixes effects, speech and music in software, so it can also be recorded.
 use glam::Vec3;
+use thunder_brigade::assets::source::Later;
 use thunder_brigade::{assets::{audio::{self, Sound}, cach::Archive}, sim::{forward, right}};
 use crate::options::Options;
 use lewton::inside_ogg::OggStreamReader;
@@ -15,8 +16,11 @@ fn ratio(db: f32) -> f32 { 10f32.powf(db / 20.0) }
 struct Music { ogg: Option<OggStreamReader<Cursor<Vec<u8>>>>, data: Vec<u8>, buf: Sound, at: f64 }
 
 /// `levels` are for effects, music and speech, from 0 to 1.
-pub struct Mixer { voices: Vec<Voice>, speech: Option<Voice>, engine: Option<Voice>, hums: Vec<(u64, Voice)>, music: Option<Music>, film: Option<Voice>, pub paused: bool, levels: [f32; 3] }
-impl Default for Mixer { fn default() -> Self { Mixer { voices: vec![], speech: None, engine: None, hums: vec![], music: None, film: None, paused: false, levels: [1.0; 3] } } }
+pub struct Mixer { voices: Vec<Voice>, speech: Option<Voice>, engine: Option<Voice>, hums: Vec<(u64, Voice)>, music: Option<Music>, film: Option<Voice>, pub paused: bool, levels: [f32; 3],
+    /// How many times speech and music were asked for, so that only the newest is
+    /// used, and whether speech is still being read.
+    asked: [u32; 2], coming: bool }
+impl Default for Mixer { fn default() -> Self { Mixer { voices: vec![], speech: None, engine: None, hums: vec![], music: None, film: None, paused: false, levels: [1.0; 3], asked: [0; 2], coming: false } } }
 
 impl Voice {
     fn new(sound: Arc<Sound>, gain: [f32; 2]) -> Self { Voice { speed: sound.rate as f64 / RATE as f64, sound, at: 0.0, gain } }
@@ -90,12 +94,14 @@ impl Mixer {
 }
 
 /// The game's side: looks sounds up and places them around the listener.
-pub struct Audio { pub mixer: Arc<Mutex<Mixer>>, sounds: HashMap<String, Arc<Sound>> }
+pub struct Audio { pub mixer: Arc<Mutex<Mixer>>, sounds: HashMap<String, Arc<Sound>>,
+    /// Waits for files to be read, for recordings that must come out the same.
+    pub wait: bool }
 
 impl Audio {
     pub fn load(a: &Archive) -> Self {
         let sounds = a.names.keys().filter_map(|n| Some((n.clone(), Arc::new(audio::effect(a.named(n).ok()?).ok()?)))).collect();
-        Audio { mixer: Arc::default(), sounds }
+        Audio { mixer: Arc::default(), sounds, wait: false }
     }
     fn with(&self, f: impl FnOnce(&mut Mixer)) { if let Ok(mut m) = self.mixer.lock() { f(&mut m) } }
     /// A sound without a place, such as the player's own guns.
@@ -135,11 +141,32 @@ impl Audio {
         });
     }
     /// Speaks, instead of whatever was being said; `None` only stops that.
-    pub fn say(&self, wav: Option<Vec<u8>>) { let v = wav.and_then(|w| audio::wav(&w).ok()).map(|s| Voice::new(Arc::new(s), [1.0; 2])); self.with(|m| m.speech = v); }
-    pub fn talking(&self) -> bool { self.mixer.lock().is_ok_and(|m| m.speech.is_some()) }
+    /// Says something, once it has been read; or stops talking.
+    pub fn say(&self, wav: Option<Later>) {
+        self.with(|m| m.coming = wav.is_some());
+        self.fetch(0, wav, |w| Some(Voice::new(Arc::new(audio::wav(&w).ok()?), [1.0; 2])), |m, v| { m.coming = false; std::mem::replace(&mut m.speech, v) });
+    }
+    pub fn talking(&self) -> bool { self.mixer.lock().is_ok_and(|m| m.coming || m.speech.is_some()) }
     /// Volumes as the player set them. Half way sounds half as loud.
     pub fn levels(&self, o: &Options) { let v = [o.effects, o.music, o.voice].map(|v| (v as f32 / 100.0).powi(2)); self.with(|m| m.levels = v); }
-    pub fn music(&self, ogg: Option<Vec<u8>>) { let t = ogg.and_then(Music::new); self.with(|m| m.music = t); }
+    pub fn music(&self, ogg: Option<Later>) { self.fetch(1, ogg, Music::new, |m, t| std::mem::replace(&mut m.music, t)); }
+    /// Reads and unpacks a file away from the game, which would miss frames waiting
+    /// for the disk. It's then put in place, if nothing newer was asked for.
+    fn fetch<T: Send + 'static>(&self, kind: usize, file: Option<Later>, unpack: fn(Vec<u8>) -> Option<T>, put: fn(&mut Mixer, Option<T>) -> Option<T>) {
+        let mut mine = 0;
+        self.with(|m| { m.asked[kind] += 1; mine = m.asked[kind]; });
+        let mixer = self.mixer.clone();
+        let place = move |new: Option<T>| {
+            // What it replaces is let go of after the mixer, which can't wait long.
+            let _old = mixer.lock().ok().map(|mut m| if m.asked[kind] == mine { put(&mut m, new) } else { new });
+        };
+        let Some(f) = file else { return place(None) };
+        let work = move || place(f.read().ok().and_then(unpack));
+        match std::thread::Builder::new().name("sound file".into()).spawn(work) {
+            Ok(t) => if self.wait { let _ = t.join(); },
+            Err(e) => { eprintln!("{e}"); self.with(|m| m.coming = false); }
+        }
+    }
     /// The player's own engine, by the kind of tank and how hard it works, from 0
     /// to 1. `None` stops it.
     pub fn engine(&self, on: Option<(&str, f32)>) {
@@ -222,7 +249,7 @@ mod tests {
     #[test]
     fn films_play_alone_and_tell_the_time() {
         let sound = || Sound { rate: RATE / 2, channels: 1, samples: vec![16384; 101], ..Default::default() };
-        let a = Audio { mixer: Arc::default(), sounds: HashMap::new() };
+        let a = Audio { mixer: Arc::default(), sounds: HashMap::new(), wait: false };
         a.with(|m| { m.speech = Some(Voice::new(Arc::new(sound()), [1.0; 2])); m.paused = true; });
         a.film(Some(sound()));
         let mut out = [0.0; 200];
@@ -231,5 +258,32 @@ mod tests {
         assert!((a.film_time() - 100.0 / RATE as f32).abs() < 1e-6);
         for _ in 0..2 { a.with(|m| m.mix(&mut out)); }
         assert!(out.iter().all(|v| *v == 0.0) && a.film_time() == 0.0);
+    }
+    #[test]
+    fn files_are_read_meanwhile_and_the_newest_wins() {
+        let dir = std::env::temp_dir().join(format!("thunder-brigade-speech-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // One sample a second, so that the rate tells them apart.
+        let wav = |rate: u32| { let mut d = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec(); d.extend(rate.to_le_bytes()); d.extend((rate * 2).to_le_bytes()); d.extend(b"\x02\0\x10\0data"); d.extend(2000u32.to_le_bytes()); d.extend([0; 2000]); d };
+        for r in [8000, 11025] { std::fs::write(dir.join(format!("{r}.wav")), wav(r)).unwrap(); }
+        let src = thunder_brigade::assets::source::Source::open(&dir).unwrap();
+        let a = Audio { mixer: Arc::default(), sounds: HashMap::new(), wait: false };
+        let said = || a.mixer.lock().unwrap().speech.as_ref().map(|v| v.sound.rate);
+        let settle = || for _ in 0..500 { if !a.mixer.lock().unwrap().coming { break; } std::thread::sleep(std::time::Duration::from_millis(2)); };
+        for _ in 0..50 {
+            a.say(src.later("8000.wav").ok());
+            assert!(a.talking());
+            a.say(src.later("11025.wav").ok());
+            settle();
+            assert_eq!(said(), Some(11025));
+        }
+        // Silence can't be undone by something that was still being read.
+        a.say(src.later("8000.wav").ok());
+        a.say(None);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(said().is_none() && !a.talking());
+        a.say(src.later("missing.wav").ok());
+        assert!(!a.talking());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

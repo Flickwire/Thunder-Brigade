@@ -10,6 +10,7 @@ use std::{
 const MAX_FILE: u64 = 256 << 20;
 const MAX_ENTRIES: usize = 100_000;
 
+#[derive(Clone)]
 enum Loc { Path(PathBuf), Extent { lba: u64 } }
 struct Entry { size: u64, loc: Loc }
 
@@ -18,6 +19,29 @@ pub struct Source {
     entries: BTreeMap<String, Entry>,
     /// (bytes per raw sector, offset of the 2048 data bytes in it)
     sector: (u64, u64),
+}
+
+/// A file of the copy to be read later, perhaps on another thread.
+pub struct Later { root: PathBuf, sector: (u64, u64), size: u64, loc: Loc }
+impl Later {
+    pub fn read(&self) -> io::Result<Vec<u8>> {
+        match &self.loc {
+            Loc::Path(_) if self.size > MAX_FILE => Err(bad("file too large")),
+            Loc::Path(p) => fs::read(p),
+            Loc::Extent { lba } => read_extent(&mut File::open(&self.root)?, self.sector, *lba, self.size),
+        }
+    }
+}
+
+fn read_extent(f: &mut File, (raw, off): (u64, u64), lba: u64, size: u64) -> io::Result<Vec<u8>> {
+    if size > MAX_FILE { return Err(bad("file too large")); }
+    if (lba + size.div_ceil(2048)) * raw > f.metadata()?.len() + raw { return Err(bad("file runs past end of image")); }
+    let mut out = vec![0; size as usize];
+    for (i, chunk) in out.chunks_mut(2048).enumerate() {
+        if i == 0 || raw != 2048 { f.seek(SeekFrom::Start((lba + i as u64) * raw + off))?; }
+        f.read_exact(chunk)?;
+    }
+    Ok(out)
 }
 
 fn bad(m: impl Into<String>) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, m.into()) }
@@ -62,14 +86,14 @@ impl Source {
             })
             .ok_or_else(|| bad("not a folder or an ISO 9660 disc image"))?;
         let mut s = Self { root: root.into(), entries: BTreeMap::new(), sector };
-        let pvd = s.read_extent(&mut f, 16, 2048)?;
+        let pvd = read_extent(&mut f, s.sector, 16, 2048)?;
         let le = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as u64;
         let mut stack = vec![(String::new(), le(&pvd, 158), le(&pvd, 166))];
         let mut seen = HashSet::new();
         while let Some((dir, lba, size)) = stack.pop() {
             if !seen.insert(lba) { continue; } // a crafted image can loop
             if size > 16 << 20 { return Err(bad("oversized directory in image")); }
-            let data = s.read_extent(&mut f, lba, size)?;
+            let data = read_extent(&mut f, s.sector, lba, size)?;
             let mut o = 0;
             while o < data.len() {
                 let len = data[o] as usize;
@@ -93,18 +117,6 @@ impl Source {
         Ok(s)
     }
 
-    fn read_extent(&self, f: &mut File, lba: u64, size: u64) -> io::Result<Vec<u8>> {
-        if size > MAX_FILE { return Err(bad("file too large")); }
-        let (raw, off) = self.sector;
-        if (lba + size.div_ceil(2048)) * raw > f.metadata()?.len() + raw { return Err(bad("file runs past end of image")); }
-        let mut out = vec![0; size as usize];
-        for (i, chunk) in out.chunks_mut(2048).enumerate() {
-            if i == 0 || raw != 2048 { f.seek(SeekFrom::Start((lba + i as u64) * raw + off))?; }
-            f.read_exact(chunk)?;
-        }
-        Ok(out)
-    }
-
     /// Where the game itself is, which can be a folder further in than the one given.
     pub fn game_folder(&self) -> Option<PathBuf> {
         self.entries.iter().filter(|(k, _)| k.rsplit('/').next() == Some("3dmodels.dat")).min_by_key(|(k, _)| k.len())
@@ -113,13 +125,11 @@ impl Source {
 
     pub fn list(&self) -> impl Iterator<Item = (&str, u64)> { self.entries.iter().map(|(k, e)| (k.as_str(), e.size)) }
 
-    pub fn read(&self, path: &str) -> io::Result<Vec<u8>> {
+    pub fn read(&self, path: &str) -> io::Result<Vec<u8>> { self.later(path)?.read() }
+    /// Finds a file, but leaves reading it for when it's wanted.
+    pub fn later(&self, path: &str) -> io::Result<Later> {
         let e = self.entries.get(&key(path)).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{path} is not in your copy")))?;
-        match &e.loc {
-            Loc::Path(_) if e.size > MAX_FILE => Err(bad("file too large")),
-            Loc::Path(p) => fs::read(p),
-            Loc::Extent { lba } => self.read_extent(&mut File::open(&self.root)?, *lba, e.size),
-        }
+        Ok(Later { root: self.root.clone(), sector: self.sector, size: e.size, loc: e.loc.clone() })
     }
 }
 
