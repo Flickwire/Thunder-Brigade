@@ -210,9 +210,15 @@ Visible part, as a fraction of the half-size (opacity above 1/4), and colours, m
 - It is worked out at the grid points (every 1024 units) and interpolated.
 - Strength over time for explosions: 1 - 1.5 * age / duration, so dark after two thirds of the picture.
 - Models get it too (0x40ba50): each light within R adds a lamp with strength 0.5 * strength * distance / R (yes, growing with distance), from the direction of the light.
+  Distance and direction are 3D from the light to the model's origin, one value for the whole model. Shadows are left out. The sun and at most 3 lamps count.
 
-Side finding, light on models (0x40ba50, 0x40b930, 0x402a80), a = A / 63, n = normal, k = direction in which the light travels:
-brightness = 0.4 a + 0.39 a * (1 - n.k) for the sun, at most 1. Sun travels along (-0.577, -0.577, -0.577), that is, it stands north-east at 35 degrees height.
+Light on models (0x40ba50, 0x40b930, 0x402a80, 0x402260), a = A / 63, n = normal, k = direction in which the light travels:
+brightness = 0.4 a + 0.39 a * (1 - n.k) for the sun, plus strength * (1 - n.k) for each lamp, at most 1. Sun travels along (-0.577, -0.577, -0.577) in the
+axes of section 0, that is, it stands north-east at 35 degrees height.
+
+- n is the face's normal as stored in 3dmodels.dat (first u16 of the face / 2 is its index among the vectors); it points out of the face. k is turned into each
+  part's own space with the matrix that places the part.
+- Checked in screenshots: the same side of a depot seen at the four compass headings is dim when it faces south or west, and full when it faces north or east.
 
 ## 7. Shadows and headlights (0x434480)
 
