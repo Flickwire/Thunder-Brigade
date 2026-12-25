@@ -172,7 +172,7 @@ fn play(args: &[String]) -> Res<()> {
     let mut career = Career::load()?;
     let mut at = Start::Main;
     sh.shot = value("--shot").cloned();
-    if let Some(m) = value("--brief") { let (s, pages) = menu::briefing(&src, m)?; at = Start::Debrief { title: menu::short(m), art: s.backdrop, pages }; } else if flag("--campaign") { at = Start::List(true); }
+    if let Some(m) = value("--brief") { at = Start::Brief(m.clone(), value("--page").and_then(|n| n.parse().ok()).unwrap_or(0)); } else if flag("--campaign") { at = Start::List(true); }
     loop {
         let Choice::Play { mission, kind, difficulty } = menu::run(&mut sh, &src, &wrapper, &sound, &mut career, at)? else { return Ok(()) };
         let standing = if matches!(kind, Kind::Campaign(_)) { career.standing() } else { Standing::default() };
