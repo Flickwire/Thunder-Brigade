@@ -13,7 +13,7 @@ jobs:
     outputs:
       made: ${{ steps.site.outputs.made }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y flatpak ostree
       - id: site
         env:
@@ -24,7 +24,7 @@ jobs:
           packaging/flatpak/updates.sh site thunder-brigade-linux-x86_64.flatpak site
           if [ -d site ]; then echo made=yes >> "$GITHUB_OUTPUT"; fi
       - if: steps.site.outputs.made
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: site
   publish:
@@ -39,4 +39,4 @@ jobs:
       url: ${{ steps.pages.outputs.page_url }}
     steps:
       - id: pages
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
