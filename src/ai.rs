@@ -1073,7 +1073,7 @@ impl World {
                 }
             },
             (State::Move, _) => if let Duty::Go(to) = p.duty {
-                if p.to != to { p.route.clear(); }
+                if p.to != to { p.route.clear(); p.there = false; }
                 if start || lost(p) { self.go(me, p, to, 96.0); }
                 c = self.steer(me, p, t);
                 if p.there { p.duty = Duty::Wait; p.fresh = true; arrived = true; }
@@ -1282,11 +1282,22 @@ mod tests {
         for _ in 0..150 {
             run(&mut w, 1.0);
             let s = w.ai.groups[g].stance;
-            if order.last() != Some(&s) { order.push(s); }
+            if order.last() != Some(&s) {
+                if s == Stance::Wait && order.len() == 1 { assert!(flat(w.leader(g).unwrap().pos).distance(vec2(468.75, -937.5)) < 200.0); }
+                order.push(s);
+            }
             if w.accomplished { break; }
         }
         assert_eq!(order, [Stance::Fly, Stance::Wait, Stance::Land, Stance::Wait]);
         assert!(w.accomplished && w.parked.len() == 2 && w.units.len() == 2);
+    }
+    #[test]
+    fn tanks_leave_a_base_only_when_sent_for() {
+        let plan = |g: &str, p: &str| format!("Trigger=Default\nPlan={p}\nImportance=10\nFixedGroup={g}\n");
+        let mut w = world(&side(0, &(plan("A", "Go") + &plan("B", "Rest")), "#Installation D\nCoords=0,60000\nType=UDepot\n#VehicleGroup A\nBase=D\nTankType=UTB\nNumber=2\n#VehicleGroup B\nBase=D\nTankType=UTB\nNumber=1\n#Plan Go\nFlyTo(Far)\n#Plan Rest\nWait()\n#Location Far\n0,200000\n"));
+        w.shape(|k, _| Shape { doors: if k == "UDepot" { vec![(1, 0, Vec3::ZERO, vec3(0.0, 0.0, -20.0))] } else { vec![] }, ..Default::default() });
+        run(&mut w, 25.0);
+        assert!(w.units.iter().filter(|u| u.name == "A").count() == 2 && w.parked.len() == 1 && w.parked[0].name == "B");
     }
     #[test]
     fn a_waiting_group_does_not_fight_back() {
