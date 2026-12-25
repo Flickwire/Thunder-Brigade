@@ -3,3 +3,4 @@ pub mod assets;
 pub mod input;
 pub mod sim;
 pub mod terrain;
+pub mod training;

@@ -1,6 +1,10 @@
 //! Checks against a real copy. Skipped unless these point at one:
 //! THUNDER_BRIGADE_GAME (installed folder) and THUNDER_BRIGADE_SETUP (ZOOM installer).
-use thunder_brigade::assets::{audio, cach::Archive, image, inno, model::Model, planet::Planet, scenario::Scenario, source::Source};
+use thunder_brigade::{
+    assets::{audio, cach::Archive, image, inno, model::Model, planet::Planet, scenario::Scenario, source::Source},
+    input::Intent, sim::{Class, Event, Outcome, Standing, World, forward, right}, terrain::Terrain, training::{self, Training},
+};
+use glam::{Vec2, vec2};
 use std::path::Path;
 
 fn game() -> Option<Source> { std::env::var_os("THUNDER_BRIGADE_GAME").map(|p| Source::open(Path::new(&p)).unwrap()) }
@@ -126,4 +130,78 @@ fn ground_matches_the_unpacked_maps() {
     }
     println!("{checked} tiles match; {near} heights a step off");
     assert!(near * 50 < checked * 4096);
+}
+
+/// Flies the whole training mission the way its lessons ask.
+#[test]
+fn training_can_be_finished() {
+    let Some(s) = game() else { return };
+    let mission = Scenario::parse(&s.read("training.sce").unwrap()).unwrap();
+    let planet = Planet::parse(s.read(&format!("planets/{}.lcs", mission.terrain)).unwrap()).unwrap();
+    let steps = training::parse(&s.read("training.ini").unwrap()).unwrap();
+    let mut w = World::new(Terrain::from_planet(&planet), mission, 2, Standing::default());
+    let mut t = Training::new(steps, &mut w);
+    assert!(s.read("voiceover/ingameexercisecompleted.wav").is_ok());
+    let rest = Intent::default();
+    // Holds an input until an exercise is done, and gives the seconds it took.
+    fn until(w: &mut World, t: &mut Training, limit: f32, mut fly: impl FnMut(&World) -> Intent) -> f32 {
+        let from = w.time;
+        while w.time - from < limit {
+            let i = fly(w);
+            let mut ev = w.step(&i);
+            t.tick(w, &i, &mut ev);
+            if ev.iter().any(|e| matches!(e, Event::Message(m, _) if m == "Exercise completed!")) { return w.time - from; }
+        }
+        panic!("not done after {limit} seconds, with {:?} destroyed", w.wrecks.iter().map(|u| &u.name).collect::<Vec<_>>());
+    }
+    fn head(w: &World, to: glam::Vec3, near: f32) -> Intent {
+        let p = w.player();
+        let d = to - p.centre();
+        let turn = d.dot(right(p.yaw)).atan2(d.dot(forward(p.yaw, 0.0)));
+        let nose = (d.y / d.length()).asin() - p.aim();
+        // Rises until no hill is in the way of a shot.
+        let blocked = (1..20).any(|k| { let q = p.centre() + d * (k as f32 / 20.0); q.y < w.terrain.height(q.x, q.z) + 2.0 });
+        Intent { drive: vec2(0.0, if turn.abs() > 0.5 { 0.0 } else if d.length() > near { 1.0 } else { -p.vel.length() / 40.0 }).clamp_length_max(1.0), aim_rate: vec2(turn * 3.0, nose * 3.0).clamp(-Vec2::ONE, Vec2::ONE), lift: blocked as i32 as f32, fire: !blocked && turn.abs() < 0.03 && nose.abs() < 0.03 && d.length() < near * 1.3, ..Default::default() }
+    }
+    // Two pages to read, with everything locked.
+    for _ in 0..2 {
+        let at = w.player().pos;
+        for _ in 0..240 { let i = Intent { drive: Vec2::Y, fire: true, ..rest }; w.step(&i); t.tick(&mut w, &i, &mut vec![]); }
+        assert!(w.player().pos.distance(at) < 1.0 && w.shots.is_empty() && !w.rules.radar && !w.rules.map && !w.rules.outside);
+        t.enter(&mut w, &mut vec![]);
+    }
+    let goal = w.waypoint.unwrap();
+    assert_eq!(w.unit(w.rules.checkpoint.unwrap()).unwrap().kind, "UTurret");
+    println!("checkpoint: {:.0} s", until(&mut w, &mut t, 60.0, |w| { assert!(w.target.is_none()); head(w, goal, 100.0) }));
+    assert!(w.rules.radar && w.waypoint.is_none() && !w.active_sensors && w.shots.is_empty());
+    w.active_sensors = true;
+    until(&mut w, &mut t, 0.1, |_| rest);
+    // Two weapons, so one step on is missiles and another the rail gun again.
+    let mut n = 0;
+    until(&mut w, &mut t, 2.0, |_| { n += 1; Intent { weapon_step: (n % 60 == 0) as i32, ..rest } });
+    assert!(w.rules.firing && w.player().slot == 0);
+    let ammo = w.player().ammo;
+    for class in [Class::Vehicle, Class::Building] {
+        let foe = w.units.iter().filter(|u| u.team != 0 && u.class == class).min_by(|a, b| a.pos.distance(w.player().pos).total_cmp(&b.pos.distance(w.player().pos))).unwrap();
+        let (id, spot) = (foe.id, foe.centre());
+        let slot = (class == Class::Building) as i32;
+        let fight = |w: &World| Intent { weapon_step: slot - w.player().slot as i32, ..head(w, w.unit(id).map_or(spot, |u| u.centre()), 200.0) };
+        if class == Class::Building { println!("building: {:.0} s", until(&mut w, &mut t, 240.0, fight)); break; }
+        let from = w.time;
+        while w.unit(id).is_some() { let i = fight(&w); assert!(w.time - from < 240.0, "the tank is still there"); w.step(&i); t.tick(&mut w, &i, &mut vec![]); }
+        println!("tank: {:.0} s", w.time - from);
+    }
+    assert_eq!(w.player().ammo, ammo);
+    let time = until(&mut w, &mut t, 4.0, |_| Intent { drive: -Vec2::Y, ..rest });
+    assert!((time - 3.1).abs() < 0.02, "{time}");
+    let time = until(&mut w, &mut t, 5.0, |_| Intent { lift: 1.0, ..rest });
+    assert!((time - 4.1).abs() < 0.02, "{time}");
+    for _ in 0..2 { assert!(!w.rules.map); t.enter(&mut w, &mut vec![]); }
+    assert!(w.rules.map && !w.rules.outside);
+    for open in [false, true] { t.map(open); w.step(&rest); t.tick(&mut w, &rest, &mut vec![]); }
+    t.map(false);
+    until(&mut w, &mut t, 0.1, |_| rest);
+    assert!(!t.over && !w.accomplished);
+    t.enter(&mut w, &mut vec![]);
+    assert!(t.over && w.outcome == Outcome::Playing);
 }

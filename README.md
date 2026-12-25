@@ -75,7 +75,7 @@ against the original or tested widely.
 | Works | Missing or different |
 | --- | --- |
 | All 12 planets, tanks, buildings and wrecks | Water animation, moving parts, some multi-part buildings |
-| 30-mission campaign with ranks and medals, 8 single scenarios, instant action | Guided lessons in the training mission |
+| Guided training, 30-mission campaign with ranks and medals, 8 single scenarios, instant action | The map lesson, until there is a map |
 | Mission scripts, enemy plans, wingmen, all six weapons | Damage, handling and enemy skill are estimates, not the original's numbers |
 | Main menu, voiced briefings and debriefings, difficulty levels | Map view, mission editor, saving in mid-battle |
 | Original sound effects, speech and music | Films |

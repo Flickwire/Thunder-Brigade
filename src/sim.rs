@@ -401,8 +401,17 @@ struct Squad { team: u8, name: String, plan: Option<String>, step: usize, since:
 
 /// Limits used by the training mission.
 #[derive(Clone, Serialize, Deserialize)]
-pub struct Rules { pub movement: bool, pub firing: bool, pub enemies_still: bool, pub turrets_off: bool, pub free_ammo: bool }
-impl Default for Rules { fn default() -> Self { Self { movement: true, firing: true, enemies_still: false, turrets_off: false, free_ammo: false } } }
+pub struct Rules {
+    pub movement: bool, pub firing: bool, pub enemies_still: bool, pub turrets_off: bool, pub free_ammo: bool,
+    /// Whether the sensor display shows anything, and the map and the outside
+    /// view can be opened.
+    pub radar: bool, pub map: bool, pub outside: bool,
+    /// Whether clearing the field wins.
+    pub goals: bool,
+    /// A building that the sensor display shows even with `radar` off.
+    pub checkpoint: Option<u32>,
+}
+impl Default for Rules { fn default() -> Self { Self { movement: true, firing: true, enemies_still: false, turrets_off: false, free_ammo: false, radar: true, map: true, outside: true, goals: true, checkpoint: None } } }
 
 #[derive(Clone, Copy, Default, Debug, Serialize, Deserialize)]
 pub struct Tally { pub destroyed: (u32, u32), pub lost: (u32, u32), pub rating: f32 }
@@ -601,7 +610,7 @@ impl World {
         if self.boarding && !self.accomplished && self.units[1..].iter().any(|u| u.team == self.units[0].team && u.kind.ends_with("Spaceship") && u.pos.distance(self.units[0].pos) < 260.0) { self.accomplish(ev); }
         // Scenarios without a script are won by clearing the enemy's marked
         // targets, or all of its tanks if none are marked.
-        if !self.mission.actions.iter().any(|a| matches!(a.kind.as_str(), "Win" | "Retreat")) && self.outcome == Outcome::Playing {
+        if self.rules.goals && !self.mission.actions.iter().any(|a| matches!(a.kind.as_str(), "Win" | "Retreat")) && self.outcome == Outcome::Playing {
             let mine = self.units[0].team;
             let left = |ours: bool, want: &dyn Fn(&Unit) -> bool| self.units[1..].iter().chain(&self.reserve).any(|u| (u.team == mine) == ours && want(u));
             let had = |ours: bool, want: &dyn Fn(&Unit) -> bool| self.wrecks.iter().any(|u| (u.team == mine) == ours && want(u));
@@ -883,6 +892,7 @@ impl World {
 
     pub fn hostile(&self, u: &Unit) -> bool { u.team != self.units[0].team }
     fn pick_target(&self, cycle: bool) -> Option<u32> {
+        if !self.rules.radar { return None; }
         let p = self.player();
         let f = forward(p.yaw, p.aim());
         let mut v: Vec<(f32, u32)> = self.units[1..].iter().filter(|u| self.hostile(u) && self.visible.contains(&u.id) && u.pos.distance(p.pos) < REACH)
@@ -898,6 +908,8 @@ impl World {
         if self.outcome != Outcome::Playing { return ev; }
         self.time += DT;
         self.tick += 1;
+        let idle = Intent::default();
+        let intent = if self.rules.movement { intent } else { &idle };
 
         let p = &mut self.units[0];
         if intent.weapon_step != 0 && !p.guns.is_empty() { p.slot = (p.slot as i32 + intent.weapon_step).rem_euclid(p.guns.len() as i32) as usize; ev.extend(p.weapon().map(|w| Event::Selected(w.name))); }
@@ -909,7 +921,7 @@ impl World {
 
         for i in 0..self.units.len() {
             let (mut cmd, target, slot) = if i == 0 { (*intent, self.target, self.units[0].slot) } else { self.think(i) };
-            if i == 0 { if !self.rules.movement { (cmd.drive, cmd.aim_rate, cmd.aim_delta, cmd.lift) = (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO, 0.0); } if !self.rules.firing { cmd.fire = false; } } else { self.units[i].slot = slot; }
+            if i == 0 { cmd.fire &= self.rules.firing; } else { self.units[i].slot = slot; }
             self.units[i].drive(&cmd, &self.terrain);
             if cmd.fire && let Some(w) = self.fire(i, target, &mut ev) && i == 0 { ev.push(Event::Fired(w)); }
         }

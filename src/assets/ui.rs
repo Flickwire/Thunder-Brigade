@@ -61,7 +61,7 @@ impl Atlas {
         for name in sprites.names.keys().filter(|n| !matches!(n.as_str(), "Header Block" | "regen")) {
             all.push((name.clone(), sprite(sprites.named(name)?).map_err(|e| format!("{name}: {e}"))?));
         }
-        for name in ["SmallHudFont", "BigHudFont", "NumHudFont", "ChatFont"] { all.push((name.into(), font(wrapper.named(name)?)?)); }
+        for name in ["SmallHudFont", "BigHudFont", "NumHudFont", "ChatFont", "MediumFont"] { all.push((name.into(), font(wrapper.named(name)?)?)); }
         Self::build(all, s)
     }
 
