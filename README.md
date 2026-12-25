@@ -93,10 +93,10 @@ rules and numbers. It hasn't been played widely yet, so expect rough edges.
 | All 12 planets, tanks, buildings with working doors and turrets | |
 | 30-mission campaign with ranks and medals, 8 single scenarios, instant action | Multiplayer, scenario editor |
 | Mission scripts, enemy commanders, wingmen with orders, all six weapons | |
-| Menus, voiced briefings and debriefings, map view, saving in battle, guided training | |
+| Menus, voiced briefings and debriefings, map view, guided training | Saving in battle, and the original's options (coming next) |
 | Original sound effects, speech and music | |
 | Company logos, intro and ending films from the ZOOM edition | The original CD's films, which use a codec (Indeo) that isn't supported yet |
-| Controllers, rumble, mouse and keyboard, with the original's key layout or a modern one | Native Steam Input actions are [experimental](#steam-input-actions-experimental) |
+| Controllers, rumble, mouse and keyboard | Native Steam Input actions are [experimental](#steam-input-actions-experimental) |
 
 Made on purpose to be different: widescreen and high resolutions, smooth drawing at
 any frame rate, mouse aiming, controller support, and a zoom for precise aim.
