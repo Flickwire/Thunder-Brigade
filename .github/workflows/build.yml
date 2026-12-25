@@ -37,6 +37,40 @@ jobs:
           gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --title "Thunder Brigade $GITHUB_REF_NAME" --notes "$NOTES" || { sleep 5; gh release view "$GITHUB_REF_NAME"; }
           gh release upload "$GITHUB_REF_NAME" thunder-brigade-linux-x86_64.tar.gz --clobber
 
+  flatpak:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          manifest-path: packaging/flatpak/io.github.flickwire.ThunderBrigade.yml
+          bundle: thunder-brigade-linux-x86_64.flatpak
+          upload-artifact: false
+      - uses: actions/upload-artifact@v4
+        with:
+          name: thunder-brigade-flatpak-x86_64
+          path: thunder-brigade-linux-x86_64.flatpak
+
+  # Apart from the build, whose container has no `gh`.
+  flatpak-release:
+    needs: flatpak
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: thunder-brigade-flatpak-x86_64
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        # As in the Linux job.
+        run: |
+          gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --title "Thunder Brigade $GITHUB_REF_NAME" --notes "$NOTES" || { sleep 5; gh release view "$GITHUB_REF_NAME"; }
+          gh release upload "$GITHUB_REF_NAME" thunder-brigade-linux-x86_64.flatpak --clobber
+
   windows:
     runs-on: windows-latest
     defaults:
