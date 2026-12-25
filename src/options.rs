@@ -63,6 +63,8 @@ pub enum Act {
     Step(i32), Aim,
     /// Skipping a mission, first asked and then done.
     Skip, Skipped,
+    /// Goes on with a lesson.
+    Onward,
 }
 
 /// Keys of the original, and what differs with `Wasd`. Letters used for flying
@@ -89,6 +91,7 @@ impl Layout {
     pub fn act(self, k: Keycode, m: Mod) -> Option<Act> {
         if k == Keycode::X && m.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD) { return Some(Act::Exit); }
         if k == Keycode::F12 && m.intersects(Mod::LALTMOD | Mod::RALTMOD) { return Some(Act::Skip); }
+        if matches!(k, Keycode::Return | Keycode::KpEnter) { return Some(Act::Onward); }
         self.keys().find(|e| e.1 == k).map(|e| e.0)
     }
     /// The key's name, as the menu bar shows it.
@@ -126,7 +129,7 @@ pub const PAD: [(&str, &str); 15] = [
 ];
 /// The same for the keyboard, where it isn't as the original's own list has it.
 pub const WASD_HELP: [(&str, &str); 14] = [
-    ("Mouse or arrow keys", "Turn"), ("W", "Thrust forwards"), ("S", "Thrust backwards"), ("A / D", "Strafe"), ("Space / Ctrl", "Strafe up / down"), ("Left button", "Fire"), ("Right button", "Zoom"), ("Q / E", "Select weapon"), ("Tab", "Toggle Sensor Active/Passive"),
+    ("Arrow keys or mouse", "Turn"), ("W", "Thrust forwards"), ("S", "Thrust backwards"), ("A / D", "Strafe"), ("Space / Ctrl", "Strafe up / down"), ("Left button", "Fire"), ("Right button", "Zoom"), ("Q / E", "Select weapon"), ("Tab", "Toggle Sensor Active/Passive"),
     ("T", "Lock Target"), ("I", "Toggle View"), ("M", "Toggle Map"), ("", ""), ("Esc", "Menu"),
 ];
 

@@ -77,7 +77,8 @@ pub enum Choice { Play { mission: String, kind: Kind, difficulty: usize, resume:
 
 /// What to open the menus on. A scenario may come with a result for the list of
 /// the best ones.
-pub enum Start { Main, List(bool, Option<(f32, f32)>), Debrief { art: String, pages: Vec<Page>, awards: Vec<Bonus>, /// After the campaign's final mission.
+pub enum Start { Main, /// A mission's briefing, at one of its pages; for taking pictures.
+    Brief(String, usize), List(bool, Option<(f32, f32)>), Debrief { art: String, pages: Vec<Page>, awards: Vec<Bonus>, /// After the campaign's final mission.
     last: bool } }
 
 /// The game's pages, and what the player has open of them.
@@ -110,11 +111,11 @@ pub fn briefing(src: &Source, mission: &str) -> Result<(Scenario, Vec<Page>), St
 
 pub fn campaign(src: &Source) -> Vec<String> { src.read("campaign.ini").map(|d| String::from_utf8_lossy(&d).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).map(|l| format!("campaign scenarios/{}", l.to_ascii_lowercase())).collect()).unwrap_or_default() }
 
-/// Opens the briefing of a mission in the campaign.
-fn brief(src: &Source, missions: &[String], i: usize) -> Result<At, String> {
-    let (s, pages) = briefing(src, &missions[i])?;
+/// Opens a mission's briefing.
+fn brief(src: &Source, mission: &str, kind: Kind) -> Result<At, String> {
+    let (s, pages) = briefing(src, mission)?;
     let map = src.read(&format!("planets/{}.lcs", s.terrain)).ok().and_then(|p| map::Brief::new(&s, &pages, p));
-    Ok(At::Read(Box::new(Reader::new(Some(Brief { art: s.backdrop, pages, page: 0, next: Some((missions[i].clone(), Kind::Campaign(i))), awards: vec![], map })))))
+    Ok(At::Read(Box::new(Reader::new(Some(Brief { art: s.backdrop, pages, page: 0, next: Some((mission.into(), kind)), awards: vec![], map })))))
 }
 
 const INSTANT: &str = "single player scenarios/instant action";
@@ -132,6 +133,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
     let home = |pick: usize| At::Main { pick, dot: ROWS[pick], leave: None };
     let mut at = match start {
         Start::Main => home(0),
+        Start::Brief(mission, n) => { let mut b = brief(src, &mission, Kind::Single)?; if let At::Read(r) = &mut b && let Some(b) = &mut r.brief { b.page = n.min(b.pages.len() - 1); } b }
         Start::List(true, _) => At::Holo(Box::new(Holo::campaign(&desk))),
         Start::List(_, best) => At::Holo(Box::new(Holo::scenario(&desk, best))),
         Start::Debrief { art, pages, awards, .. } => At::Read(Box::new(Reader::new(Some(Brief { art, pages, page: 0, next: None, awards, map: None })))),
@@ -224,7 +226,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
                     None => {}
                     Some(Go::Main) => go = Some(home(if h.campaign { 2 } else { 3 })),
                     Some(Go::Decorations) => go = Some(At::Read(Box::new(Reader { open: book.find("Decorations").into_iter().collect(), ..Reader::new(None) }))),
-                    Some(Go::Brief(i)) => go = Some(brief(src, &missions, i)?),
+                    Some(Go::Brief(i)) => go = Some(brief(src, &missions[i], Kind::Campaign(i))?),
                     Some(Go::Play(m)) => play = Some((m, Kind::Single, None)),
                     Some(Go::Battle(c, r)) => play = Some((r.battle.mission.clone(), c.map_or(Kind::Single, Kind::Campaign), Some(r))),
                 }
@@ -243,7 +245,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
                             Some((m, k)) => play = Some((m, k, None)),
                             // A debriefing leads to the next mission.
                             None if last => return Ok(Choice::Ended),
-                            None if p.brief.is_some() && desk.career.done < missions.len() => go = Some(brief(src, &missions, desk.career.done)?),
+                            None if p.brief.is_some() && desk.career.done < missions.len() => go = Some(brief(src, &missions[desk.career.done], Kind::Campaign(desk.career.done))?),
                             None => go = Some(At::Holo(Box::new(Holo::campaign(&desk)))),
                         }
                     }
@@ -293,7 +295,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
         if let Some((mission, kind, resume)) = play {
             typing.stop(&sh.window);
             loading(sh, &mut r, wrapper)?;
-            let difficulty = match (&resume, kind) { (Some(r), _) => r.battle.difficulty, (_, Kind::Campaign(_)) => desk.career.level(), _ if mission == INSTANT => 0, _ => desk.options.difficulty };
+            let difficulty = match (&resume, kind) { (Some(r), _) => r.battle.difficulty, (_, Kind::Campaign(_)) => desk.career.level(), _ if mission == INSTANT => 0, _ if mission == "training" => 2, _ => desk.options.difficulty };
             return Ok(Choice::Play { mission, kind, difficulty, resume });
         }
         if let Some(n) = go { at = n; }

@@ -13,7 +13,10 @@ pub enum Deed {
     Restart, Leave,
     /// Ends the mission, or goes on after its report.
     Finish, Next,
-    View, Map, Sensors, Order(usize), Skip,
+    View, Map, Sensors,
+    /// Goes on with the lesson.
+    Onward,
+    Order(usize), Skip,
     /// A line for the player.
     Tell(&'static str),
     /// A save to go on with: a pilot, a battle or both.
@@ -48,6 +51,7 @@ impl<'a> Helm<'a> {
     /// The battle stands still while a window is open.
     pub fn paused(&self) -> bool { !self.front.windows.is_empty() || (self.halt && self.front.open()) }
     pub fn open(&self) -> bool { self.front.open() }
+    pub fn original(&self) -> bool { self.options.layout == Layout::Original }
     pub fn ask(&mut self, a: Act) { self.asks.push(Ask::Do(a)); }
     fn training(&self) -> bool { self.sortie.mission == "training" }
     fn campaign(&self) -> Option<usize> { if let Kind::Campaign(i) = self.sortie.kind { Some(i) } else { None } }
@@ -106,7 +110,7 @@ impl<'a> Helm<'a> {
                     if pressed(|p| p.camera) { self.ask(Act::View); }
                     if pressed(|p| p.sensors) { self.ask(Act::Sensors); }
                     if pressed(|p| p.restart) { self.ask(Act::Finish); }
-                    if let Some(i) = (0..4).find(|&i| now.dpad[i] && !was.dpad[i]) { self.ask(Act::Order(i)); }
+                    if let Some(i) = (0..4).find(|&i| now.dpad[i] && !was.dpad[i]) { self.ask(if self.training() && i == 1 { Act::Onward } else { Act::Order(i) }); }
                 }
                 self.hands.was = all;
             }
@@ -142,7 +146,7 @@ impl<'a> Helm<'a> {
     fn act(&mut self, a: Act, w: &World) -> Option<Deed> {
         let playing = w.outcome == Outcome::Playing;
         // Lessons can't be saved, repeated or finished.
-        if self.training() && matches!(a, Act::Save | Act::Load | Act::Restart | Act::Finish | Act::Summary | Act::Skip) { return None; }
+        if self.training() && matches!(a, Act::Save | Act::Load | Act::Restart | Act::Finish | Act::Summary | Act::Skip | Act::Order(_)) { return None; }
         match a {
             Act::Bar => self.front.toggle(),
             Act::Save | Act::Load => {
@@ -173,6 +177,7 @@ impl<'a> Helm<'a> {
             Act::Target => self.keys.next_target = true,
             Act::Skip => if playing && self.campaign().is_some() { self.front.show(Window::Note { text: "Skip mission?".into(), ok: Some(Act::Skipped), cross: true }); },
             Act::Map if playing => return Some(Deed::Map),
+            Act::Onward => return Some(Deed::Onward),
             Act::Exit => return Some(Deed::Leave),
             Act::Restart => return Some(Deed::Restart),
             Act::Skipped => return Some(Deed::Skip),

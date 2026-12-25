@@ -28,7 +28,8 @@ enum Over {
     Best { name: String, rating: f32, time: f32 },
 }
 
-pub struct Holo { pub campaign: bool, columns: Vec<Column>, over: Option<Over>, trouble: Option<String>, info: Vec<(String, String)>, print: String }
+pub struct Holo { pub campaign: bool, columns: Vec<Column>, over: Option<Over>, /// A message, and whether it was there before this frame's input.
+    trouble: Option<(String, bool)>, info: Vec<(String, String)>, print: String }
 
 /// What the screens work with.
 pub struct Desk<'a> { pub src: &'a Source, pub career: &'a mut Career, pub options: &'a mut Options, pub missions: &'a [String], pub singles: &'a [String], pub shelf: &'a Shelf, pub ratings: &'a mut Ratings }
@@ -70,7 +71,7 @@ impl Holo {
                 who = if others.is_empty() { SIDES[mine].into() } else { format!("{} vs {}", SIDES[mine], others.join(" & ")) };
                 mates = s.units.iter().filter(|u| u.wingman).count();
             }
-            let mates = match mates { 0 => "No wingmen".into(), 1 => "1 wingman".into(), n => format!("{n} wingmen") };
+            let mates = match mates { 0 => "No wingmen".into(), n @ 1 => format!("{n} wingman"), n => format!("{n} wingmen") };
             self.info = [short(&k.options.scenario), who, mates, format!("Difficulty: {}", DIFFICULTIES[k.options.difficulty])].map(|t| (t, String::new())).into();
             vec![("Play Scenario", s.is_some()), ("Load Scenario", true), ("Edit Scenario", false), ("Scenario Ratings", !k.ratings.of(&k.options.scenario, &self.print).is_empty()), ("Exit To Main Menu", true)]
         };
@@ -122,17 +123,19 @@ impl Holo {
         let nav = if busy { &none } else { nav };
         let mut go = None;
         let done = if self.over.is_some() { self.over(d, nav, hands, at, k, sound) } else { self.menu(d, nav, at, k, sound) };
-        match done { Ok(g) => go = g, Err(e) => { self.trouble = Some(e); } }
+        match done { Ok(g) => go = g, Err(e) => self.trouble = Some((e, false)), }
         if go.is_none() { self.refresh(k); }
         self.lines(d);
         go
     }
     /// Shows a message if there is one; true until it's put away.
     pub fn trouble(&mut self, d: &mut Pen, nav: &Nav, hands: &Hands) -> bool {
-        let Some(t) = &self.trouble else { return false };
+        let Some((t, seen)) = &mut self.trouble else { return false };
+        // What brought the message up mustn't also put it away.
+        let known = std::mem::replace(seen, true);
         let at = hands.at / d.s - vec2(d.dx, d.dy);
         let [r, _] = note(d, 640.0, "Error", t, at, hands.held, false);
-        if nav.ok || nav.back || (nav.click && inside(r, at)) { self.trouble = None; }
+        if known && (nav.ok || nav.back || (nav.click && inside(r, at))) { self.trouble = None; }
         true
     }
 

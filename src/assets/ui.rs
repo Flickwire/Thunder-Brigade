@@ -80,7 +80,7 @@ impl Atlas {
         for name in sprites.names.keys().filter(|n| n.as_str() != "Header Block") {
             all.push((name.clone(), sprite(sprites.named(name)?).map_err(|e| format!("{name}: {e}"))?));
         }
-        for name in ["SmallHudFont", "BigHudFont", "NumHudFont", "ChatFont", "SmallFont"] { all.push((name.into(), font(wrapper.named(name)?)?)); }
+        for name in ["SmallHudFont", "BigHudFont", "NumHudFont", "ChatFont", "SmallFont", "MediumFont"] { all.push((name.into(), font(wrapper.named(name)?)?)); }
         for name in ["MapBitmaps", "GameMapZoomIn", "GameMapZoomOut"] { all.push((name.into(), image::frames(wrapper.named(name)?).map_err(|e| format!("{name}: {e}"))?)); }
         // Buttons of the windows that open over a battle.
         for name in wrapper.names.keys().filter(|n| WINDOWS.contains(&n.as_str()) || (n.starts_with("Scenario") || n.ends_with("PageButton")) && n.ends_with("Button")) { all.push((name.clone(), image::frames(wrapper.named(name)?).map_err(|e| format!("{name}: {e}"))?)); }

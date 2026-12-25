@@ -62,7 +62,7 @@ pub fn after(w: &World, campaign: bool, r: &Score, x: &Extra) -> (&'static str, 
     }
     if r.wingmen.lost.1 > 0 { put(30, if won { format!("Wingmen\t\t\t\r{}\t\r{}\n", of(r.wingmen.lost), whole(r.wingmen.rating)) } else { format!("Wingmen\t\t\t\r{}\n", of(r.wingmen.lost)) }); }
     if r.difficulty != 0.0 { put(11, format!("Bonus for \"{}\" difficulty level ({}%)\r{}\n", DIFFICULTIES[w.difficulty], w.difficulty * 50, whole(r.difficulty))); }
-    if r.saving != 0.0 { put(12, if w.saves == 0 { format!("Bonus for not saving (50%)\r{}\n", whole(r.saving)) } else { format!("Bonus for saving once (25%)\r{}\n", whole(r.saving)) }); }
+    if r.saving != 0.0 { put(12, if w.saves == 0 { format!("Bonus for not saving ({}%)\r{}\n", 50, whole(r.saving)) } else { format!("Bonus for saving once ({}%)\r{}\n", 25, whole(r.saving)) }); }
     put(13, whole(r.total));
     if let Some(b) = x.best { put(14, format!("Current Top Rating\r{}\n", whole(b))); }
     if let Some(p) = x.pilot { put(15, whole(p.round())); }

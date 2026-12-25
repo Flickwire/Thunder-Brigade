@@ -148,11 +148,11 @@ mod tests {
     #[test]
     fn slots_keep_pilots_and_battles_apart() {
         let (s, w) = (shelf("slots"), world());
-        let pilot = Career { done: 4, ratings: vec![90.0; 4], ..Default::default() };
+        let pilot = { let mut c = Career::new("Ann"); (c.done, c.ratings) = (4, vec![90.0; 4]); c };
         s.save("one", Some(pilot.clone()), None).unwrap();
         s.save("Two: é/..", Some(pilot), Some((battle("a"), &w))).unwrap();
         s.save("ONE", None, Some((battle("b"), &w))).unwrap();
-        s.save("one", Some(Career { done: 5, ..Default::default() }), None).unwrap();
+        s.save("one", Some({ let mut c = Career::new("Bob"); c.done = 5; c }), None).unwrap();
         assert_eq!((s.list(|_| true).len(), s.list(|h| h.pilot.is_some()).len(), s.list(|h| h.battle.as_ref().is_some_and(|b| b.mission == "b")).len()), (3, 2, 1));
         let (p, r) = open(&s, "Two: é/..", "s").unwrap();
         let r = r.unwrap();
