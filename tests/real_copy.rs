@@ -122,7 +122,7 @@ fn original_disc_matches_the_installed_folder() {
     let out = std::env::temp_dir().join(format!("thunder-brigade-cd-{}", std::process::id()));
     let disc = Source::open(img.as_ref()).unwrap();
     assert!(cd::is_original(&disc));
-    let (files, tracks) = cd::unpack(&disc, &out, |_, _| ()).unwrap();
+    let (files, tracks) = cd::unpack(&disc, None, &out, |_, _| ()).unwrap();
     let got = Source::open(&out).unwrap();
     let differ: Vec<String> = got.list().filter(|f| !f.0.starts_with("music/")).filter(|f| have.read(f.0).unwrap() != got.read(f.0).unwrap()).map(|f| f.0.to_string()).collect();
     std::fs::remove_dir_all(&out).unwrap();

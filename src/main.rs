@@ -103,8 +103,9 @@ fn guard(f: impl FnOnce() -> Res<()>) -> Res<()> {
 
 fn import(p: Option<&String>) -> Res<()> {
     let mut p = os::full_path(p.ok_or("Give the installer, folder or disc image to import")?).map_err(|e| e.to_string())?;
-    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cue")) { p = cue(&p)?; }
-    if inno::is_installer(&p) || Source::open(&p).is_ok_and(|s| cd::is_original(&s)) { p = unpack(&p)?; }
+    let sheet = if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cue")) { Some(cd::Sheet::open(&p)?) } else { None };
+    if let Some(s) = &sheet { p = s.image.clone(); }
+    if inno::is_installer(&p) || Source::open(&p).is_ok_and(|s| cd::is_original(&s)) { p = unpack(&p, sheet.as_ref())?; }
     // The game's own program stands for the folder it's in.
     else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) { p.pop(); }
     let mut s = Source::open(&p).map_err(|e| e.to_string())?;
@@ -120,17 +121,9 @@ fn import(p: Option<&String>) -> Res<()> {
 
 pub fn data_dir() -> PathBuf { os::data() }
 
-/// The image that a cue sheet describes.
-fn cue(p: &std::path::Path) -> Res<PathBuf> {
-    let t = fs::read(p).map_err(|e| e.to_string())?;
-    let t = String::from_utf8_lossy(&t);
-    let name = t.lines().find_map(|l| l.trim().strip_prefix("FILE")?.split('"').nth(1)).ok_or("this cue sheet doesn't name an image")?;
-    Ok(p.with_file_name(std::path::Path::new(name).file_name().ok_or("this cue sheet doesn't name an image")?))
-}
-
 /// Unpacks an installer or CD into the user's data folder. The old copy is only
 /// replaced once the new one is complete.
-fn unpack(installer: &std::path::Path) -> Res<PathBuf> {
+fn unpack(installer: &std::path::Path, sheet: Option<&cd::Sheet>) -> Res<PathBuf> {
     let base = data_dir();
     let (new, done) = (base.join("game.part"), base.join("game"));
     let text = |e: std::io::Error| e.to_string();
@@ -139,12 +132,13 @@ fn unpack(installer: &std::path::Path) -> Res<PathBuf> {
     let mut shown = (String::new(), 0);
     let mut show = |what: &str, f: f32| { let n = (what.to_string(), (f * 100.0) as u32); if n != shown { eprint!("{}\r{what} {}%", if n.0 != shown.0 && !shown.0.is_empty() { "\n" } else { "" }, n.1); shown = n; } };
     let r = if inno::is_installer(installer) { inno::unpack(installer, &new, |f| show("Unpacking", f)).map(|_| None) }
-        else { Source::open(installer).map_err(text).and_then(|s| cd::unpack(&s, &new, &mut show).map(|n| Some((n.1, cd::films(&s, &new, "ffmpeg", &mut show))))) };
+        else { Source::open(installer).map_err(text).and_then(|s| cd::unpack(&s, sheet, &new, &mut show).map(|n| Some((n.1, cd::films(&s, &new, "ffmpeg", &mut show))))) };
     eprintln!();
     match r {
         Err(e) => { let _ = fs::remove_dir_all(&new); return Err(e); }
         Ok(Some((music, films))) => {
-            if music == 0 { println!("No music found: it's in the CD's audio tracks, so it needs a raw image (.bin or .img) of the whole disc."); }
+            if music == 0 && sheet.is_none() && cd::other_tracks(installer) { println!("No music found: it's in the other track files. To have it, import the .cue file."); }
+            else if music == 0 { println!("No music found: it's in the CD's audio tracks, so it needs a raw image (.bin or .img) of the whole disc."); }
             match films {
                 cd::Films::NoConverter => println!("Films left out: the CD's need converting. To have them, install FFmpeg and import again."),
                 cd::Films::Failed => println!("Some films were left out: FFmpeg couldn't convert them."),
