@@ -10,6 +10,8 @@ use std::collections::{HashMap, HashSet};
 // The computer pilots need to see all of the world, so they are part of it.
 #[path = "ai.rs"]
 mod ai;
+#[path = "blend.rs"]
+mod blend;
 
 pub const DT: f32 = 1.0 / 120.0;
 /// Steps in one of the original's ticks.
@@ -599,6 +601,8 @@ pub struct World {
     seed: u32,
     /// For the next unit made: above every ID there has been.
     next_id: u32,
+    #[serde(skip)]
+    before: Option<blend::Before>,
 }
 
 /// An empty battle, without ground or mission: what a save is read over.
@@ -609,7 +613,7 @@ impl Default for World {
             target: None, target_locked: false, waypoint: None, outcome: Outcome::Playing, accomplished: false, boarding: false, fallen: None, time: 0.0, difficulty: 2, saves: 0,
             active_sensors: true, command: Command::FireAtWill, orders: HashMap::new(), rules: Default::default(), standing: Default::default(),
             sight: HashMap::new(), shown: HashMap::new(), visible: HashSet::new(), known: HashSet::new(), tracked: false, seen: HashSet::new(), lights: HashMap::new(), ai: Default::default(), finished: HashSet::new(),
-            totals: [[0; 4]; 2], wingmen: 0, fastest: 0.0, tick: 0, fired: 0, seed: 0x2F6E_2B1, next_id: 0,
+            totals: [[0; 4]; 2], wingmen: 0, fastest: 0.0, tick: 0, fired: 0, seed: 0x2F6E_2B1, next_id: 0, before: None,
         }
     }
 }
@@ -1112,6 +1116,7 @@ impl World {
     }
 
     pub fn step(&mut self, intent: &Intent) -> Vec<Event> {
+        self.note();
         let mut ev = vec![];
         self.blasts.retain_mut(|b| { b.age += DT; b.age < b.kind.time() });
         if self.outcome != Outcome::Playing { return ev; }

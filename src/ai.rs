@@ -109,9 +109,6 @@ struct Task {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Danger { known: Vec<(u32, Vec3)>, at: BTreeMap<u32, u32>, edition: u32,
-    /// What each bunker added, to take away when it's gone.
-    #[serde(skip)]
-    shares: BTreeMap<u32, Vec<(u32, u32)>>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -119,6 +116,10 @@ struct Danger { known: Vec<(u32, Vec3)>, at: BTreeMap<u32, u32>, edition: u32,
 pub struct Ai { groups: Vec<Group>, pilots: BTreeMap<u32, Pilot>, tasks: [Vec<Task>; 3], made: u32, danger: [Danger; 3],
     /// Buildings each side believes to stand, rightly or not.
     stands: [BTreeSet<u32>; 3],
+    /// What each bunker can see, from where, as a share of the danger. The ground
+    /// stays as it is, so this can always be worked out again.
+    #[serde(skip)]
+    shares: BTreeMap<u32, (Vec3, Vec<(u32, u32)>)>,
 }
 
 struct Contact { id: u32, weight: f32, cells: f32, clear: bool, building: bool }
@@ -907,18 +908,26 @@ impl World {
         if known == self.ai.danger[team as usize].known { return; }
         let mut d = std::mem::take(&mut self.ai.danger[team as usize]);
         for b in d.known.iter().filter(|b| !known.contains(b)) {
-            // The ground stays as it is, so a loaded battle can work it out again.
-            for (c, bad) in d.shares.remove(&b.0).unwrap_or_else(|| self.threat(b.1)) {
+            self.overlook(b.0, b.1);
+            for &(c, bad) in &self.ai.shares[&b.0].1 {
                 if let Some(v) = d.at.get_mut(&c) { *v -= bad; if *v == 0 { d.at.remove(&c); } }
             }
         }
         for b in known.iter().filter(|b| !d.known.contains(b)) {
-            let share = self.threat(b.1);
-            for &(c, bad) in &share { *d.at.entry(c).or_default() += bad; }
-            d.shares.insert(b.0, share);
+            self.overlook(b.0, b.1);
+            for &(c, bad) in &self.ai.shares[&b.0].1 { *d.at.entry(c).or_default() += bad; }
         }
         (d.known, d.edition) = (known, d.edition + 1);
         self.ai.danger[team as usize] = d;
+    }
+    fn overlook(&mut self, id: u32, from: Vec3) {
+        if self.ai.shares.get(&id).is_none_or(|s| s.0 != from) { let share = self.threat(from); self.ai.shares.insert(id, (from, share)); }
+    }
+    /// Looks around from every bunker. It takes a while, so it's best done while
+    /// loading; otherwise the first step does it.
+    pub fn scout(&mut self) {
+        let all: Vec<(u32, Vec3)> = self.units.iter().filter(|u| u.class == Class::Turret).map(|u| (u.id, u.centre())).collect();
+        for (id, from) in all { self.overlook(id, from); }
     }
     /// What one bunker can see: less with distance, to under a third at its reach.
     fn threat(&self, from: Vec3) -> Vec<(u32, u32)> {
@@ -1686,8 +1695,8 @@ mod tests {
         assert_eq!(w.ai.danger[0].known.len(), 2);
         // Also after loading, when the shares aren't known.
         for loaded in [false, true] {
-            let mut d = w.ai.danger[0].clone();
-            if loaded { d.shares.clear(); }
+            let d = w.ai.danger[0].clone();
+            if loaded { w.ai.shares.clear(); }
             w.ai.danger[1] = std::mem::replace(&mut w.ai.danger[0], d);
             let i = first(&w, "G");
             let gone = w.units.remove(i);

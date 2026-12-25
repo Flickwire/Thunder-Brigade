@@ -334,6 +334,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
     let standing = if sortie.kind == Kind::Single { Standing::default() } else { sortie.career.standing() };
     let start = |stock: &Stock| { let mut w = World::new(Terrain::from_planet(&planet), sce.clone(), sortie.difficulty, standing.clone()); w.shape(|kind, team| stock.shape(kind, team)); w };
     let mut world = match resume { Some(r) => { let mut w = *r.world; w.resume(Terrain::from_planet(&planet), sce.clone()); w.ease(sortie.difficulty); w } None => start(&stock) };
+    world.scout();
     // The training mission is led by the lessons in the player's copy.
     let mut lesson = if sortie.mission == "training" { Some(Training::new(training::parse(&read("training.ini")?)?, &mut world)) } else { None };
     if let Some(l) = &mut lesson { for _ in 1..value("--lesson").and_then(|n| n.parse().ok()).unwrap_or(1) { l.next(&mut world, &mut vec![]); } }
@@ -403,6 +404,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
                 Deed::Load(pilot, battle) => return Ok(End::Load(pilot, battle)),
                 Deed::Restart => {
                     world = start(&stock);
+                    world.scout();
                     looks.clear();
                     map.close();
                     eye = Eye { out: chase as u8 as f32, ..Default::default() };
@@ -501,6 +503,8 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
         if helm.wind_up(&world, dt) { sound.music(track(src, if world.outcome == Outcome::Won { 4 } else { 5 })); }
 
         let size = sh.window.size_in_pixels();
+        // Shown between the last two steps, by the time left over.
+        let real = world.blend(if offline { 1.0 } else { acc / DT });
         eye.step(&world, chase, if paused { 0.0 } else { dt });
         let cam = eye.camera(&world, size, shake, intent.precise && world.rules.movement);
         let mut items = vec![];
@@ -553,6 +557,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
         } else {
             r.draw(size, &cam, &scene, Some(&world.terrain), &items, &Layers { fx: &fx, glass: &glass, hud: &screen })?;
         }
+        world.unblend(real);
         if let Some(t) = &mut timer { t.drawn(&r.gl); t.lap(Part::Draw); t.shift(Part::Draw, Part::Ground, r.made.1); }
         frame += 1;
         if let Some(c) = &mut clip {
