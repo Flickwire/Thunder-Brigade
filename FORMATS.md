@@ -1,6 +1,7 @@
 # File formats
 
-Worked out from the data files alone. Little-endian unless noted.
+Worked out from the data files alone, except where it says otherwise.
+Little-endian unless noted.
 
 ## Archives (`CACH`)
 
@@ -88,6 +89,29 @@ Speech in `Voiceover` is WAV: PCM or Microsoft ADPCM.
 36-byte header with u32 width and height, position (12, 16), depth and frame count
 (24). From offset 37, 16 bytes a frame: u32 width, height, size, offset. A frame is
 raw BGRA or BGR, a JPEG, or a Photoshop file whose alpha is inverted.
+
+## Films (`Movies/*.avi`)
+
+AVI files, 512×384 at 15 pictures a second. Sound chunks (`01wb`) are PCM in
+`Imagic` and IMA ADPCM in the rest, in blocks of 2048 bytes.
+
+| Edition | Picture codec |
+| --- | --- |
+| ZOOM | Cinepak (`cvid`) |
+| Original CD | Indeo 3 (`IV32`) for `Imagic`, Indeo 5 (`IV50`) for the rest |
+
+- An empty picture chunk repeats the last picture.
+- ZOOM's intro has 44 fewer pictures than the CD's, all missing from the end, so
+  its sound runs on for three seconds over black.
+- **Cinepak**, big-endian: u8 flags, u24 size, u16 width, height, strip count. Each
+  strip: u16 type, size, top, left, bottom, right, then chunks of u16 type, u16
+  size. Types 0x20 to 0x27 fill the two books of 2×2 blocks, and 0x30 to 0x32 pick
+  from them for each 4×4 block. Unless flag 1 is set, a strip starts with the
+  books of the strip before it.
+
+From studying the original program: it opens with `Imagic`, `Bluemoon` and `Intro`,
+unless `DisableIntro` is set. Skipping the first goes straight to the intro.
+`Outro` follows the last campaign mission's debriefing, whatever the setting.
 
 ## Original CD
 

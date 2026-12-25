@@ -1,3 +1,4 @@
+mod films;
 mod hud;
 mod menu;
 mod mixer;
@@ -21,7 +22,7 @@ const HELP: &str = "thunder-brigade: a native engine that plays from your own co
   thunder-brigade import <file or folder>         set up your copy: the ZOOM installer, an
                                              image of the original CD, or an installed folder
   thunder-brigade missions                        list the missions in it
-  thunder-brigade [--window]                      open the main menu
+  thunder-brigade [--window] [--no-films]         open the main menu
   thunder-brigade play <mission> [--window]       go straight to a mission
                   [--difficulty 0-4]         0 easiest, 2 normal, 4 hardest
   thunder-brigade survey                          show which files are understood
@@ -49,7 +50,7 @@ fn main() {
         Some("survey") => open_copy().map(|s| print!("{}", survey::report(&survey::run(&s)))),
         Some("play") => play(&args[1..]),
         None => play(&[]),
-        Some(a) if a == "--window" => play(&args),
+        Some("--window" | "--no-films") => play(&args),
         _ => { println!("{HELP}"); Ok(()) }
     };
     if let Err(e) = r { eprintln!("{e}"); std::process::exit(1); }
@@ -230,9 +231,15 @@ fn play(args: &[String]) -> Res<()> {
     let mut career = Career::load()?;
     let mut at = Start::Main;
     sh.shot = value("--shot").cloned();
-    if let Some(m) = value("--brief") { let (s, pages) = menu::briefing(&src, m)?; at = Start::Debrief { title: menu::short(m), art: s.backdrop, pages }; } else if flag("--campaign") { at = Start::List(true); }
+    if let Some(m) = value("--brief") { let (s, pages) = menu::briefing(&src, m)?; at = Start::Debrief { title: menu::short(m), art: s.backdrop, pages, last: false }; } else if flag("--campaign") { at = Start::List(true); }
+    let films = !flag("--no-films") && sh.shot.is_none();
+    if films && matches!(at, Start::Main) && !films::no_opening(&src) && !films::play(&mut sh, &src, &sound, &films::OPENING)? { return Ok(()); }
     loop {
-        let Choice::Play { mission, kind, difficulty } = menu::run(&mut sh, &src, &wrapper, &sound, &mut career, at)? else { return Ok(()) };
+        let (mission, kind, difficulty) = match menu::run(&mut sh, &src, &wrapper, &sound, &mut career, at)? {
+            Choice::Play { mission, kind, difficulty } => (mission, kind, difficulty),
+            Choice::Ended => { if films && !films::play(&mut sh, &src, &sound, &films::ENDING)? { return Ok(()); } at = Start::List(true); continue }
+            Choice::Quit => return Ok(()),
+        };
         let standing = if matches!(kind, Kind::Campaign(_)) { career.standing() } else { Standing::default() };
         let end = battle(&mut sh, &src, &sound, &mission, difficulty, standing, &[])?;
         at = match (end, kind) {
@@ -243,7 +250,7 @@ fn play(args: &[String]) -> Res<()> {
                 let s = Scenario::parse(&read(&format!("{mission}.sce"))?)?;
                 let mut pages = s.debriefing;
                 pages.extend(awards.into_iter().filter(|a| !a.2.is_empty()).map(|a| Page { text: a.2, ..Default::default() }));
-                if pages.is_empty() { Start::List(true) } else { Start::Debrief { title: menu::short(&mission), art: s.end_backdrop, pages } }
+                if pages.is_empty() { Start::List(true) } else { Start::Debrief { title: menu::short(&mission), art: s.end_backdrop, pages, last: i + 1 == menu::campaign(&src).len() } }
             }
             (_, Kind::Campaign(_)) => Start::List(true),
             (_, Kind::Single) if mission.starts_with("single") && !mission.ends_with("instant action") => Start::List(false),

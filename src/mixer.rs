@@ -12,7 +12,7 @@ struct Voice { sound: Arc<Sound>, at: f64, speed: f64, gain: [f32; 2] }
 struct Music { ogg: Option<OggStreamReader<Cursor<Vec<u8>>>>, data: Vec<u8>, buf: Sound, at: f64 }
 
 #[derive(Default)]
-pub struct Mixer { voices: Vec<Voice>, speech: Option<Voice>, engine: Option<Voice>, music: Option<Music>, pub paused: bool }
+pub struct Mixer { voices: Vec<Voice>, speech: Option<Voice>, engine: Option<Voice>, music: Option<Music>, film: Option<Voice>, pub paused: bool }
 
 impl Voice {
     fn new(sound: Arc<Sound>, gain: [f32; 2]) -> Self { Voice { speed: sound.rate as f64 / RATE as f64, sound, at: 0.0, gain } }
@@ -71,6 +71,7 @@ impl Mixer {
     /// Fills interleaved stereo.
     pub fn mix(&mut self, out: &mut [f32]) {
         out.fill(0.0);
+        if self.film.as_mut().is_some_and(|v| !v.add(out, 0.6, false)) { self.film = None; }
         // Music steps back while someone is talking.
         let level = if self.speech.is_some() { 0.22 } else { 0.42 };
         if self.music.as_mut().is_some_and(|m| !m.add(out, level)) { self.music = None; }
@@ -114,6 +115,10 @@ impl Audio {
             Some(e) => { let base = s.rate as f64 / RATE as f64; m.engine.get_or_insert_with(|| Voice::new(s.clone(), [1.0; 2])).speed = base * (0.8 + 0.6 * e as f64); }
         });
     }
+    /// Silences everything else, and plays a film's sound if it has any.
+    pub fn film(&self, s: Option<Sound>) { self.with(|m| *m = Mixer { film: s.map(|s| Voice::new(Arc::new(s), [1.0; 2])), ..Default::default() }); }
+    /// How far into the film's sound we are, in seconds; 0 once it's over.
+    pub fn film_time(&self) -> f32 { self.mixer.lock().ok().and_then(|m| m.film.as_ref().map(|v| (v.at / v.sound.rate as f64) as f32)).unwrap_or(0.0) }
     pub fn pause(&self, on: bool) { self.with(|m| m.paused = on); }
 }
 
@@ -137,5 +142,18 @@ mod tests {
         m.mix(&mut out);
         assert!((out[0] - 0.3).abs() < 1e-5 && (out[1] - 0.15).abs() < 1e-5);
         assert!(out[20..].iter().all(|v| *v == 0.0) && m.voices.is_empty());
+    }
+    #[test]
+    fn films_play_alone_and_tell_the_time() {
+        let sound = || Sound { rate: RATE / 2, channels: 1, samples: vec![16384; 101], ..Default::default() };
+        let a = Audio { mixer: Arc::default(), sounds: HashMap::new() };
+        a.with(|m| { m.speech = Some(Voice::new(Arc::new(sound()), [1.0; 2])); m.paused = true; });
+        a.film(Some(sound()));
+        let mut out = [0.0; 200];
+        a.with(|m| m.mix(&mut out));
+        assert!(out.iter().all(|v| (v - 0.3).abs() < 1e-5));
+        assert!((a.film_time() - 100.0 / RATE as f32).abs() < 1e-6);
+        for _ in 0..2 { a.with(|m| m.mix(&mut out)); }
+        assert!(out.iter().all(|v| *v == 0.0) && a.film_time() == 0.0);
     }
 }
