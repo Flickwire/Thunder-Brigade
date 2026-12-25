@@ -54,6 +54,8 @@ impl Music {
     }
     fn add(&mut self, out: &mut [f32], level: f32) -> bool {
         let step = self.buf.rate as f64 / RATE as f64;
+        // Starting over has to bring some sound, or it would go on for ever.
+        let mut over = false;
         for f in out.chunks_exact_mut(2) {
             while self.at as usize + 1 >= self.buf.samples.len() / self.buf.channels {
                 let Some(ogg) = &mut self.ogg else { if self.buf.samples.len() < 8 { return false; } self.at = 0.0; continue };
@@ -62,9 +64,9 @@ impl Music {
                 self.buf.samples.drain(..(used * self.buf.channels).min(self.buf.samples.len()));
                 self.at -= used as f64;
                 match ogg.read_dec_packet_itl() {
-                    Ok(Some(p)) => self.buf.samples.extend(p),
-                    Ok(None) => match OggStreamReader::new(Cursor::new(self.data.clone())) { Ok(o) => *ogg = o, Err(_) => return false },
-                    Err(_) => return false,
+                    Ok(Some(p)) => { over &= p.is_empty(); self.buf.samples.extend(p) }
+                    Ok(None) if !over => match OggStreamReader::new(Cursor::new(self.data.clone())) { Ok(o) => (*ogg, over) = (o, true), Err(_) => return false },
+                    _ => return false,
                 }
             }
             let s = sample(&self.buf, self.at);
@@ -245,6 +247,32 @@ mod tests {
         let mut m = Mixer { voices: vec![Voice::new(s, [1.0; 2])], levels: [0.25, 1.0, 1.0], ..Default::default() };
         m.mix(&mut out);
         assert!((out[0] - 0.075).abs() < 1e-5);
+    }
+    /// Vorbis headers, as silent as can be, and no sound after them.
+    fn headers_only() -> Vec<u8> {
+        // Fields of so many bits, lowest first.
+        let bits = |f: &[(u32, u32)]| { let (mut v, mut n) = (vec![], 0); for &(x, len) in f { for i in 0..len { if n % 8 == 0 { v.push(0u8); } *v.last_mut().unwrap() |= ((x >> i & 1) as u8) << (n % 8); n += 1; } } v };
+        let head = |kind: u8, rest: Vec<u8>| [vec![kind], b"vorbis".to_vec(), rest].concat();
+        let ident = head(1, [&[0; 4][..], &[1], &8000u32.to_le_bytes(), &[0; 12], &[0xB8, 1]].concat());
+        let comment = head(3, [&[0; 8][..], &[1]].concat());
+        // One each of codebook, time, floor, residue, mapping and mode.
+        let setup = head(5, bits(&[(0, 8), (0x564342, 24), (1, 16), (2, 24), (0, 1), (0, 1), (0, 5), (0, 5), (0, 4), (0, 6), (0, 16),
+            (0, 6), (1, 16), (0, 5), (0, 2), (1, 4), (0, 6), (0, 16), (0, 24), (0, 24), (0, 24), (0, 6), (0, 8), (0, 3), (0, 1),
+            (0, 6), (0, 16), (0, 1), (0, 1), (0, 2), (0, 8), (0, 8), (0, 8), (0, 6), (0, 1), (0, 16), (0, 16), (0, 8), (1, 1)]));
+        let page = |flags: u8, seq: u32, packets: &[&[u8]]| {
+            let mut p = [&b"OggS\0"[..], &[flags], &[0; 8], &1u32.to_le_bytes(), &seq.to_le_bytes(), &[0; 4], &[packets.len() as u8]].concat();
+            p.extend(packets.iter().map(|x| x.len() as u8));
+            p.extend(packets.concat());
+            let crc = p.iter().fold(0u32, |c, &b| (0..8).fold(c ^ (b as u32) << 24, |c, _| c << 1 ^ (0x04C1_1DB7 * (c >> 31))));
+            p[22..26].copy_from_slice(&crc.to_le_bytes());
+            p
+        };
+        [page(2, 0, &[&ident]), page(4, 1, &[&comment, &setup])].concat()
+    }
+    #[test]
+    fn music_without_any_sound_stops() {
+        let mut m = Music::new(headers_only()).expect("good headers");
+        assert!(!m.add(&mut [0.0; 8], 1.0));
     }
     #[test]
     fn films_play_alone_and_tell_the_time() {

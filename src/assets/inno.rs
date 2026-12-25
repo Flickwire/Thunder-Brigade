@@ -73,7 +73,7 @@ pub fn unpack(path: &Path, out: &Path, mut progress: impl FnMut(f32)) -> Res<usi
     let app: Vec<u8> = "{app}\\".encode_utf16().flat_map(u16::to_le_bytes).collect();
     let mut targets: Vec<Vec<String>> = vec![vec![]; locs.len()];
     let mut p = 4;
-    while let Some(i) = names[p..].windows(app.len()).position(|w| w == app) {
+    while let Some(i) = names.get(p..).and_then(|d| d.windows(app.len()).position(|w| w == app)) {
         let at = p + i;
         p = at + app.len();
         let n = le::<4>(&names, at - 4)? as usize;
@@ -127,6 +127,22 @@ pub fn unpack(path: &Path, out: &Path, mut progress: impl FnMut(f32)) -> Res<usi
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_installer_with_next_to_no_names_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("thunder-brigade-inno-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A block is its own checksum, size and whether packed, then checksummed chunks.
+        let block = |d: &[u8]| { let raw = if d.is_empty() { vec![] } else { [&super::crc32(d).to_le_bytes()[..], d].concat() }; let h = [&(raw.len() as u32).to_le_bytes()[..], &[0]].concat(); [&super::crc32(&h).to_le_bytes()[..], &h, &raw].concat() };
+        let mut exe = [&super::MAGIC[..], &2u32.to_le_bytes(), &[0; 48]].concat();
+        exe[40..48].copy_from_slice(&64u64.to_le_bytes());
+        let mut id = b"Inno Setup Setup Data (6.6.0)".to_vec();
+        id.resize(64 + 53, 0);
+        exe.extend([id, block(b"ab"), block(b"")].concat());
+        std::fs::write(dir.join("setup.exe"), exe).unwrap();
+        let r = super::unpack(&dir.join("setup.exe"), &dir, |_| {});
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(r.unwrap_err(), "no game files found in this installer");
+    }
     #[test]
     fn crc_matches_the_standard_check_value() { assert_eq!(super::crc32(b"123456789"), 0xCBF4_3926); }
 }
