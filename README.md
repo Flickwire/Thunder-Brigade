@@ -138,7 +138,8 @@ rules and numbers. It hasn't been played widely yet, so expect rough edges.
 | Controllers, rumble, mouse and keyboard | Native Steam Input actions are [experimental](#steam-input-actions-experimental) |
 
 Made on purpose to be different: widescreen and high resolutions, smooth drawing at
-any frame rate, mouse aiming, controller support, and a zoom for precise aim.
+any frame rate, mouse aiming, controller support, a zoom for precise aim, and an outside
+view that stays above the ground.
 
 Esc, Enter, Space or a click skips a film. To go straight to the menu every time, start
 with `--nointro`, or set `DisableIntro=1` in the copy's `tbrigade.ini`.
@@ -146,6 +147,12 @@ with `--nointro`, or set `DisableIntro=1` in the copy's `tbrigade.ini`.
 Not working on your copy? Please open an issue saying which edition you have, and
 paste the output of `thunder-brigade survey`.
 If the game stopped by itself, add `error.log`, which is beside the unpacked game.
+
+Too slow, or not smooth? Start the game with `--profile` (in Steam, add it at the end of
+the *Launch Options*), play until it happens, and quit. Every battle then leaves a file in
+the `profiles` folder, beside `error.log`, with the time each frame took and what it went
+on. It says which graphics card and driver you have, and nothing else about you. Attach
+it to your issue.
 
 ## Build
 

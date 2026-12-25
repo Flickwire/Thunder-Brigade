@@ -136,6 +136,8 @@ pub struct Renderer {
     pub detail: Detail,
     /// The size the world is drawn at, as a part of the window's; then stretched.
     pub scale: f32,
+    /// Patches of ground made for the last frame, and how long that took in ms.
+    pub made: (u32, f32),
     /// Where it is drawn when smaller: the frame, its colour and depth.
     small: Option<(glow::Framebuffer, [glow::Renderbuffer; 2])>,
     terrain: Program, model: Program, sky: Program, flat: Program, glass: Program,
@@ -184,7 +186,7 @@ impl Renderer {
                 sky: prog(SKY_VS, SKY_FS, &["inv", "fog"])?,
                 flat: prog(FLAT_VS, FLAT_FS, &["vp"])?, glass: prog(FLAT_VS, GLASS_FS, &["vp"])?,
                 ground: HashMap::new(), squares, frame: 0, sky_tex: None, water: None, atlas: None,
-                empty: gl.create_vertex_array()?, batch, models: HashMap::new(), port: None, detail: Detail::default(), scale: 1.0, small: None, gl,
+                empty: gl.create_vertex_array()?, batch, models: HashMap::new(), port: None, detail: Detail::default(), scale: 1.0, made: (0, 0.0), small: None, gl,
             })
         }
     }
@@ -245,6 +247,7 @@ impl Renderer {
     fn upload(&mut self, t: &Terrain, key: Key) -> Result<(), String> {
         let frame = self.frame;
         if let Some(g) = self.ground.get_mut(&key) { g.used = frame; return Ok(()); }
+        let begun = std::time::Instant::now();
         let v = t.points(key.0, key.1, key.2);
         let (low, high) = v.iter().fold((f32::MAX, f32::MIN), |a, p| (a.0.min(p.height).min(p.coarse), a.1.max(p.height).max(p.coarse)));
         // Take over a patch that has been out of sight for a while.
@@ -264,12 +267,14 @@ impl Renderer {
         } };
         unsafe { gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes::<Point>(&v), glow::DYNAMIC_DRAW); }
         self.ground.insert(key, Ground { vao, buffer, low, high, used: frame });
+        self.made = (self.made.0 + 1, self.made.1 + begun.elapsed().as_secs_f32() * 1000.0);
         Ok(())
     }
 
     /// Gets the ground around the eye ready, and lists what to draw.
     fn prepare(&mut self, t: &Terrain, eye: Vec3, far: f32) -> Result<Vec<(Key, Option<i32>)>, String> {
         self.frame = self.frame.wrapping_add(1);
+        self.made = (0, 0.0);
         let size = SIDE as f32 * CELL;
         let mut list = vec![];
         let (x0, y0) = ((t.x0 / size).round() as i32, (-(t.z0 + t.h as f32 * CELL) / size).round() as i32);

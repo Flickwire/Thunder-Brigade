@@ -660,6 +660,7 @@ E = inside eye, r = tank radius, p = tank pitch in radians.
   In level flight that is **4.43 r behind and 2.32 r above E** (UTB: 3270 behind, 1710 above).
 - Camera bearing = tank bearing, roll 0. Camera pitch = atan((E.z - camera z) / (horizontal distance + 5) + 0.3057), limited to 50 degrees either way;
   level flight gives 12.3 degrees down.
+- Nothing checks for the ground: it can sink into a hill. Our engine raises it there, on purpose, and changes nothing where it is clear.
 - Rigid as well: no spring, no delay. The roll of the tank is visible because the camera itself never rolls.
 - Switching glides for 1 second: a blend value moves 0.1 per tick between 0 and 1; position, bearing (short way), pitch and roll are mixed linearly.
 - The own tank is drawn only while the camera is farther than r from the tank's centre.

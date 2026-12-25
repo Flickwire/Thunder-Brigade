@@ -15,6 +15,7 @@ mod notice;
 mod options;
 mod os;
 mod pages;
+mod profile;
 mod render;
 mod report;
 mod saves;
@@ -35,6 +36,7 @@ use menu::{Career, Choice, Kind, Start};
 use mixer::Audio;
 use options::{Act, Options};
 use saves::Resume;
+use profile::{Facts, Part, Profile};
 use render::{Batch, Camera, Layers, Renderer, Scene, perspective};
 use sdl3::{event::{Event as Sdl, WindowEvent}, gamepad::Gamepad, video::{GLContext, Window}};
 use std::{fs, path::PathBuf, time::Instant};
@@ -47,6 +49,8 @@ const HELP: &str = "thunder-brigade: a native engine that plays from your own co
   thunder-brigade [--window] [--nointro]         open the main menu
   thunder-brigade play <mission> [--window]       go straight to a mission
                   [--difficulty 0-4]         0 easiest, 2 normal, 4 hardest
+  --profile with either of these              time every frame of a battle, in a file beside
+                                             error.log
   thunder-brigade survey                          show which files are understood
 
 Developer options for play: --shot <file.ppm> --frames <n> --auto --chase --map <zoom> --point <x,y>
@@ -68,14 +72,14 @@ fn main() {
     os::terminal();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Started for the menu, as from an icon or Steam, and not by a script.
-    let menu = args.first().is_none_or(|a| a == "--window" || a == "--nointro");
+    let menu = args.first().is_none_or(|a| matches!(a.as_str(), "--window" | "--nointro" | "--profile"));
     let r = match args.first().map(String::as_str) {
         Some("import") => import(args.get(1)),
         Some("missions") => open_copy().map(|s| for m in missions(&s) { println!("{m}") }),
         Some("survey") => open_copy().map(|s| print!("{}", survey::report(&survey::run(&s)))),
         Some("play") => play(&args[1..]),
         None => guard(|| play(&[])),
-        Some("--window" | "--nointro") => guard(|| play(&args)),
+        Some("--window" | "--nointro" | "--profile") => guard(|| play(&args)),
         // Windows: a copy was dropped on the program's icon.
         Some(a) if os::dropped(a) => os::with_console(|| import(args.first())).and_then(|_| guard(|| play(&[]))),
         _ => { println!("{HELP}"); Ok(()) }
@@ -168,6 +172,8 @@ pub struct Shell {
     pub pad: Option<Gamepad>, _speaker: Option<mixer::Speaker<mixer::Out>>,
     /// For taking a picture of a menu.
     pub shot: Option<String>,
+    /// Whether battles are timed.
+    pub profile: bool,
     #[cfg(feature = "steam")]
     steam: Option<steam::Steam>,
 }
@@ -196,7 +202,7 @@ impl Shell {
             s.resume()?;
             Ok(mixer::Speaker(s))
         }).map_err(|e| eprintln!("No sound: {e}")).ok() };
-        Ok(Self { window, pads: sdl.gamepad().map_err(err)?, events: sdl.event_pump().map_err(err)?, video, sdl, pad: None, _speaker: speaker, shot: None, #[cfg(feature = "steam")] steam })
+        Ok(Self { window, pads: sdl.gamepad().map_err(err)?, events: sdl.event_pump().map_err(err)?, video, sdl, pad: None, _speaker: speaker, shot: None, profile: false, #[cfg(feature = "steam")] steam })
     }
     /// The controller now, through Steam's own actions if they're in use.
     fn read_pad(&mut self) -> Option<PadState> {
@@ -233,6 +239,7 @@ fn play(args: &[String]) -> Res<()> {
     if flag("--window") { options.fullscreen = false; }
     sound.levels(&options);
     let mut sh = Shell::open(&sound, !options.fullscreen, value("--shot").is_some() || value("--clip").is_some(), value("--size").and_then(|s| { let (w, h) = s.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?)) }))?;
+    sh.profile = flag("--profile");
     // Naming a mission goes straight to it.
     if let Some(want) = args.first().filter(|a| !a.starts_with("--")).map(|a| a.to_ascii_lowercase()) {
         let mission = missions(&src).into_iter().find(|m| m.contains(&want)).ok_or(format!("No mission matches '{want}'. Try: thunder-brigade missions"))?;
@@ -369,6 +376,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
     helm.rest(sh);
     // Kept between frames, as a frame may be too short for a sim tick.
     let mut intent = Intent::default();
+    let mut timer = sh.profile.then(|| watch(sh, &r, &sortie.mission, helm.looks())).transpose().unwrap_or_else(|e| { eprintln!("{e}"); None });
 
     loop {
         let (mut finish, mut sensors, mut command, mut onward) = (false, false, None, false);
@@ -434,6 +442,8 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
         last = Instant::now();
         if !paused { acc += dt; }
         let mut happened = vec![];
+        let mut steps = 0;
+        if let Some(t) = &mut timer { t.lap(Part::Input); }
         if finish && !paused { happened = world.finish(); }
         if onward && !paused && let Some(l) = &mut lesson { l.enter(&mut world, &mut happened); }
         if sensors && !paused && world.rules.movement { world.active_sensors = !world.active_sensors; }
@@ -441,7 +451,14 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
             happened.push(world.order_wing([Command::FireAtWill, Command::GroupFire, Command::CoverMe, Command::CeaseFire][i]));
         }
         while acc >= DT || !happened.is_empty() {
-            if happened.is_empty() { acc -= DT; happened = world.step(&intent); if let Some(l) = &mut lesson { l.tick(&mut world, &intent, &mut happened); } intent = intent.held_only(); }
+            if happened.is_empty() {
+                acc -= DT;
+                happened = world.step(&intent);
+                if let Some(l) = &mut lesson { l.tick(&mut world, &intent, &mut happened); }
+                intent = intent.held_only();
+                steps += 1;
+                if let Some(t) = &mut timer { t.lap(Part::Step); }
+            }
             let (ear, yaw) = (world.player().pos, world.player().yaw);
             if world.outcome == Outcome::Playing { helm.why.clear(); }
             for e in std::mem::take(&mut happened) {
@@ -466,6 +483,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
                 };
                 sh.rumble(rumble);
             }
+            if let Some(t) = &mut timer { t.lap(Part::Events); }
         }
         if lesson.as_ref().is_some_and(|l| l.over) { return Ok(End::Left); }
         let p = world.player();
@@ -516,6 +534,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
         let (detail, video) = helm.looks();
         (r.detail, r.scale) = (detail, if video > 0 && video < size.1 { video as f32 / size.1 as f32 } else { 1.0 });
         let (fx, none) = (looks.draw(&world, &cam, &atlas), Batch::new(atlas.white));
+        if let Some(t) = &mut timer { t.lap(Part::Scene); t.draws(&r.gl); }
         if map.open {
             let (all, at) = ([0, 0, size.0 as i32, size.1 as i32], map::Map::inset(size));
             let small = (at[2] as u32, at[3] as u32);
@@ -529,6 +548,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
         } else {
             r.draw(size, &cam, &scene, Some(&world.terrain), &items, &Layers { fx: &fx, glass: &glass, hud: &screen })?;
         }
+        if let Some(t) = &mut timer { t.drawn(&r.gl); t.lap(Part::Draw); t.shift(Part::Draw, Part::Ground, r.made.1); }
         frame += 1;
         if let Some(c) = &mut clip {
             use std::io::Write;
@@ -545,7 +565,24 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
             return Ok(End::Quit(None));
         }
         sh.window.gl_swap_window();
+        if let Some(t) = &mut timer {
+            let p = world.player();
+            t.end(&r.gl, Facts { steps, patches: r.made.0, units: world.units.len(), shots: world.shots.len(), at: [p.pos.x, p.pos.z], speed: p.vel.length(), map: map.open, paused });
+        }
     }
+}
+
+/// Starts timing a battle, and notes what it runs on.
+fn watch(sh: &Shell, r: &Renderer, mission: &str, (detail, video): (options::Detail, u32)) -> Res<Profile> {
+    use glow::HasContext;
+    let (w, h) = sh.window.size_in_pixels();
+    let hz = sh.window.get_display().and_then(|d| d.get_mode()).map_or("unknown".into(), |m| format!("{:.0} Hz", m.refresh_rate));
+    // SAFETY: the battle's context is current.
+    let [card, driver] = [glow::RENDERER, glow::VERSION].map(|n| unsafe { r.gl.get_parameter_string(n) });
+    Profile::new(&data_dir().join("profiles"), mission, &[
+        ("Thunder Brigade", env!("CARGO_PKG_VERSION").into()), ("mission", mission.into()), ("system", format!("{} {}{}", std::env::consts::OS, sh.video.current_video_driver(), if std::env::var_os("FLATPAK_ID").is_some() { ", Flatpak" } else { "" })),
+        ("graphics card", card), ("driver", driver), ("screen", format!("{w}x{h}, {hz}")), ("drawn at", if video > 0 && video < h { format!("{video} lines") } else { "full size".into() }), ("detail", format!("{detail:?}")),
+    ])
 }
 
 /// Mission text carries a few escapes and tags meant for other screens.
@@ -567,7 +604,17 @@ fn autopilot(w: &World) -> Intent {
 /// Where the player looks from: the nose of the tank, or behind it. Changing
 /// between the two takes a second.
 #[derive(Default)]
-struct Eye { out: f32, lift: f32 }
+struct Eye { out: f32, lift: f32,
+    /// How far the outside view is raised to keep it out of the ground.
+    rise: f32 }
+/// How far to raise an eye `behind` a tank at `inside` for it to stand `room` above
+/// the ground, all around, and for no hill to stand between them.
+fn headroom(ground: impl Fn(f32, f32) -> f32, behind: Vec3, inside: Vec3, room: f32) -> f32 {
+    let around = [(0.0, 0.0), (3.0, 0.0), (-3.0, 0.0), (0.0, 3.0), (0.0, -3.0)].map(|(x, z)| ground(behind.x + x, behind.z + z) + room - behind.y);
+    // Raising the eye lifts what is seen halfway to the tank by half as much.
+    let between = [0.125, 0.25, 0.375, 0.5].map(|t| { let p = behind.lerp(inside, t); (ground(p.x, p.z) - p.y) / (1.0 - t) });
+    around.into_iter().chain(between).fold(0.0, f32::max)
+}
 impl Eye {
     fn step(&mut self, w: &World, chase: bool, dt: f32) {
         // It stays where it was when the tank was lost, or just behind.
@@ -577,14 +624,25 @@ impl Eye {
         let p = w.player();
         let want = w.target.and_then(|id| w.unit(id)).filter(|_| self.out == 0.0).map_or(0.0, |t| ((-p.belly() - 0.8) / (t.centre().distance(p.pos) - t.radius).max(1.0)).atan().clamp(0.0, 0.0873));
         self.lift += (want - self.lift).clamp(-0.0087 * dt, 0.0262 * dt);
+        // The original lets the outside view sink into hills. Here it eases up in
+        // time, and at worst is pushed out at once.
+        let (inside, behind) = Self::places(p);
+        let ground = |x, z| w.terrain.surface(x, z);
+        let want = headroom(ground, behind, inside, 4.0);
+        self.rise += (want - self.rise) * (1.0 - (-dt * if want > self.rise { 10.0 } else { 3.0 }).exp());
+        self.rise = self.rise.max(headroom(ground, behind, inside, 1.5));
+    }
+    /// The eye's place inside the tank, and behind it as in the original.
+    fn places(p: &thunder_brigade::sim::Unit) -> (Vec3, Vec3) {
+        let nose = p.bounds().map_or(-8.0, |b| b.0.z);
+        let inside = p.stance().transform_point3(vec3(0.0, p.belly() + 0.78, 0.7 * nose));
+        (inside, inside - forward(p.yaw, (p.pitch - 0.5236).atan()) * 5.0 * p.radius)
     }
     fn camera(&self, w: &World, size: (u32, u32), shake: f32, precise: bool) -> Camera {
         let p = w.player();
-        let nose = p.bounds().map_or(-8.0, |b| b.0.z);
-        let inside = p.stance().transform_point3(vec3(0.0, p.belly() + 0.78, 0.7 * nose));
         // Behind, it stays level sideways, so that the tank can be seen to lean.
-        let d = forward(p.yaw, (p.pitch - 0.5236).atan());
-        let behind = inside - d * 5.0 * p.radius;
+        let (inside, behind) = Self::places(p);
+        let behind = behind + Vec3::Y * self.rise;
         let flat = vec2(inside.x - behind.x, inside.z - behind.z).length();
         let down = ((inside.y - behind.y) / (flat + 0.078) + 0.3057).atan().clamp(-0.873, 0.873);
         let near = if p.alive() { inside } else { p.pos - forward(p.yaw, p.pitch) * p.radius };
@@ -620,5 +678,19 @@ mod tests {
     fn crashes_become_errors() {
         assert_eq!(guard(|| Ok(())), Ok(()));
         assert!(guard(|| panic!("out of fuel")).unwrap_err().contains("out of fuel"));
+    }
+    #[test]
+    fn the_outside_view_stays_out_of_the_ground() {
+        let (behind, inside) = (vec3(0.0, 18.0, 35.0), vec3(0.0, 5.0, 0.0));
+        // Clear ground changes nothing.
+        assert_eq!(headroom(|_, _| 0.0, behind, inside, 4.0), 0.0);
+        // A slope rising behind the tank.
+        let slope = |_: f32, z: f32| z * 0.8;
+        let up = headroom(slope, behind, inside, 4.0);
+        assert!((behind.y + up - slope(0.0, behind.z + 3.0) - 4.0).abs() < 1e-3);
+        // A ridge halfway along no longer hides the tank.
+        let ridge = |_: f32, z: f32| if (15.0..20.0).contains(&z) { 14.0 } else { 0.0 };
+        let eye = behind + Vec3::Y * headroom(ridge, behind, inside, 4.0);
+        assert!(eye.lerp(inside, 0.5).y >= 14.0 - 1e-3 && eye.y > behind.y);
     }
 }
