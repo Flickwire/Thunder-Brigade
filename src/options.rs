@@ -42,6 +42,12 @@ impl Default for Options {
     fn default() -> Self { Options { effects: 100, music: 100, voice: 100, read_aloud: true, layout: Layout::Wasd, detail: Detail::High, video: 0, mouse: 50, stick: 50, dead: 0, invert: false, joystick: true, fullscreen: true, scenario: "single player scenarios/venetrop domination".into(), difficulty: 2 } }
 }
 
+/// Puts a damaged file aside, under a name not yet taken, in case the player can mend it.
+pub fn set_aside(file: &std::path::Path) -> std::io::Result<()> {
+    let aside = (1..).map(|n| file.with_extension(format!("damaged{n}"))).find(|p| !p.exists()).unwrap();
+    fs::rename(file, aside)
+}
+
 /// Writes a file so that a crash or a full disk can't leave half of one.
 pub fn replace(to: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;

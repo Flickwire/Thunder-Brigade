@@ -1,6 +1,6 @@
 //! The main menu, briefings, debriefings and information pages, and the pilot's
 //! record, drawn with the original's art in the original's places.
-use crate::{Shell, holo::{self, Desk, Go, Holo, Trouble}, hud::Pen, map, mixer::Audio, nav::{Hands, Nav}, options::{Options, replace}, pages::{Inserts, inside, lay}, render::{Batch, Camera, Layers, Renderer, Scene, perspective}, report, saves::{Ratings, Resume, Shelf}};
+use crate::{Shell, holo::{self, Desk, Go, Holo, Trouble}, hud::Pen, map, mixer::Audio, nav::{Hands, Nav}, options::{Options, replace, set_aside}, pages::{Inserts, inside, lay}, render::{Batch, Camera, Layers, Renderer, Scene, perspective}, report, saves::{Ratings, Resume, Shelf}};
 use glam::{Mat4, Vec2, Vec3, Vec4, vec2, vec3, vec4};
 use sdl3::{event::{Event as Sdl, WindowEvent}, keyboard::Keycode};
 use serde::{Deserialize, Serialize};
@@ -41,10 +41,8 @@ impl Career {
     }
     pub fn save(&self) -> Result<(), String> { self.save_to(&Self::file()) }
     fn save_to(&self, file: &Path) -> Result<(), String> {
-        // A damaged record is put aside, in case the player can mend it.
         if Self::load_from(file).is_err() {
-            let aside = (1..).map(|n| file.with_extension(format!("damaged{n}"))).find(|p| !p.exists()).unwrap();
-            fs::rename(file, &aside).map_err(|e| { eprintln!("{}: {e}", file.display()); "File write error".to_string() })?;
+            set_aside(file).map_err(|e| { eprintln!("{}: {e}", file.display()); "File write error".to_string() })?;
         }
         replace(file, &serde_json::to_vec_pretty(self).unwrap()).map_err(|e| { eprintln!("{}: {e}", file.display()); "File write error".into() })
     }

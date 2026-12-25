@@ -1,5 +1,5 @@
 //! Saved games: a pilot's record, a battle, or both, each in a file of its own.
-use crate::{menu::Career, options::replace};
+use crate::{menu::Career, options::{replace, set_aside}};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -136,8 +136,17 @@ pub struct Ratings(BTreeMap<String, Vec<Rating>>);
 
 impl Ratings {
     fn file() -> PathBuf { crate::data_dir().join("ratings.json") }
-    pub fn load() -> Self { fs::read(Self::file()).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default() }
-    pub fn save(&self) { if let Err(e) = replace(&Self::file(), &serde_json::to_vec_pretty(self).unwrap()) { eprintln!("{}: {e}", Self::file().display()); } }
+    pub fn load() -> Self { Self::load_from(&Self::file()) }
+    fn read(file: &Path) -> Result<Self, String> {
+        match fs::read(file) { Ok(d) => serde_json::from_slice(&d).map_err(|e| e.to_string()), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()), Err(e) => Err(e.to_string()) }
+    }
+    fn load_from(file: &Path) -> Self { Self::read(file).unwrap_or_else(|e| { eprintln!("{}: {e}", file.display()); Self::default() }) }
+    pub fn save(&self) { self.save_to(&Self::file()) }
+    fn save_to(&self, file: &Path) {
+        // A damaged file is put aside first, and left alone if that fails.
+        let aside = if Self::read(file).is_err() { set_aside(file) } else { Ok(()) };
+        if let Err(e) = aside.and_then(|_| replace(file, &serde_json::to_vec_pretty(self).unwrap())) { eprintln!("{}: {e}", file.display()); }
+    }
     /// Best first. Results from before a scenario was changed don't count.
     pub fn of(&self, mission: &str, scenario: &str) -> Vec<Rating> { self.0.get(mission).into_iter().flatten().filter(|r| r.scenario == scenario).cloned().collect() }
     /// Whether a result is among the best ten.
@@ -268,6 +277,21 @@ mod tests {
     fn the_first_versions_battle_still_loads() {
         let w = play_on(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/battle.save"));
         assert!(w.units.len() > 4 && w.time > 1.0);
+    }
+    #[test]
+    fn damaged_ratings_are_set_aside() {
+        let dir = shelf("ratings").0;
+        let file = dir.join("ratings.json");
+        // No file yet is no damage.
+        Ratings::load_from(&file).save_to(&file);
+        assert!(!dir.join("ratings.damaged1").exists());
+        fs::write(&file, "half a li").unwrap();
+        let mut r = Ratings::load_from(&file);
+        r.add("m", "s", "Ann", 1.0, 1.0);
+        r.save_to(&file);
+        assert_eq!(fs::read(dir.join("ratings.damaged1")).unwrap(), b"half a li");
+        assert_eq!(Ratings::load_from(&file).of("m", "s").len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn ratings_rank_by_score_then_time() {
