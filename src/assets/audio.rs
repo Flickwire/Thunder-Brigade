@@ -1,7 +1,7 @@
 //! Sounds from `sound.dat`, and WAV speech in PCM or Microsoft ADPCM.
 #[derive(Default)]
-pub struct Sound { pub rate: u32, pub channels: usize, pub samples: Vec<i16>, pub looped: bool, /// Distance in game units within which it is at full volume.
-    pub range: f32 }
+pub struct Sound { pub rate: u32, pub channels: usize, pub samples: Vec<i16>, pub looped: bool, /// Metres within which it is at full volume, and how loud that is in decibels.
+    pub range: f32, pub level: f32 }
 
 fn u16s(d: &[u8], o: usize) -> Result<usize, String> { d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or_else(|| "sound ended early".into()) }
 fn u32s(d: &[u8], o: usize) -> Result<usize, String> { Ok(u16s(d, o)? | u16s(d, o + 2)? << 16) }
@@ -10,11 +10,11 @@ fn u32s(d: &[u8], o: usize) -> Result<usize, String> { Ok(u16s(d, o)? | u16s(d, 
 pub fn effect(d: &[u8]) -> Result<Sound, String> {
     let (stereo, wide, looped) = match d { [a, b, c, ..] => (*a == 1, *b == 1, *c == 1), _ => return Err("sound ended early".into()) };
     let (n, rate, channels) = (u32s(d, 3)?, u32s(d, 7)?, 1 + stereo as usize);
-    let range = f32::from_bits(u32s(d, 22)? as u32);
+    let (level, range) = (u32s(d, 15)? as u32 as i32 as f32 / 100.0, f32::from_bits(u32s(d, 19)? as u32) / 64.0);
     if !(4000..=48000).contains(&rate) || n > 1 << 24 { return Err("implausible sound header".into()); }
     let px = d.get(27..27 + n * channels * (1 + wide as usize)).ok_or("sound ended early")?;
     let samples = if wide { px.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect() } else { px.iter().map(|&b| (b as i16 - 128) << 8).collect() };
-    Ok(Sound { rate: rate as u32, channels, samples, looped, range: if range.is_finite() { range } else { 5000.0 } })
+    Ok(Sound { rate: rate as u32, channels, samples, looped, range: if range > 1.0 && range < 1e4 { range } else { 78.0 }, level: level.clamp(-100.0, 0.0) })
 }
 
 const ADAPT: [i32; 16] = [230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230];
@@ -59,7 +59,7 @@ pub fn wav(d: &[u8]) -> Result<Sound, String> {
                     (2, 4) => adpcm(b, ch, align, &coef),
                     _ => return Err("unsupported WAV encoding".into()),
                 };
-                return Ok(Sound { rate: rate as u32, channels: ch, samples, looped: false, range: f32::MAX });
+                return Ok(Sound { rate: rate as u32, channels: ch, samples, looped: false, range: f32::MAX, level: 0.0 });
             }
             _ => {}
         }
@@ -75,12 +75,13 @@ mod tests {
     fn effect_header() {
         let mut d = vec![0, 0, 1];
         for v in [2u32, 22050, 60000, 0, 0] { d.extend(v.to_le_bytes()); }
-        d.truncate(22);
-        d.extend(5000f32.to_le_bytes());
-        d.push(0);
+        d.truncate(15);
+        d.extend((-600i32).to_le_bytes());
+        d.extend(6400f32.to_le_bytes());
+        d.extend([0; 4]);
         d.extend([128, 255]);
         let s = effect(&d).unwrap();
-        assert_eq!((s.rate, s.channels, s.looped, s.range, &s.samples[..]), (22050, 1, true, 5000.0, &[0, 127 << 8][..]));
+        assert_eq!((s.rate, s.channels, s.looped, s.range, s.level, &s.samples[..]), (22050, 1, true, 100.0, -6.0, &[0, 127 << 8][..]));
         assert!(effect(&d[..28]).is_err());
     }
 }

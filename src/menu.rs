@@ -1,7 +1,7 @@
 //! Menus, briefings and campaign progress, drawn with the original's art.
 use crate::{Shell, hud::{Pen, wrap}, map, mixer::Audio, render::{Batch, Camera, Renderer, Scene, Layers}};
 use glam::{Mat4, Vec2, Vec3, Vec4, vec2, vec4};
-use thunder_brigade::{assets::{cach::Archive, scenario::{Page, Scenario}, source::Source, ui::Atlas}, input::{PadState, read_pad}, sim::{DIFFICULTIES, Score, Standing}};
+use thunder_brigade::{assets::{cach::Archive, scenario::{Page, Scenario}, source::Source, ui::Atlas}, input::PadState, sim::{DIFFICULTIES, Score, Standing}};
 use sdl3::{event::{Event as Sdl, WindowEvent}, keyboard::Keycode, mouse::MouseButton};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf, time::Instant};
@@ -42,12 +42,13 @@ impl Career {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind { Single, Campaign(usize) }
-pub enum Choice { Play { mission: String, kind: Kind, difficulty: usize }, Quit }
+pub enum Choice { Play { mission: String, kind: Kind, difficulty: usize }, Ended, Quit }
 
 enum At { Main(usize), List { campaign: bool, pick: usize }, Pages { title: String, art: String, pages: Vec<Page>, page: usize, next: Option<(String, Kind)>, map: Option<map::Brief> } }
 
 /// What to open the menus on.
-pub enum Start { Main, Brief(String, usize), List(bool), Debrief { title: String, art: String, pages: Vec<Page> } }
+pub enum Start { Main, Brief(String, usize), List(bool), Debrief { title: String, art: String, pages: Vec<Page>, /// After the campaign's final mission.
+    last: bool } }
 
 #[derive(Default)]
 struct Nav { x: i32, y: i32, ok: bool, back: bool, mouse: Option<Vec2>, click: bool, wheel: i32 }
@@ -77,17 +78,20 @@ pub fn briefing(src: &Source, mission: &str) -> Result<(Scenario, Vec<Page>), St
     Ok((s, pages))
 }
 
+pub fn campaign(src: &Source) -> Vec<String> { src.read("campaign.ini").map(|d| String::from_utf8_lossy(&d).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).map(|l| format!("campaign scenarios/{}", l.to_ascii_lowercase())).collect()).unwrap_or_default() }
+
 pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, career: &mut Career, start: Start) -> Result<Choice, String> {
     let _gl = sh.context()?;
     let mut r = Renderer::new(sh.gl())?;
     let mut chart = map::Chart::new(&r)?;
     let high = |sh: &Shell| sh.window.size_in_pixels().1.div_ceil(480) as usize;
-    let campaign: Vec<String> = src.read("campaign.ini").map(|d| String::from_utf8_lossy(&d).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).map(|l| format!("campaign scenarios/{}", l.to_ascii_lowercase())).collect()).unwrap_or_default();
+    let campaign = campaign(src);
+    let last = matches!(start, Start::Debrief { last: true, .. });
     let single: Vec<String> = crate::missions(src).into_iter().filter(|m| m.starts_with("single player")).collect();
     let mut at = match start {
         Start::Main => At::Main(0),
         Start::List(c) => At::List { campaign: c, pick: if c { career.done.min(campaign.len().saturating_sub(1)) } else { 0 } },
-        Start::Debrief { title, art, pages } => At::Pages { title, art, pages, page: 0, next: None, map: None },
+        Start::Debrief { title, art, pages, .. } => At::Pages { title, art, pages, page: 0, next: None, map: None },
         Start::Brief(mission, n) => { let mut b = brief(src, &mission, Kind::Single)?; if let At::Pages { page, pages, .. } = &mut b { *page = n.min(pages.len() - 1); } b }
     };
     sound.engine(None);
@@ -96,12 +100,12 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
     sh.sdl.mouse().set_relative_mouse_mode(&sh.window, false);
     let mut loaded = (String::new(), 0);
     let mut atlas: Option<Atlas> = None;
-    let mut was = sh.pad.as_ref().map(read_pad).unwrap_or_default();
+    let mut was = sh.read_pad().unwrap_or_default();
     let (mut stick, mut said, mut pad_used, mut frame, mut held) = (0, None::<usize>, false, 0, Instant::now());
-    let mut last = Instant::now();
+    let mut then = Instant::now();
     loop {
-        let dt = last.elapsed().as_secs_f32().min(0.1);
-        last = Instant::now();
+        let dt = then.elapsed().as_secs_f32().min(0.1);
+        then = Instant::now();
         // One backdrop at a time keeps the picture memory small.
         let art = match &at { At::Main(_) => "MainScreenBackground".to_string(), At::List { .. } => "HoloScreen".into(), At::Pages { art, .. } => art.clone() };
         let s = high(sh);
@@ -139,8 +143,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
                 _ => {}
             }
         }
-        if let Some(p) = &sh.pad {
-            let now = read_pad(p);
+        if let Some(now) = sh.read_pad() {
             if now != PadState::default() { pad_used = true; }
             let edge = |i: usize| (now.dpad[i] && !was.dpad[i]) as i32;
             nav.y += edge(2) - edge(0);
@@ -222,13 +225,14 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
                 if said != Some(*page) { said = Some(*page); let v = &pages[*page].voice; sound.say(if v.is_empty() { None } else { src.read(&format!("voiceover/{v}")).ok() }); }
                 let last = *page + 1 == pages.len();
                 let lines: Vec<String> = plain(&pages[*page].text).split('\n').flat_map(|p| wrap(a, "BigHudFont", p, if map.is_some() { 228.0 } else { 500.0 })).collect();
-                let tall = lines.len() as f32 * 18.0 + 16.0;
+                let row = if map.is_some() { 16.0 } else { 18.0 };
+                let tall = lines.len() as f32 * row + 16.0;
                 let y0 = (bottom - 62.0 - tall).max(top + 40.0);
                 // Beside the map, or along the bottom without one.
                 let (x0, y0, wide) = if map.is_some() { (360.0, frame_at[1], 248.0) } else { (60.0, y0, 520.0) };
                 if map.is_some() { let [x, y, w, h] = frame_at; d.rect(x - 2.0, y - 2.0, w + 4.0, h + 4.0, vec4(0.4, 0.55, 0.85, 1.0)); d.rect(x, y, w, h, vec4(0.0, 0.0, 0.05, 1.0)); }
                 d.rect(x0, y0, wide, tall, PANEL);
-                for (i, l) in lines.iter().enumerate() { d.text("BigHudFont", x0 + 10.0, y0 + 8.0 + i as f32 * 18.0, l, Vec4::ONE); }
+                for (i, l) in lines.iter().enumerate() { d.text("BigHudFont", x0 + 10.0, y0 + 8.0 + i as f32 * row, l, Vec4::ONE); }
                 d.rect(60.0, top + 4.0, 520.0, 24.0, PANEL);
                 d.text("BigHudFont", 70.0, top + 8.0, title, PICKED);
                 if pages.len() > 1 { d.aligned("BigHudFont", 570.0, top + 8.0, 1.0, &format!("{} of {}", *page + 1, pages.len()), TEXT); }
@@ -259,13 +263,13 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
         let cam = Camera { eye: Vec3::ZERO, view: Mat4::IDENTITY, proj: Mat4::IDENTITY };
         let done = d.b;
         let none = Batch::new(a.white);
-        r.draw(size, &cam, &Scene { fog: Vec3::ZERO, fade: (0.0, 1.0), light: 1.0, time: 0.0 }, None, &[], &Layers { shadows: &none, fx: &none, glass: &none, hud: &done })?;
+        r.draw(size, &cam, &Scene { fog: Vec3::ZERO, fade: (0.0, 1.0), light: 1.0, time: 0.0, beam: false, lamps: vec![] }, None, &[], &Layers { fx: &none, glass: &none, hud: &done })?;
         let mut waiting = false;
         if let At::Pages { map: Some(m), page, .. } = &mut at { m.draw(&r, &mut chart, a, size, frame_at, (k, dx, dy), *page, dt)?; waiting = !m.ready(); }
         frame += 1;
         if let Some(f) = &sh.shot && frame >= 3 && !waiting { fs::write(f, r.capture(size)).map_err(|e| e.to_string())?; return Ok(Choice::Quit); }
         sh.window.gl_swap_window();
-        if let Some(n) = go { at = n; said = None; }
+        if let Some(n) = go { if last && !nav.back { return Ok(Choice::Ended); } at = n; said = None; }
     }
 }
 

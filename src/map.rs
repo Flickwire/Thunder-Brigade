@@ -9,7 +9,7 @@ use sdl3::{event::Event as Sdl, keyboard::Keycode, mouse::MouseButton, video::Wi
 use thunder_brigade::{
     assets::{planet::Picture, scenario::{Page, Scenario, coords}, ui::Atlas},
     input::PadState,
-    sim::{Class, Command, Order, Unit, World, to_engine},
+    sim::{Class, Order, Unit, World, to_engine},
     terrain::CELL,
 };
 use std::{sync::mpsc, thread};
@@ -168,23 +168,9 @@ fn order(w: &mut World, chosen: &mut Option<u32>, m: Option<&Mark>, at: Vec2) {
     if let Some(m) = m && m.crew.is_some() { *chosen = m.id; return; }
     let Some(id) = chosen.take() else { return };
     match (action(m), m.and_then(|m| m.id)) {
-        ("return", _) => {
-            w.orders.remove(&id);
-            // One that comes back alone starts over with the usual command.
-            if w.units.iter().all(|u| !u.wingman || u.id == id || w.orders.contains_key(&u.id)) { w.command = Command::FireAtWill; }
-        }
+        ("return", _) => w.recall(id),
         ("attack", Some(foe)) => { w.orders.insert(id, Order::Attack(foe)); }
         _ => { let (x, z) = (at.x * CELL, -at.y * CELL); w.orders.insert(id, Order::FlyTo(vec3(x, w.terrain.height(x, z), z))); }
-    }
-}
-
-/// What a wingman is doing, in the original's words.
-fn duty(w: &World, id: u32) -> &'static str {
-    match w.orders.get(&id) {
-        Some(Order::FlyTo(_)) => "Fly To",
-        Some(Order::Sentry(_)) => "Sentry",
-        Some(Order::Attack(foe)) => match w.unit(*foe) { Some(u) if u.tank() && u.class == Class::Vehicle => "Attack tank", Some(u) if u.class == Class::Vehicle => "Attack vehicle", _ => "Attack building" },
-        None => match w.command { Command::FireAtWill => "Formation, Fire at will", Command::GroupFire => "Formation, Group fire", Command::CoverMe => "Formation, Cover leader", Command::CeaseFire => "Formation, Cease fire" },
     }
 }
 
@@ -285,7 +271,7 @@ impl Map {
         let buttons = [("GameMapZoomOut", wide - 80.0, -1, self.zoom > least), ("GameMapZoomIn", wide - 48.0, 1, self.zoom < CLOSEST)];
         let button = buttons.iter().find(|b| b.3 && within(b.1, 432.0, 32.0, 32.0)).map(|b| b.2);
         let mut wide_line = [0.0, a.width("SmallHudFont", "100%")];
-        let crew: Vec<(u32, [String; 3])> = w.units.iter().filter(|u| u.wingman).map(|u| (u.id, [u.callsign.clone(), format!("{:.0}%", (u.health() * 100.0).max(1.0)), duty(w, u.id).into()])).collect();
+        let crew: Vec<(u32, [String; 3])> = w.units.iter().filter(|u| u.wingman).map(|u| (u.id, [u.callsign.clone(), format!("{:.0}%", (u.health() * 100.0).max(1.0)), w.doing(u.id).into()])).collect();
         for (_, l) in &crew { wide_line[0] = a.width("SmallHudFont", &l[0]).max(wide_line[0]); }
         let columns = [CREW.0, CREW.0 + wide_line[0] + 10.0, CREW.0 + wide_line[0] + wide_line[1] + 20.0];
         let row = |i: usize| 468.0 - (crew.len() - i) as f32 * CREW.1;
@@ -482,7 +468,7 @@ impl Chart {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use thunder_brigade::{sim::Standing, terrain::Terrain};
+    use thunder_brigade::{sim::{Command, Standing}, terrain::Terrain};
 
     fn world(extra: &str) -> World {
         let s = format!("#Map\nTerrain=\"a.dat\"\nSky=\"a.sky\"\n#Player\nCoords=0,0\nTank=UTB\nFederation=0\n{extra}");
@@ -553,19 +539,19 @@ mod tests {
             assert_eq!(action(Some(foe)), "attack");
             chosen = Some(a);
             order(&mut w, &mut chosen, Some(foe), Vec2::ZERO);
-            assert_eq!((w.orders[&a], duty(&w, a), chosen), (Order::Attack(foe.id.unwrap()), says, None));
+            assert_eq!((w.orders[&a], w.doing(a), chosen), (Order::Attack(foe.id.unwrap()), says, None));
         }
         chosen = Some(b);
         assert_eq!(action(None), "fly to");
         order(&mut w, &mut chosen, None, vec2(5.0, 7.0));
-        assert!(matches!(w.orders[&b], Order::FlyTo(p) if cell(p) == vec2(5.0, 7.0)) && duty(&w, b) == "Fly To");
+        assert!(matches!(w.orders[&b], Order::FlyTo(p) if cell(p) == vec2(5.0, 7.0)) && w.doing(b) == "Fly To");
         // Clicking the player calls one back; the other keeps its order.
-        w.command = Command::CeaseFire;
+        w.order_wing(Command::CeaseFire);
         chosen = Some(a);
         let player = list.last().unwrap();
         assert_eq!(action(Some(player)), "return");
         order(&mut w, &mut chosen, Some(player), Vec2::ZERO);
-        assert!(w.orders.len() == 1 && duty(&w, a) == "Formation, Fire at will");
+        assert!(w.orders.len() == 1 && w.doing(a) == "Formation, Fire at will");
     }
     #[test]
     fn a_controller_works_the_map() {

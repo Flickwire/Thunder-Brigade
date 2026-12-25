@@ -7,6 +7,10 @@ use glam::{Mat4, Vec2, Vec3, vec2, vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+// The computer pilots need to see all of the world, so they are part of it.
+#[path = "ai.rs"]
+mod ai;
+
 pub const DT: f32 = 1.0 / 120.0;
 /// Steps in one of the original's ticks.
 const TICK: u64 = 12;
@@ -75,6 +79,8 @@ pub struct Unit {
     level: f32,
     /// Counts down after a collision, while thrust is off.
     stall: f32,
+    /// What the bubble last felt: the push up, the slope sideways and the rise ahead.
+    felt: Vec3,
     /// Where a turret points: turned from the building, and raised.
     pub barrel: Vec2,
     #[serde(default)]
@@ -104,7 +110,7 @@ impl Unit {
             pos, home: pos, vel: Vec3::ZERO, yaw: -s.dir.to_radians(), pitch: 0.0, roll: 0.0, radius: match class { Class::Vehicle => 9.0, Class::Turret => 15.0, Class::Building => 34.0 },
             armour: [0.0; 4], plate: 0.0, renew: 0.0, rest: [0.0; 4], gear: [0; 4], fitted: [0; 4], inner: 0.0, limit: (chance * 50.0).floor().min(49.0), dead: false, sections: vec![],
             speed: 40.0, guns: vec![], slot: 0, since_shot: 60.0, ammo: [0; 4], energy: 0.0, battery: 0.0, net: 0.0, sight: 0.0, stealth: 1.0, active: true,
-            pressed: Vec2::ZERO, spin: Vec2::ZERO, level: 60.0, stall: 0.0, barrel: Vec2::ZERO, boxes: vec![], mounts: vec![], shots: 0, leaving: 0.0, hurt_by: None,
+            pressed: Vec2::ZERO, spin: Vec2::ZERO, level: 60.0, stall: 0.0, felt: Vec3::ZERO, barrel: Vec2::ZERO, boxes: vec![], mounts: vec![], shots: 0, leaving: 0.0, hurt_by: None,
         };
         if class == Class::Vehicle && let Some(t) = spec(&s.kind) {
             (u.speed, u.plate, u.renew, u.battery, u.net, u.sight, u.stealth) = (t.speed, t.plate, t.renew, t.battery, t.net, t.sight, t.stealth);
@@ -282,8 +288,9 @@ impl Unit {
 
     /// Where the guns point.
     pub fn aim(&self) -> f32 { self.pitch }
-    /// One step of flight. `hop` is a height to clear, for buildings in the way.
-    fn drive(&mut self, i: &Intent, t: &Terrain, hop: Option<f32>) {
+    /// One step of flight. `hop` is a height to clear, for buildings in the way, and
+    /// `feel` is whether to sense the ground afresh, which is slow work.
+    fn drive(&mut self, i: &Intent, t: &Terrain, hop: Option<f32>, feel: bool) {
         self.stall = (self.stall - DT).max(0.0);
         let slow = if i.precise { 0.35 } else { 1.0 };
         let ease = |v: &mut f32, to: f32, rate: f32| *v += (to - *v) * (rate * DT).min(1.0);
@@ -309,13 +316,14 @@ impl Unit {
         let now = self.vel.length();
         // Too fast, it slows to its top speed over a few moments.
         if now > top { self.vel *= top.max(pace * (1.0 - 1.05 * DT)).min(now) / now; }
-        self.hover(t, i.lift != 0.0);
+        if feel { self.hover(t, i.lift != 0.0); }
+        self.vel.y += self.felt.x * DT;
         if let Some(clear) = hop {
             let short = clear - (self.pos.y + self.belly() + self.vel.y * 0.4);
             if short > 0.0 { self.vel.y += short * 0.25 / 0.1 * 10.0 * DT; if self.vel.y > 30.0 { self.vel *= 30.0 / self.vel.y; } }
         }
         self.pos += self.vel * DT;
-        self.lean(t, i.lift != 0.0, hop.is_some());
+        self.lean(t, i.lift != 0.0, hop.is_some(), feel);
         t.clamp(&mut self.pos);
         let floor = t.height(self.pos.x, self.pos.z) - self.belly() + 0.3;
         if self.pos.y < floor { self.pos.y = floor; self.vel.y = self.vel.y.max(0.0); }
@@ -346,22 +354,24 @@ impl Unit {
             }
         }
         let pull = (0.05 * sum / if lifting { 8.0 } else { 40.0 }).min(0.0);
-        self.vel.y += pull.max(up) * 10.0 * DT;
+        self.felt.x = pull.max(up) * 10.0;
     }
     /// Banks into turns, and levels the nose with the ground when left alone.
-    fn lean(&mut self, t: &Terrain, lifting: bool, near: bool) {
-        let r = right(self.yaw) * self.radius;
-        let (a, b) = (t.height(self.pos.x + r.x, self.pos.z + r.z), t.height(self.pos.x - r.x, self.pos.z - r.z));
-        let high = self.pos.y - (a + b) / 2.0;
-        // Close to the ground it lies along it.
-        let slope = ((a - b) / (2.0 * self.radius)).atan() * (1.0 - (high - 4.7) / 10.9).clamp(0.0, 1.0);
-        self.roll += (0.436 * self.spin.x.clamp(-1.0, 1.0) - slope - self.roll).clamp(-0.42, 0.42) * 1.25 * DT;
+    fn lean(&mut self, t: &Terrain, lifting: bool, near: bool, feel: bool) {
+        if feel {
+            let r = right(self.yaw) * self.radius;
+            let (a, b) = (t.height(self.pos.x + r.x, self.pos.z + r.z), t.height(self.pos.x - r.x, self.pos.z - r.z));
+            let high = self.pos.y - (a + b) / 2.0;
+            // Close to the ground it lies along it.
+            self.felt.y = ((a - b) / (2.0 * self.radius)).atan() * (1.0 - (high - 4.7) / 10.9).clamp(0.0, 1.0);
+        }
+        self.roll += (0.436 * self.spin.x.clamp(-1.0, 1.0) - self.felt.y - self.roll).clamp(-0.42, 0.42) * 1.25 * DT;
         self.roll = self.roll.clamp(-0.436, 0.436);
         let pace = flat(self.vel);
         if lifting || pace < 0.6 { return; }
         let way = self.vel * vec3(1.0, 0.0, 1.0) / pace;
-        let rise = if near { 0.0 } else { (1..10).map(|n| { let d = n as f32 * 7.8125; let p = self.pos + way * d; ((t.height(p.x, p.z) - self.pos.y) / d).atan() }).fold(f32::MIN, f32::max) };
-        let want = (rise * way.dot(forward(self.yaw, 0.0))).clamp(-0.87, 0.87);
+        if feel { self.felt.z = if near { 0.0 } else { (1..10).map(|n| { let d = n as f32 * 7.8125; let p = self.pos + way * d; ((t.height(p.x, p.z) - self.pos.y) / d).atan() }).fold(f32::MIN, f32::max) }; }
+        let want = (self.felt.z * way.dot(forward(self.yaw, 0.0))).clamp(-0.87, 0.87);
         // The pilot's own aim holds for three seconds, then lets go over four.
         let hold = (1.0 - (self.level - 3.0) / 4.0).clamp(0.0, 1.0);
         let k = (1.0 - pace / (0.3 * self.top_speed())).max(hold).clamp(0.0, 1.0);
@@ -379,14 +389,25 @@ struct Arc { side: Vec3, radius: f32, angle: f32 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Shot {
+    /// Counts up, so that no two in a battle share one.
+    pub number: u32,
     pub pos: Vec3, pub vel: Vec3, pub team: u8, pub owner: u32, pub weapon: usize, pub gun: Gun, pub twin: bool,
     pub age: f32, pub life: f32,
-    from: Vec3, dir: Vec3, arc: Option<Arc>, fastest: f32,
+    pub from: Vec3, pub dir: Vec3, arc: Option<Arc>, fastest: f32,
+    /// How long its path is, how far what it will hit has strayed from where that
+    /// was expected, and half the way between the two barrels of a double shot.
+    pub length: f32, stray: Vec3, pub apart: Vec3,
     pub mark: Option<Mark>,
     /// Whether it ends against something rather than in the air.
     strikes: bool,
 }
 impl Shot {
+    /// How far it has gone after some time.
+    pub fn flown(&self, t: f32) -> f32 { self.gun.travelled(t, self.fastest) }
+    /// Where it is after some distance, bent towards what it will hit.
+    pub fn at(&self, d: f32) -> Vec3 { self.place(d) + self.stray * (d / self.length.max(1.0)) }
+    /// How far it goes before its path is straight.
+    pub fn bend(&self) -> f32 { self.arc.map_or(0.0, |a| a.radius * a.angle) }
     fn place(&self, d: f32) -> Vec3 {
         let Some(a) = self.arc else { return self.from + self.dir * d };
         let turn = a.radius * a.angle;
@@ -395,7 +416,12 @@ impl Shot {
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BlastKind { Hit, Ground, Wreck }
+pub enum BlastKind { Fire, Ground, Building, Regen }
+impl BlastKind {
+    /// How many seconds it is seen for.
+    pub fn time(self) -> f32 { match self { Self::Fire => 2.3, Self::Ground => 1.8, Self::Building => 4.0, Self::Regen => 3.2 } }
+}
+/// An explosion: `size` is half its width, and `age` is below zero until it starts.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Blast { pub pos: Vec3, pub age: f32, pub size: f32, pub kind: BlastKind }
 #[derive(Clone, Serialize, Deserialize)]
@@ -415,30 +441,30 @@ pub struct Strike {
 pub enum Outcome { #[default] Playing, Won, Lost }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    Fired(usize), Selected(&'static str), Hurt(f32), Killed(String),
+    Fired(&'static str, usize), Selected(&'static str), /// The player was hit: how badly, and how far that throws the view, in degrees.
+    Hurt(f32, f32), Killed(String),
     /// Text for the player, with an optional voice recording.
     Message(String, String), Notice(String),
     /// Something of the player's broke.
     Alert(String),
-    Sound(&'static str, Vec3), Accomplished, Ended(Outcome),
+    Sound(&'static str, Vec3),
+    /// A sound in the player's own cockpit.
+    Warning(&'static str),
+    /// Two vehicles met, this hard from 0 to 1.
+    Crash(f32, Vec3),
+    Accomplished, Ended(Outcome),
 }
 
 /// Formation orders, as on the manual's wingman menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Command { #[default] FireAtWill, GroupFire, CoverMe, CeaseFire }
-impl Command { pub fn label(self) -> &'static str { match self { Self::FireAtWill => "Fire at will", Self::GroupFire => "Group fire", Self::CoverMe => "Cover me", Self::CeaseFire => "Cease fire" } } }
+impl Command { pub fn label(self) -> &'static str { match self { Self::FireAtWill => "Fire at Will", Self::GroupFire => "Group Fire", Self::CoverMe => "Cover Me", Self::CeaseFire => "Cease Fire" } } }
 /// Orders to a single wingman, given from the map.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Order { FlyTo(Vec3), Sentry(Vec3), Attack(u32) }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct Light { on: bool, fired: bool, since: f32, spent: bool }
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub(crate) enum Goal { Hold, Go(Vec3), Hunt(u32), Guard(Vec3), Leave(Vec3) }
-
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct Squad { team: u8, name: String, plan: Option<String>, step: usize, since: f32, goal: Goal, until: f32, waypoint: usize }
 
 /// Limits used by the training mission.
 #[derive(Clone, Serialize, Deserialize)]
@@ -483,7 +509,7 @@ pub struct World {
     /// The player may leave, though the mission can still go wrong.
     boarding: bool,
     /// When the player's tank was lost.
-    fallen: Option<f32>,
+    pub fallen: Option<f32>,
     pub time: f32,
     pub difficulty: usize,
     pub saves: u32,
@@ -505,7 +531,7 @@ pub struct World {
     pub tracked: bool,
     pub(crate) seen: HashSet<String>,
     lights: HashMap<String, Light>,
-    pub(crate) squads: Vec<Squad>,
+    ai: ai::Ai,
     pub(crate) finished: HashSet<String>,
     /// At the start: tanks, trucks, buildings and targets, for the enemy and then us.
     totals: [[u32; 4]; 2],
@@ -513,6 +539,7 @@ pub struct World {
     /// The top speed of the fastest vehicle so far, which rockets must outrun.
     fastest: f32,
     pub(crate) tick: u64,
+    fired: u32,
     seed: u32,
 }
 
@@ -543,7 +570,7 @@ impl World {
             terrain, mission, units, wrecks: vec![], ruins, reserve, away: vec![], parked, doors: vec![], shots: vec![], mines: vec![], strikes: vec![], blasts: vec![],
             target: None, target_locked: false, waypoint: None, outcome: Outcome::Playing, accomplished: false, boarding: false, fallen: None, time: 0.0, difficulty: difficulty.min(4), saves: 0,
             active_sensors: true, command: Command::FireAtWill, orders: HashMap::new(), rules: Rules { free_ammo: difficulty == 0, ..Default::default() }, standing,
-            sight: HashMap::new(), shown: HashMap::new(), visible: HashSet::new(), tracked: false, lights: HashMap::new(), squads: vec![], finished: HashSet::new(), totals, fastest, tick: 0, seed,
+            sight: HashMap::new(), shown: HashMap::new(), visible: HashSet::new(), tracked: false, lights: HashMap::new(), ai: Default::default(), finished: HashSet::new(), totals, fastest, tick: 0, fired: 0, seed,
         };
         w.enter_bases();
         w.muster();
@@ -615,15 +642,6 @@ impl World {
         Some(vec3(p.x, self.terrain.height(p.x, p.y), p.y))
     }
 
-    /// Groups vehicles by name, so that each group can follow a plan.
-    fn muster(&mut self) {
-        for u in self.units.iter().filter(|u| u.class == Class::Vehicle && !u.wingman && u.id != 0) {
-            if !self.squads.iter().any(|s| s.team == u.team && s.name == u.name) {
-                self.squads.push(Squad { team: u.team, name: u.name.clone(), plan: None, step: 0, since: 0.0, goal: Goal::Hold, until: 0.0, waypoint: 0 });
-            }
-        }
-    }
-
     // ---- Sensors ---------------------------------------------------------
 
     /// How far one unit's sensors find another. Quiet ones reach half as far.
@@ -635,7 +653,7 @@ impl World {
     pub(crate) fn clear(&self, a: &Unit, b: &Unit) -> bool { self.open(a.pos + Vec3::Y * a.radius * 0.5, b.pos + Vec3::Y * b.radius * 0.5) }
     pub(crate) fn open(&self, a: Vec3, b: Vec3) -> bool {
         let n = (a.distance(b) / 46.875).ceil().max(1.0);
-        (1..=n as u32).all(|i| { let p = a.lerp(b, i as f32 / n); p.y > self.terrain.height(p.x, p.z) })
+        (1..=n as u32).all(|i| { let p = a.lerp(b, i as f32 / n); p.y > self.terrain.rough(p.x, p.z) })
     }
     /// How well one unit makes out another. Something that scans gives itself away
     /// through hills; the rest must be in the open.
@@ -709,7 +727,7 @@ impl World {
             "NotPassed" => self.time < n(0)?,
             "Wait" => match n(0) { Some(t) => self.time - since >= t, None => self.on(a(0)?) },
             "IsFinished" => self.finished.contains(a(0)?),
-            "IsExecuting" => self.squads.iter().any(|s| s.plan.as_deref() == a(0) && self.members(&s.name).next().is_some()),
+            "IsExecuting" => self.executing(a(0)?),
             "IsMissionScore" => self.accomplished && self.score().total >= n(0)?,
             "IsCampaignScore" => self.standing.rating >= n(0)?,
             "IsRank" => self.standing.rank.eq_ignore_ascii_case(a(0)?),
@@ -852,182 +870,10 @@ impl World {
         Score { targets, wingmen, tanks, vehicles, buildings, difficulty, saving, total: (base + difficulty + saving).floor(), time: self.time }
     }
 
-    // ---- Computer pilots -------------------------------------------------
-
-    fn nearest(&self, from: Vec3, want: impl Fn(&Unit) -> bool) -> Option<&Unit> { self.units.iter().filter(|u| want(u)).min_by(|a, b| a.pos.distance_squared(from).total_cmp(&b.pos.distance_squared(from))) }
-
-    fn plan_ahead(&mut self) { if self.tick % 60 == 13 { self.command_squads(); } }
-    /// Whether a vehicle has reached the base it was told to land at.
-    fn landed(&self, u: &Unit) -> bool {
-        u.class == Class::Vehicle && !u.wingman && matches!(self.squads.iter().find(|s| s.team == u.team && s.name == u.name).map(|s| s.goal), Some(Goal::Leave(p)) if flat(p - u.pos) < 110.0)
-    }
-
-    fn command_squads(&mut self) {
-        for i in 0..self.squads.len() {
-            let s = self.squads[i].clone();
-            let Some(lead) = self.units.iter().find(|u| u.team == s.team && u.name == s.name).cloned() else {
-                // A squad that is gone has nothing left to do.
-                if let Some(p) = &s.plan && self.away.iter().any(|u| u.name == s.name) { self.finished.insert(p.clone()); }
-                continue;
-            };
-            let best = self.mission.orders.iter().filter(|o| o.team == s.team && self.on(&o.trigger) && o.group.as_deref().is_none_or(|g| matches(g, &s.name)) && !self.finished.contains(&o.plan)).max_by_key(|o| (o.group.is_some(), o.importance)).map(|o| o.plan.clone());
-            let mut n = s.clone();
-            if best != s.plan { (n.plan, n.step, n.since, n.waypoint) = (best, 0, self.time, 0); }
-            if let Some(plan) = n.plan.clone() {
-                let steps = self.mission.plans.get(&plan).cloned().unwrap_or_default();
-                match steps.get(n.step) {
-                    None => { self.finished.insert(plan); n.goal = Goal::Guard(lead.pos); n.plan = None; }
-                    Some(c) => match self.carry_out(c, &mut n, &lead, i) { Some(g) => n.goal = g, None => { n.step = if c.call == "Repeat" { 0 } else { n.step + 1 }; n.since = self.time; n.waypoint = 0; } },
-                }
-            } else if self.time >= n.until || matches!(n.goal, Goal::Hunt(id) if self.unit(id).is_none()) {
-                n.until = self.time + 25.0 + self.random() * 25.0;
-                n.goal = self.improvise(&lead);
-            }
-            self.squads[i] = n;
-        }
-    }
-
-    /// The goal for one step of a plan, or `None` once it is done.
-    fn carry_out(&self, c: &Condition, s: &mut Squad, lead: &Unit, salt: usize) -> Option<Goal> {
-        let a = c.args.first().map(String::as_str);
-        let flat = |p: Vec3| vec2(p.x - lead.pos.x, p.z - lead.pos.z).length();
-        match c.call.as_str() {
-            "FlyTo" => { let p = self.place(a?)?; (flat(p) > 150.0).then_some(Goal::Go(p)) }
-            "FlyAlong" => {
-                let path = self.mission.paths.get(a?)?;
-                loop {
-                    let p = to_engine(*path.get(s.waypoint)?);
-                    let p = vec3(p.x, self.terrain.height(p.x, p.y), p.y);
-                    if flat(p) > 150.0 { return Some(Goal::Go(p)); }
-                    s.waypoint += 1;
-                }
-            }
-            "DestroyGroup" | "DestroyInstallation" => {
-                let t = self.nearest(lead.pos, |u| u.team != lead.team && c.args.iter().any(|n| matches(n, &u.name)))?;
-                Some(Goal::Hunt(t.id))
-            }
-            "ProtectGroup" | "ProtectInstallation" => {
-                if self.time - s.since > 120.0 { return None; }
-                let v: Vec<Vec3> = c.args.iter().filter_map(|n| self.members(n).next()).map(|u| u.pos).collect();
-                v.get((salt + s.step) % v.len().max(1)).map(|p| Goal::Guard(*p))
-            }
-            "Land" => {
-                let base = self.nearest(lead.pos, |u| u.team == lead.team && (u.kind.ends_with("Spaceship") || u.kind.ends_with("Depot")));
-                Some(base.map_or(Goal::Guard(lead.pos), |b| Goal::Leave(b.pos)))
-            }
-            "Wait" => match a { None => Some(Goal::Guard(lead.home)), Some(_) => (self.check(c, s.since) != Some(true)).then_some(Goal::Guard(lead.pos)) },
-            "FightBack" => (self.time - s.since < a?.parse::<f32>().unwrap_or(30.0)).then_some(Goal::Guard(lead.pos)),
-            _ => None,
-        }
-    }
-
-    /// With no plan, squads choose for themselves by their side's leanings.
-    fn improvise(&mut self, lead: &Unit) -> Goal {
-        let t = self.mission.federations[lead.team as usize % 3].tendencies;
-        let roll = self.random();
-        let (a, r) = (self.random() * std::f32::consts::TAU, 200.0 + self.random() * 900.0);
-        if lead.guns.is_empty() { return if roll < 0.6 { Goal::Hold } else { Goal::Go(lead.home + vec3(a.cos(), 0.0, a.sin()) * r * 0.4) }; }
-        let foe = |far: f32, want: &dyn Fn(&Unit) -> bool| self.nearest(lead.pos, |u| u.team != lead.team && want(u) && self.seen.contains(&u.name)).filter(|u| u.pos.distance(lead.pos) < far).map(|u| Goal::Hunt(u.id));
-        let weights = [t.idle, t.patrol, t.recon, t.defend, t.attack, t.vehicles, t.buildings];
-        let mut pick = roll * weights.iter().sum::<u32>().max(1) as f32;
-        let choice = weights.iter().position(|&w| { pick -= w as f32; pick < 0.0 }).unwrap_or(1);
-        let patrol = Goal::Go(lead.home + vec3(a.cos(), 0.0, a.sin()) * r);
-        match choice {
-            0 => Goal::Guard(lead.home),
-            2 => Goal::Go(lead.home + vec3(a.cos(), 0.0, a.sin()) * r * 2.5),
-            3 => foe(1800.0, &|u| u.tank()).unwrap_or(patrol),
-            4 => foe(9000.0, &|u| u.tank()).unwrap_or(patrol),
-            5 => foe(6000.0, &|u| u.class == Class::Vehicle && !u.tank()).unwrap_or(patrol),
-            6 => foe(9000.0, &|u| u.class != Class::Vehicle).unwrap_or(patrol),
-            _ => patrol,
-        }
-    }
-
-    fn think(&self, i: usize) -> (Intent, Option<u32>, usize) {
-        let u = &self.units[i];
-        let mut cmd = Intent::default();
-        let steer = |to: Vec3| to.dot(right(u.yaw)).atan2(to.dot(forward(u.yaw, 0.0)));
-        let fly = |cmd: &mut Intent, p: Vec3, near: f32| {
-            let to = vec3(p.x - u.pos.x, 0.0, p.z - u.pos.z);
-            if to.length() > near { let e = steer(to); cmd.aim_rate.x = (e * 2.0).clamp(-0.8, 0.8); cmd.drive.y = (to.length() / 200.0).min(1.0) * if e.abs() < 1.2 { 1.0 } else { 0.25 };
-                // The bubble glides a long way, so shed speed that leads elsewhere.
-                let drift = u.vel.dot(right(u.yaw)) / u.top_speed();
-                cmd.drive.x = (-drift * 1.5).clamp(-0.8, 0.8);
-                if u.vel.dot(to.normalize()) > 6.0 + to.length() * 0.35 { cmd.drive.y = -0.6; }
-                cmd.drive = cmd.drive.clamp_length_max(1.0);
-            } else { cmd.drive = -vec2(u.vel.dot(right(u.yaw)), u.vel.dot(forward(u.yaw, 0.0))) / u.top_speed() * 2.0; cmd.drive = cmd.drive.clamp_length_max(1.0); }
-            // Hop over anything solid in the way.
-            let ahead = u.pos + vec3(u.vel.x, 0.0, u.vel.z) * 0.9;
-            if self.units.iter().any(|b| b.class != Class::Vehicle && b.gap(ahead) < 9.0 && !(b.team == u.team && b.kind.ends_with("Spaceship"))) { cmd.lift = 1.0; }
-        };
-        let still = (self.rules.enemies_still && u.team != self.units[0].team) || (self.rules.turrets_off && u.class == Class::Turret);
-        if u.class == Class::Building || still { return (cmd, None, 0); }
-
-        // Members spread out around their squad's goal.
-        let spread = { let k = u.id as f32 * 2.4; vec3(k.cos(), 0.0, k.sin()) * 45.0 };
-        let (mut goal, mut hold_fire, mut only) = (Goal::Hold, false, None);
-        if u.wingman {
-            let p = &self.units[0];
-            let slot = self.units[1..i].iter().filter(|w| w.wingman).count();
-            let side = if slot % 2 == 0 { -1.0 } else { 1.0 } * (slot / 2 + 1) as f32;
-            goal = Goal::Guard(p.pos + right(p.yaw) * side * 46.0 - forward(p.yaw, 0.0) * 34.0 * side.abs());
-            match self.orders.get(&u.id) {
-                Some(Order::FlyTo(at)) => { goal = Goal::Go(*at); hold_fire = true; }
-                Some(Order::Sentry(at)) => goal = Goal::Guard(*at),
-                Some(Order::Attack(id)) => goal = Goal::Hunt(*id),
-                None => match self.command {
-                    Command::FireAtWill => {}
-                    Command::GroupFire => only = self.target,
-                    Command::CoverMe => only = p.hurt_by.filter(|h| self.time - h.1 < 12.0).map(|h| h.0),
-                    Command::CeaseFire => hold_fire = true,
-                },
-            }
-            if only.is_none() && matches!(self.command, Command::GroupFire | Command::CoverMe) && self.orders.get(&u.id).is_none() { hold_fire = true; }
-        } else if u.class == Class::Vehicle && let Some(s) = self.squads.iter().find(|s| s.team == u.team && s.name == u.name) {
-            goal = match s.goal { Goal::Go(p) => Goal::Go(p + spread), Goal::Guard(p) => Goal::Guard(p + spread), g => g };
-        }
-
-        if !u.guns.is_empty() && !hold_fire {
-            let reach = match (u.class, goal) { (Class::Turret, _) => 800.0, (_, Goal::Go(_) | Goal::Leave(_)) => 450.0, _ => 950.0 };
-            let hunted = if let Goal::Hunt(id) = goal { self.unit(id) } else { None };
-            let foe = only.or(self.orders.get(&u.id).and(hunted).map(|h| h.id)).and_then(|id| self.unit(id)).filter(|f| f.pos.distance(u.pos) < 1400.0)
-                .or_else(|| if only.is_some() { None } else { self.nearest(u.pos, |f| f.team != u.team && f.pos.distance_squared(u.pos) < reach * reach && f.class != Class::Building && self.detects(u, f)) })
-                .or_else(|| hunted.filter(|h| h.pos.distance(u.pos) < 700.0));
-            if let Some(f) = foe {
-                let dist = f.pos.distance(u.pos).max(1.0);
-                // Heavy weapons for buildings, missiles at range, guns close in.
-                let has = |k: usize| (0..u.guns.len()).find(|&s| u.guns[s].kind == k && u.usable(s));
-                let slot = if f.class != Class::Vehicle { has(PLASMA).filter(|_| dist < 240.0).or(has(MISSILE)) } else if dist > 260.0 && !f.stealthy() && (self.time * 0.21 + u.id as f32 * 0.7).fract() < 0.3 { has(MISSILE) } else { None }.or(has(RAIL)).or(has(ROCKETS)).or(has(MISSILE)).unwrap_or(0);
-                let w = &u.guns[slot];
-                let to = f.centre() + f.vel * (dist / w.top.max(200.0)) - u.centre();
-                let (err, perr) = (steer(to), (to.y / to.length().max(1.0)).asin() - u.aim());
-                let side = if (self.time * 0.3 + u.id as f32 * 1.7).sin() > 0.0 { 0.6 } else { -0.6 };
-                let stand = if f.class == Class::Vehicle { 220.0 } else { 140.0 };
-                // Counter the glide, or it would sail straight past.
-                let (across, closing) = (u.vel.dot(right(u.yaw)) / u.top_speed(), u.vel.dot(forward(u.yaw, 0.0)) / u.top_speed());
-                cmd.drive = vec2((side * 0.7 - across) * 1.5, (((dist - stand) / 250.0).clamp(-0.4, 0.7) - closing) * 1.5).clamp_length_max(1.0);
-                let skill = 0.55 + 0.05 * (u.skill + if u.team == self.units[0].team { 2 } else { self.difficulty as i32 }).clamp(-5, 6) as f32;
-                cmd.aim_rate = vec2((err * 2.2).clamp(-skill, skill), (perr * 3.0).clamp(-skill, skill));
-                let steady = (f.radius * 0.7 / dist).clamp(0.02, 0.12);
-                cmd.fire = err.abs() < steady && perr.abs() < steady && (self.time * 0.8 + u.id as f32).sin() > -0.1;
-                return (cmd, Some(f.id), slot);
-            }
-        }
-        match goal {
-            Goal::Hold => {}
-            Goal::Go(p) => fly(&mut cmd, p, 40.0),
-            Goal::Guard(p) => fly(&mut cmd, p, if u.wingman { 22.0 } else { 90.0 }),
-            Goal::Leave(p) => fly(&mut cmd, p, 5.0),
-            Goal::Hunt(id) => if let Some(t) = self.unit(id) { fly(&mut cmd, t.pos, 200.0) },
-        }
-        cmd.aim_rate.y = (-u.pitch * 2.0).clamp(-0.5, 0.5);
-        (cmd, None, u.slot)
-    }
-
     // ---- Combat ----------------------------------------------------------
 
-    /// Fires if it can. Gives the kind of weapon that went off.
-    fn fire(&mut self, i: usize, target: Option<u32>, ev: &mut Vec<Event>) -> Option<usize> {
+    /// Fires if it can.
+    fn fire(&mut self, i: usize, target: Option<u32>, ev: &mut Vec<Event>) -> Option<()> {
         let u = &self.units[i];
         let g = u.gun()?;
         if u.since_shot < g.reload || !u.usable(u.slot) { return None; }
@@ -1059,9 +905,12 @@ impl World {
             }
             MINE => { self.mines.push(Mine { pos: from, fall: from.y, team, owner: id, damage: g.damage, age: 0.0 }); }
             _ => {
-                let s = self.shoot(i, g, barrels == 2, from, dir, target);
+                let mut s = self.shoot(i, g, barrels == 2, from, dir, target);
+                s.length = s.flown(s.life);
+                if barrels == 2 { s.apart = right(yaw) * (mount(1).x - mount(0).x) / 2.0; }
                 // Nothing goes off with something right in front of the muzzle.
                 if s.strikes && s.life * s.gun.top < 16.0 && s.mark.is_none() { return None; }
+                self.fired += 1;
                 self.shots.push(s);
             }
         }
@@ -1070,9 +919,13 @@ impl World {
         u.shots = u.shots.wrapping_add(1);
         u.energy -= g.energy * barrels as f32;
         if g.rounds > 0 && !(i == 0 && self.rules.free_ammo) { u.ammo[u.slot] -= 1; }
-        if i != 0 { ev.push(Event::Sound(WEAPONS[g.kind].sound, from)); }
+        let sound = match g.kind { RAIL if u.class == Class::Turret => "WeapRail3", RAIL if barrels == 2 => "WeapRail2", k => WEAPONS[k].sound };
+        ev.push(if i == 0 { Event::Fired(sound, g.kind) } else { Event::Sound(sound, from) });
+        // The pilot is warned of missiles, if anything is there to see them.
+        if g.kind == MISSILE && target == Some(self.units[0].id) && i != 0 && self.units[0].active { ev.push(Event::Warning("Alarm05")); }
+        let u = &mut self.units[i];
         if i == 0 && !u.usable(u.slot) && let Some(n) = (0..u.guns.len()).filter(|&n| u.usable(n)).min_by_key(|&n| u.guns[n].kind) { u.slot = n; ev.push(Event::Selected(WEAPONS[u.guns[n].kind].name)); }
-        Some(g.kind)
+        Some(())
     }
     /// Where a tank's laser meets the ground or a building.
     fn spot(&self, i: usize) -> Option<Vec3> {
@@ -1086,7 +939,7 @@ impl World {
         // Turning takes a while, and the path must clear the hills.
         let turn = { let a = right(l.yaw - l.barrel.x).dot(way).atan2(forward(l.yaw - l.barrel.x, 0.0).dot(way)); a.abs().to_degrees() / 25.0 };
         let n = (flat(way) / 100.0).ceil().max(1.0) as u32;
-        let ridge = (0..=n).map(|i| { let p = from + way * (i as f32 / n as f32); self.terrain.height(p.x, p.z) }).fold(f32::MIN, f32::max);
+        let ridge = (0..=n).map(|i| { let p = from + way * (i as f32 / n as f32); self.terrain.rough(p.x, p.z) }).fold(f32::MIN, f32::max);
         let high = (from.y.max(self.terrain.height(to.x, to.z) + 23.4) + 234.4).max(ridge + 78.1);
         let total = ((flat(way) + (high - from.y) + (high - to.y)) / 320.0).min(65.5);
         // Any enemy sensor tower near the way calls a satellite down on it.
@@ -1105,7 +958,7 @@ impl World {
     fn shoot(&self, i: usize, gun: Gun, twin: bool, from: Vec3, dir: Vec3, target: Option<u32>) -> Shot {
         let u = &self.units[i];
         let easy = i == 0 && self.difficulty == 0;
-        let mut s = Shot { pos: from, vel: dir * gun.top, team: u.team, owner: u.id, weapon: gun.kind, gun, twin, age: 0.0, life: gun.time(gun.range, self.fastest), from, dir, arc: None, fastest: self.fastest, mark: None, strikes: false };
+        let mut s = Shot { number: self.fired, length: gun.range, stray: Vec3::ZERO, apart: Vec3::ZERO, pos: from, vel: dir * gun.top, team: u.team, owner: u.id, weapon: gun.kind, gun, twin, age: 0.0, life: gun.time(gun.range, self.fastest), from, dir, arc: None, fastest: self.fastest, mark: None, strikes: false };
         // Missiles turn towards where a locked target will be, but no further once
         // they are off. Stealth tanks and buildings can't be locked.
         if gun.kind == MISSILE && let Some(t) = target.and_then(|id| self.unit(id)).filter(|t| t.class == Class::Vehicle && t.team != u.team && !t.stealthy()) {
@@ -1123,8 +976,7 @@ impl World {
                 when = next;
                 if done { break; }
             }
-            let _ = length;
-            s.life = when;
+            (s.life, s.length) = (when, length);
             s.mark = Some(Mark { id: t.id, at: Vec3::ZERO, luck: 0.0, follow: easy });
         }
         let step = 1.0 / 60.0;
@@ -1171,7 +1023,7 @@ impl World {
 
     pub fn step(&mut self, intent: &Intent) -> Vec<Event> {
         let mut ev = vec![];
-        self.blasts.retain_mut(|b| { b.age += DT; b.age < 1.0 });
+        self.blasts.retain_mut(|b| { b.age += DT; b.age < b.kind.time() });
         if self.outcome != Outcome::Playing { return ev; }
         self.time += DT;
         self.tick += 1;
@@ -1189,8 +1041,8 @@ impl World {
             ev.extend(p.gun().map(|g| Event::Selected(WEAPONS[g.kind].name)));
         }
         if self.tick % (8 * TICK) == 7 { self.look(); }
-        if self.tick % (256 * TICK) == 9 && self.tracked { ev.push(Event::Notice("Enemy sensors are tracking you".into())); ev.push(Event::Sound("Alarm04", self.units[0].pos)); }
-        self.plan_ahead();
+        if self.tick % (256 * TICK) == 9 && self.tracked { ev.push(Event::Notice("Enemy sensors are tracking you".into())); ev.push(Event::Warning("Alarm04")); }
+        self.lead(&mut ev);
         let live = self.target.is_some_and(|id| self.visible.contains(&id) && self.unit(id).is_some());
         if !live { self.target_locked = false; }
         if intent.next_target { self.target = self.pick_target(true); self.target_locked = true; } else if !self.target_locked && (self.tick % 24 == 0 || !live) { self.target = self.pick_target(false); }
@@ -1208,9 +1060,12 @@ impl World {
                 u.pos.y = u.pos.y.max(self.terrain.height(u.pos.x, u.pos.z) - u.belly() + 0.5);
                 continue;
             }
+            // The player's tank feels the ground all the time. The others make do with
+            // the original's ten times a second.
+            let feel = i == 0 || (self.tick + self.units[i].id as u64).is_multiple_of(TICK);
             let hop = self.hop(i);
-            self.units[i].drive(&cmd, &self.terrain, hop);
-            if cmd.fire && let Some(w) = self.fire(i, target, &mut ev) && i == 0 { ev.push(Event::Fired(w)); }
+            self.units[i].drive(&cmd, &self.terrain, hop, feel);
+            if cmd.fire { self.fire(i, target, &mut ev); }
         }
         self.run_doors();
         self.bump(&mut ev);
@@ -1218,7 +1073,7 @@ impl World {
         self.run_mines(&mut ev);
         self.run_strikes(&mut ev);
         self.clear_up(&mut ev);
-        if self.tick % (16 * TICK) == 5 { self.rebuild(); }
+        if self.tick % (16 * TICK) == 5 { self.rebuild(&mut ev); }
         // The end comes a moment after the player's tank does.
         if self.units[0].dead && self.fallen.is_none() { self.fallen = Some(self.time); }
         if self.fallen.is_some_and(|t| self.time > t + 2.5) { self.end(Outcome::Lost, "", "", &mut ev); }
@@ -1280,10 +1135,11 @@ impl World {
             let (inside, outside) = (b.to_world(d.inside), b.to_world(d.outside));
             let out = (vec3(outside.x - inside.x, 0.0, outside.z - inside.z)).normalize_or(forward(b.yaw, 0.0));
             let (name, team) = (b.name.clone(), b.team);
+            let next = if self.tick.is_multiple_of(16 * TICK) { self.parked.iter().find(|u| u.team == team && u.base.as_ref() == Some(&name) && self.leaves(u)).map(|u| u.id) } else { None };
             let d = &mut self.doors[k];
             match d.user {
                 // The queue is looked at every 1.6 seconds.
-                None => d.user = self.parked.iter().find(|u| u.team == team && u.base.as_ref() == Some(&name)).map(|u| u.id).filter(|_| self.tick.is_multiple_of(16 * TICK)),
+                None => d.user = next,
                 Some(_) if d.closing => { d.open -= DT / 2.5; if d.open <= 0.0 { (d.open, d.closing, d.user) = (0.0, false, None); } }
                 Some(id) if d.open < 1.0 => {
                     d.open += DT / 2.5;
@@ -1307,8 +1163,10 @@ impl World {
     }
 
     /// Buildings and tanks that a side renews.
-    fn rebuild(&mut self) {
+    fn rebuild(&mut self, ev: &mut Vec<Event>) {
         let now = self.time;
+        let down = |w: &Self| w.units.iter().chain(&w.wrecks).filter(|u| u.class != Class::Vehicle).flat_map(|u| u.sections.iter().enumerate().filter(|p| p.1.down).map(|p| (u.id, p.0))).collect::<Vec<_>>();
+        let was = down(self);
         let after = |f: &crate::assets::scenario::Federation| f.regen_buildings;
         let mut back = vec![];
         for (i, u) in self.wrecks.iter_mut().enumerate().filter(|(_, u)| u.class != Class::Vehicle && !u.target) {
@@ -1321,23 +1179,29 @@ impl World {
             let Some(t) = after(&self.mission.federations[u.team as usize % 3]) else { continue };
             for p in u.sections.iter_mut().filter(|p| p.down && now - p.since > t.max(1.5)) { *p = Part::default(); }
         }
+        let still = down(self);
+        for (id, i) in was.into_iter().filter(|x| !still.contains(x)) {
+            let Some(u) = self.unit(id) else { continue };
+            let Some((lo, hi)) = u.boxes.iter().filter(|b| b.section == i).map(|b| (b.low, b.high)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) else { continue };
+            let (mut pos, size) = (u.to_world((lo + hi) / 2.0), (hi - lo).max_element() * 1.9);
+            pos.y = self.terrain.height(pos.x, pos.z) + 0.2 * size;
+            self.blasts.push(Blast { pos, age: 0.0, size, kind: BlastKind::Regen });
+            ev.push(Event::Sound("Teleport", pos));
+        }
     }
 
     fn clear_up(&mut self, ev: &mut Vec<Event>) {
-        // Those told to land leave the field once they reach a base.
-        for i in (1..self.units.len()).rev() {
-            if self.landed(&self.units[i]) { let u = self.units.remove(i); self.away.push(u); }
-        }
+        self.take_in();
         let mine = self.units[0].team;
         for i in (0..self.units.len()).rev() {
             if self.units[i].alive() || (i == 0 && self.fallen.is_some()) { continue; }
             let u = self.units[i].clone();
             if u.class == Class::Vehicle {
-                self.blasts.push(Blast { pos: u.centre(), age: 0.0, size: u.radius * 2.2, kind: BlastKind::Wreck });
+                self.blasts.push(Blast { pos: u.pos, age: 0.0, size: u.radius * 2.6, kind: BlastKind::Fire });
                 ev.push(Event::Sound(if i == 0 { "ExplPlayersTank4" } else { "ExplEnemyTank3" }, u.pos));
             }
-            if i == 0 { continue; } // the player's tank stays, for the camera
-            if u.team != mine { ev.push(Event::Killed(u.kind.clone())); } else if u.wingman { ev.push(Event::Notice(format!("{} was killed", if u.callsign.is_empty() { "Wingman" } else { &u.callsign }))); }
+            if i == 0 { self.fallen = Some(self.time); continue; } // it stays, for the camera
+            if u.team != mine { ev.push(Event::Killed(u.kind.clone())); } else if u.wingman { ev.push(Event::Message(format!("{} was killed", if u.callsign.is_empty() { "Wingman" } else { &u.callsign }), "IngameWingmanKilled.wav".into())); }
             self.units.remove(i);
             self.orders.remove(&u.id);
             // A lost tank comes back out of one of its side's bases.
@@ -1364,7 +1228,7 @@ impl World {
             if !(corner(a, b) || corner(b, a) || a.gap(b.centre()) < 0.0) { continue; }
             let n = (vec3(b.pos.x - a.pos.x, 0.0, b.pos.z - a.pos.z)).normalize_or(Vec3::X);
             let push = ((a.vel - b.vel).dot(n) * 1.3).max(4.7);
-            if (i == 0 || a.stall <= 0.0) && a.stall <= 0.0 { ev.push(Event::Sound("Collis02", a.pos)); }
+            if a.stall <= 0.0 { ev.push(Event::Crash((push / 122.0).min(1.0), if i == 0 { a.pos } else { (a.pos + b.pos) / 2.0 })); }
             for (k, sign) in [(i, -1.0), (j, 1.0)] {
                 let u = &mut self.units[k];
                 if u.stall > 1.0 { u.pos += n * sign * 2.0 * DT; continue; }
@@ -1383,13 +1247,14 @@ impl World {
     /// Whether a unit counts as the player's own, for `harm`.
     fn close(&self, id: u32, team: u8) -> bool { id == 0 || self.unit(id).is_some_and(|u| u.wingman || (u.class == Class::Turret && team == self.units[0].team)) }
 
-    fn hurt(&mut self, k: usize, faces: &[Face], amount: f32, owner: u32, ev: &mut Vec<Event>) {
+    fn hurt(&mut self, k: usize, faces: &[Face], amount: f32, owner: u32, jolt: f32, ev: &mut Vec<Event>) {
         if amount <= 0.0 || (self.outcome == Outcome::Won) { return; }
+        self.felt(k, owner);
         let (luck, now) = (self.random(), self.time);
         let u = &mut self.units[k];
         let news = u.damage(faces, amount, luck);
         u.hurt_by = Some((owner, now));
-        if k == 0 { ev.push(Event::Hurt(amount * 2.0)); ev.extend(news.into_iter().map(Event::Alert)); }
+        if k == 0 { ev.push(Event::Hurt(amount * 2.0, jolt)); ev.extend(news.into_iter().map(Event::Alert)); }
     }
     /// Damage to one section of a building, and what falls with it.
     fn hurt_building(&mut self, k: usize, section: usize, amount: f32, owner: u32, ev: &mut Vec<Event>) {
@@ -1400,6 +1265,9 @@ impl World {
         let Some(p) = u.sections.get_mut(section).filter(|p| !p.down) else { return };
         p.damage += amount;
         u.hurt_by = Some((owner, now));
+        self.felt(k, owner);
+        let u = &mut self.units[k];
+        let p = &u.sections[section];
         if p.damage * n as f32 <= total { return; }
         let mut fallen = vec![section];
         (u.sections[section].down, u.sections[section].since) = (true, now);
@@ -1414,8 +1282,10 @@ impl World {
         for i in fallen {
             let u = &self.units[k];
             let near = u.boxes.iter().filter(|b| b.section == i).map(|b| (b.low, b.high)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
-            let (at, size) = near.map_or((u.pos, u.radius), |(lo, hi)| (u.to_world(vec3((lo.x + hi.x) / 2.0, (hi.y - lo.y) * 0.4, (lo.z + hi.z) / 2.0)), (hi - lo).max_element() * 0.95));
-            self.blasts.push(Blast { pos: at, age: 0.0, size, kind: BlastKind::Wreck });
+            let size = near.map_or(u.radius, |(lo, hi)| (hi - lo).max_element()) * 1.9;
+            let mut at = near.map_or(u.pos, |(lo, hi)| u.to_world((lo + hi) / 2.0));
+            at.y = self.terrain.height(at.x, at.z) + 0.2 * size;
+            self.blasts.push(Blast { pos: at, age: 0.0, size, kind: BlastKind::Building });
             ev.push(Event::Sound("ExplBuilding1", at));
         }
         // Whatever is parked there may be lost with it.
@@ -1436,13 +1306,12 @@ impl World {
             let was = s.pos;
             let before = s.age;
             s.age += DT;
-            let part = (s.age / s.life).min(1.0);
-            let mut p = s.place(s.gun.travelled(s.age.min(s.life), s.fastest));
             // It was settled what this meets, so it's drawn to end up there.
             if let Some(m) = s.mark && let Some(t) = self.unit(m.id) && (m.follow || s.strikes) {
                 let end = if m.follow { t.centre() } else { t.pos + m.at };
-                p += (end - s.place(s.gun.travelled(s.life, s.fastest))) * part * part;
+                s.stray = end - s.place(s.length);
             }
+            let p = s.at(s.flown(s.age.min(s.life)));
             s.pos = p;
             if p != was { s.vel = (p - was) / DT; }
             // Plasma scorches whatever it passes, twice a second.
@@ -1451,11 +1320,12 @@ impl World {
                     let u = &self.units[k];
                     if u.id == s.owner || Some(u.id) == s.mark.map(|m| m.id) || u.class != Class::Vehicle || u.dead { continue; }
                     let f = 1.0 - u.centre().distance(s.pos) / (u.radius + 28.1);
-                    if f > 0.0 { let (faces, amount) = (u.faces(s.pos, true), self.strength(&s, u) * f); self.hurt(k, &faces, amount.floor(), s.owner, ev); }
+                    if f > 0.0 { let (faces, amount) = (u.faces(s.pos, true), self.strength(&s, u) * f); self.hurt(k, &faces, amount.floor(), s.owner, 0.0, ev); }
                 }
             }
             if s.age < s.life { self.shots.push(s); continue; }
             let hit = s.mark.and_then(|m| self.units.iter().position(|u| u.id == m.id && u.alive()));
+            if hit.is_none() { self.missed(s.owner); }
             if let Some(k) = hit {
                 let u = &self.units[k];
                 let amount = self.strength(&s, u);
@@ -1464,7 +1334,7 @@ impl World {
                     // A missile that guessed wrong still hurts a little.
                     let miss = if s.weapon == MISSILE { (2.0 - s.pos.distance(u.centre()) / (1.2 * u.radius)).clamp(0.15, 1.0) } else { 1.0 };
                     let faces = u.faces(s.pos, two);
-                    self.hurt(k, &faces, (amount * miss).floor(), s.owner, ev);
+                    self.hurt(k, &faces, (amount * miss).floor(), s.owner, match s.weapon { MISSILE => 1.8, PLASMA => 0.0, _ => 0.5 }, ev);
                 } else {
                     // Rail guns and rockets go straight through anything unarmoured.
                     let section = u.nearest_part(s.pos).1;
@@ -1473,10 +1343,20 @@ impl World {
                     if s.team != team { self.shown.insert(id, (team, self.time + 6.0)); }
                     self.hurt_building(k, section, (amount * k2).floor(), id, ev);
                 }
-            } else if !s.strikes && s.arc.is_none() { continue; }
-            let size = match s.weapon { MISSILE => 14.0, PLASMA => 20.0, _ => 6.0 };
-            self.blasts.push(Blast { pos: s.pos, age: 0.0, size, kind: if hit.is_some() { BlastKind::Hit } else { BlastKind::Ground } });
-            ev.push(Event::Sound(if s.weapon == MISSILE { "ExplMissTarget" } else if hit.is_some() { "ExplHitTarget" } else { "ExplHitGround" }, s.pos));
+            }
+            let low = s.pos.y - self.terrain.height(s.pos.x, s.pos.z) < 7.8;
+            let aimed = s.arc.is_some();
+            let (look, sound) = match s.weapon {
+                PLASMA => continue,
+                MISSILE if hit.is_some() || aimed => (Some(BlastKind::Fire), "ExplMissTarget"),
+                MISSILE if low => (Some(BlastKind::Ground), "ExplMissGround2"),
+                MISSILE => (Some(BlastKind::Fire), "ExplMissAir"),
+                _ if hit.is_some() => (None, "ExplHitTarget"),
+                _ if low => (None, "ExplHitGround"),
+                _ => continue,
+            };
+            if let Some(kind) = look { self.blasts.push(Blast { pos: s.pos, age: 0.0, size: 23.4, kind }); }
+            ev.push(Event::Sound(sound, s.pos));
         }
     }
     /// What a shot does to a unit, before armour.
@@ -1493,17 +1373,20 @@ impl World {
             m.pos.y = (m.fall - 30.7 * m.age * m.age).max(self.terrain.height(m.pos.x, m.pos.z) + 0.5);
             let hit = self.units.iter().position(|t| t.team != m.team && t.class == Class::Vehicle && t.alive() && t.centre().distance(m.pos) < t.radius + 34.3);
             if hit.is_none() && m.age < 30.0 { self.mines.push(m); continue; }
-            self.blasts.push(Blast { pos: m.pos, age: 0.0, size: 16.0, kind: BlastKind::Hit });
+            self.blasts.push(Blast { pos: m.pos, age: 0.0, size: 12.5, kind: BlastKind::Ground });
             ev.push(Event::Sound("ExplMine", m.pos));
             if let Some(k) = hit {
+                self.mined(k);
                 let amount = (m.damage * self.harm(m.team, self.close(m.owner, m.team), &self.units[k])).floor();
-                self.hurt(k, &[Face::Front, Face::Right, Face::Back, Face::Left], amount, m.owner, ev);
+                self.hurt(k, &[Face::Front, Face::Right, Face::Back, Face::Left], amount, m.owner, 1.8, ev);
             }
         }
     }
 
     fn run_strikes(&mut self, ev: &mut Vec<Event>) {
         for mut s in std::mem::take(&mut self.strikes) {
+            // A countdown is heard at the target for the last seconds.
+            if s.eta > 3.71 && s.eta - DT <= 3.71 && s.caught.is_none() { ev.push(Event::Sound("WeapLaserCount2", s.pos)); }
             s.eta -= DT;
             if s.wait > 0.0 { s.wait -= DT; self.strikes.push(s); continue; }
             // It goes where the laser points, if that stays near the first mark.
@@ -1518,18 +1401,23 @@ impl World {
             s.at = s.from.lerp(s.pos, done);
             s.at.y = if done < 0.5 { s.from.y + (s.high - s.from.y) * climb(near) } else { s.pos.y + (s.high - s.pos.y) * climb(far) };
             if s.caught.is_some_and(|c| done >= c) {
-                self.blasts.push(Blast { pos: s.at, age: 0.0, size: 30.0, kind: BlastKind::Hit });
-                ev.push(Event::Sound("ExplMissTarget", s.at));
+                self.blasts.push(Blast { pos: s.at, age: 0.0, size: 46.9, kind: BlastKind::Fire });
+                ev.push(Event::Sound("ExplMissAir", s.at));
                 if s.owner == 0 { ev.push(Event::Message("Missile destroyed by enemy satellite".into(), "IngameMissileDestroyed.wav".into())); }
                 continue;
             }
             if s.eta > 0.0 { self.strikes.push(s); continue; }
             // Nothing within 80 metres survives, whoever it belongs to.
-            self.blasts.push(Blast { pos: s.pos, age: 0.0, size: 80.0, kind: BlastKind::Wreck });
-            ev.push(Event::Sound("ExplBuilding1", s.pos));
+            self.blasts.push(Blast { pos: s.pos, age: 0.0, size: 80.0, kind: BlastKind::Building });
+            for (x, z) in [(-53.3, -53.3), (53.3, -53.3), (-53.3, 53.3), (53.3, 53.3)] {
+                let (x, z) = (s.pos.x + x, s.pos.z + z);
+                let age = -0.25 * self.random();
+                self.blasts.push(Blast { pos: vec3(x, self.terrain.height(x, z), z), age, size: 64.0, kind: BlastKind::Building });
+            }
+            ev.push(Event::Sound("ExplSSImpact", s.pos));
             for k in 0..self.units.len() {
                 if self.units[k].dead || self.units[k].gap(s.pos) > 80.0 { continue; }
-                if self.units[k].class == Class::Vehicle { self.hurt(k, &[Face::Front, Face::Right, Face::Back, Face::Left], 1e6, s.owner, ev); self.units[k].dead = true; continue; }
+                if self.units[k].class == Class::Vehicle { self.hurt(k, &[Face::Front, Face::Right, Face::Back, Face::Left], 1e6, s.owner, 1.8, ev); self.units[k].dead = true; continue; }
                 for n in 0..self.units[k].sections.len() {
                     let u = &self.units[k];
                     let p = u.to_local(s.pos);
@@ -1538,14 +1426,6 @@ impl World {
                 }
             }
         }
-        // Wingmen sent somewhere stand watch once they arrive.
-        let done: Vec<(u32, Order)> = self.orders.iter().filter_map(|(id, o)| match (o, self.unit(*id)) {
-            (Order::FlyTo(p), Some(u)) if flat(*p - u.pos) < 96.0 => Some((*id, Order::Sentry(*p))),
-            _ => None,
-        }).collect();
-        self.orders.extend(done);
-        let gone: Vec<u32> = self.orders.iter().filter(|(_, o)| matches!(o, Order::Attack(t) if self.unit(*t).is_none())).map(|(id, _)| *id).collect();
-        for id in gone { self.orders.remove(&id); }
     }
 }
 
@@ -1623,24 +1503,6 @@ mod tests {
         assert!(!msg(&run(&mut w, 1.5, Intent::default()), "gone") && w.units.len() == 1);
         run(&mut w, 1.5, Intent::default());
         assert_eq!(w.units.len(), 2);
-    }
-    #[test]
-    fn squads_follow_plans_and_land() {
-        let mut w = world("#Federation 0\n#TOC\nTrigger=Default\nPlan=Go\nImportance=1\nFixedGroup=Trucks\n#Installation Ship\nCoords=0,60000\nType=USpaceship\n#VehicleGroup Trucks\nCoords=30000,0\nTruckType=Jeep\nNumber=2\n#Plan Go\nFlyAlong(P)\nLand()\n#Path P\n30000,30000\n#Trigger Safe\nIsFinished(Go)\nIsIntact(Trucks,2)\n#Action\nTrigger=Safe\nAction=Win\n");
-        let ev = run(&mut w, 120.0, Intent::default());
-        assert!(w.units.len() == 2 && w.away.len() == 2, "{} {}", w.units.len(), w.away.len());
-        assert!(ev.contains(&Event::Accomplished));
-    }
-    #[test]
-    fn wingmen_follow_and_obey() {
-        let mut w = world("#Wingmen\nTank=UTB\nName=\"A\"\n");
-        run(&mut w, 6.0, Intent { drive: vec2(0.0, 1.0), ..Default::default() });
-        run(&mut w, 8.0, Intent::default());
-        assert!(w.units[1].pos.distance(w.units[0].pos) < 150.0);
-        let id = w.units[1].id;
-        w.orders.insert(id, Order::FlyTo(vec3(900.0, 0.0, 900.0)));
-        run(&mut w, 40.0, Intent::default());
-        assert!(matches!(w.orders[&id], Order::Sentry(_)));
     }
     #[test]
     fn mines_and_designated_strikes_hurt() {

@@ -1,6 +1,7 @@
 //! Checks against a real copy. Skipped unless these point at one:
-//! THUNDER_BRIGADE_GAME (installed folder) and THUNDER_BRIGADE_SETUP (ZOOM installer).
-use thunder_brigade::assets::{audio, cach::Archive, image, inno, model::Model, planet::Planet, scenario::Scenario, source::Source};
+//! THUNDER_BRIGADE_GAME (installed folder), THUNDER_BRIGADE_SETUP (ZOOM installer),
+//! THUNDER_BRIGADE_CD (image of the CD) and THUNDER_BRIGADE_PROGRAM (its TBrigade.exe).
+use thunder_brigade::assets::{audio, cach::Archive, film::Film, image, inno, model::Model, planet::Planet, scenario::Scenario, source::Source};
 use std::path::Path;
 
 fn game() -> Option<Source> { std::env::var_os("THUNDER_BRIGADE_GAME").map(|p| Source::open(Path::new(&p)).unwrap()) }
@@ -20,6 +21,33 @@ fn everything_decodes() {
     for n in m.names.keys() { audio::effect(m.named(n).unwrap()).unwrap_or_else(|e| panic!("{n}: {e}")); }
     let m = a("wrapper.dat");
     for n in m.names.keys().filter(|n| !n.starts_with("HyperText") && !n.ends_with("Font") && *n != "LaserDot") { image::frames(m.named(n).unwrap()).unwrap_or_else(|e| panic!("{n}: {e}")); }
+}
+
+/// All four films must play to the end. The CD's use a codec we don't have, and
+/// a copy may have none at all.
+#[test]
+fn films_decode() {
+    let Some(s) = game() else { return };
+    for f in s.list().map(|f| f.0).filter(|f| f.ends_with(".avi")) {
+        let d = s.read(f).unwrap();
+        // Losing the end is noticed, rather than played up to.
+        assert!(Film::open(d[..d.len() - 1000].to_vec()).is_err(), "{f}");
+        let mut film = match Film::open(d) { Err(e) if e.contains("codec") => continue, r => r.unwrap_or_else(|e| panic!("{f}: {e}")) };
+        assert_eq!((film.w, film.h, film.fps), (512, 384, 15.0), "{f}");
+        let sound = film.sound.as_ref().unwrap_or_else(|| panic!("{f} is silent"));
+        let (pictures, heard) = (film.len() as f32 / film.fps, (sound.samples.len() / sound.channels) as f32 / sound.rate as f32);
+        assert!(heard > pictures - 0.1 && heard < pictures + 3.0, "{f}: {pictures}s of pictures, {heard}s of sound");
+        // A wrong turn in decoding sound soon drifts to one side.
+        let mean = sound.samples.iter().map(|&v| v as f64).sum::<f64>() / sound.samples.len() as f64;
+        assert!(mean.abs() < 200.0 && sound.samples.iter().any(|v| v.abs() > 8000), "{f}: {mean}");
+        let mut changes = 0;
+        let mut last = vec![];
+        for i in 0..film.len() {
+            let px = film.frame(i).unwrap_or_else(|e| panic!("{f}, picture {i}: {e}"));
+            if px != last { changes += 1; last = px.to_vec(); }
+        }
+        assert!(changes > film.len() / 2, "{f}: only {changes} of {} pictures differ", film.len());
+    }
 }
 
 #[test]
@@ -62,6 +90,9 @@ fn every_mission_runs() {
     use thunder_brigade::{input::Intent, shape::Stock, sim::{DT, Standing, World}, terrain::Terrain};
     let Some(s) = game() else { return };
     let list: Vec<String> = s.list().map(|f| f.0.to_string()).filter(|f| f.ends_with(".sce")).collect();
+    // One mission can be picked out, and its progress shown.
+    let only = std::env::var("THUNDER_BRIGADE_ONLY").unwrap_or_default();
+    let list: Vec<String> = list.into_iter().filter(|f| f.contains(&only)).collect();
     let verbose = std::env::var_os("THUNDER_BRIGADE_VERBOSE").is_some();
     let models = &Archive::parse(s.read("3dmodels.dat").unwrap()).unwrap();
     std::thread::scope(|t| for part in list.chunks(list.len().div_ceil(2)) { let s = &s; t.spawn(move || for f in part {
@@ -130,4 +161,37 @@ fn ground_matches_the_unpacked_maps() {
     }
     println!("{checked} tiles match; {near} heights a step off");
     assert!(near * 50 < checked * 4096);
+}
+
+/// What we say must be what the original says, letter for letter. Anything the
+/// original has no words for is listed here.
+#[test]
+fn wording_matches_the_original() {
+    // Controllers, widescreen, importing and the like came later.
+    const OURS: &[&str] = &[];
+    // ZOOM's TBrigade.exe is packed, so this needs the one from the CD.
+    let (Some(s), Some(exe)) = (game(), std::env::var_os("THUNDER_BRIGADE_PROGRAM")) else { return };
+    let mut theirs = std::fs::read(exe).unwrap();
+    theirs.extend(s.read("wrapper.dat").unwrap());
+    let known: std::collections::HashSet<&[u8]> = theirs.split(|b| !(32..127).contains(b)).filter(|t| !t.is_empty()).collect();
+    let mut missing = vec![];
+    for file in ["ai", "bar", "helm", "holo", "hud", "kit", "map", "menu", "options", "pages", "report", "saves", "sim", "training"] {
+        let Ok(text) = std::fs::read_to_string(format!("{}/src/{file}.rs", env!("CARGO_MANIFEST_DIR"))) else { continue };
+        let code = text.split("#[cfg(test)]").next().unwrap();
+        for line in code.lines().map(|l| l.split("//").next().unwrap()) {
+            for (i, t) in line.split('"').enumerate().filter(|(i, _)| i % 2 == 1) {
+                // Names of pictures, sounds and files have no spaces; formatted text is
+                // checked piece by piece.
+                let _ = i;
+                for piece in t.split(['{', '}']).step_by(2).map(str::trim) {
+                    let words = piece.split_whitespace().count() > 1 || (piece.len() > 3 && piece.ends_with([':', '.', '!', '?']));
+                    if !words || !piece.contains(|c: char| c.is_ascii_lowercase()) || OURS.contains(&piece) { continue; }
+                    if !known.iter().any(|k| k.windows(piece.len()).any(|w| w == piece.as_bytes())) { missing.push(format!("{file}: {piece}")); }
+                }
+            }
+        }
+    }
+    missing.sort();
+    missing.dedup();
+    assert!(missing.is_empty(), "not in the original:\n{}", missing.join("\n"));
 }

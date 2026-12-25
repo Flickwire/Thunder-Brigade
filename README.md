@@ -73,21 +73,44 @@ your own symbol to call them back. A click on the small view closes the map.
 
 ### Windows
 
-There's no Windows version yet: it has only been built and tried on Linux.
+Get `thunder-brigade-windows-x86_64.zip` from [Releases](../../releases) and unpack
+it anywhere. Then drag your copy onto `thunder-brigade.exe`: the ZOOM installer, a
+CD image, or the folder the game is installed in, wherever that is. After that, just
+open the program. If it says it's unable to open something, run it in a terminal to see
+why. There, it's the same as on Linux:
+
+    .\thunder-brigade import "C:\Program Files (x86)\Thunder Brigade"
+    .\thunder-brigade
+
+The prompt comes back at once, so wait for the line that starts with *Ready*.
+Settings are kept in `%APPDATA%\thunder-brigade`, and the unpacked game and your
+campaign in `%LOCALAPPDATA%\thunder-brigade`.
+
+**Not yet tried on real Windows.** It has been run under Wine, with software
+rendering: importing, the menu and a mission work there. Real graphics drivers,
+sound, controllers and dragging a file onto the program are untested, so please
+report what you find. The program isn't signed, so Windows may warn about it.
 
 ## What works
 
-This is an early version. The campaign can be played, but it hasn't been tuned
-against the original or tested widely.
+Damage, handling, sensors, scoring and the computer's tanks follow the original's own
+rules and numbers. It hasn't been played widely yet, so expect rough edges.
 
 | Works | Missing or different |
 | --- | --- |
-| All 12 planets, tanks, buildings and wrecks | Water animation, moving parts, some multi-part buildings |
-| 30-mission campaign with ranks and medals, 8 single scenarios, instant action | Guided lessons in the training mission |
-| Mission scripts, enemy plans, wingmen, all six weapons | Damage, handling and enemy skill are estimates, not the original's numbers |
-| Main menu, voiced briefings and debriefings, difficulty levels, map view with wingman orders | Mission editor, saving in mid-battle |
-| Original sound effects, speech and music | Films |
-| Controllers, rumble, mouse and keyboard | Multiplayer, native Steam Input actions |
+| All 12 planets, tanks, buildings with working doors and turrets | |
+| 30-mission campaign with ranks and medals, 8 single scenarios, instant action | Multiplayer, scenario editor |
+| Mission scripts, enemy commanders, wingmen with orders, all six weapons | |
+| Menus, voiced briefings and debriefings, map view, saving in battle, guided training | |
+| Original sound effects, speech and music | |
+| Company logos, intro and ending films from the ZOOM edition | The original CD's films, which use a codec (Indeo) that isn't supported yet |
+| Controllers, rumble, mouse and keyboard, with the original's key layout or a modern one | Native Steam Input actions are [experimental](#steam-input-actions-experimental) |
+
+Made on purpose to be different: widescreen and high resolutions, smooth drawing at
+any frame rate, mouse aiming, controller support, and a zoom for precise aim.
+
+Esc, Enter, Space or a click skips a film. To go straight to the menu every time, start
+with `--nointro`, or set `DisableIntro=1` in the copy's `tbrigade.ini`.
 
 Not working on your copy? Please open an issue saying which edition you have, and
 paste the output of `thunder-brigade survey`.
@@ -100,14 +123,40 @@ Needs Rust, CMake, a C compiler, and SDL's Linux headers. On Debian or Ubuntu:
     cargo build --release
     cargo test
 
+**On Windows:** install Rust, CMake, and Visual Studio's *Desktop development with
+C++*, then run the same two commands.
+
+**For Windows, from Linux:** this is how the version tried under Wine was built.
+
+    sudo apt install mingw-w64 cmake
+    rustup target add x86_64-pc-windows-gnu
+    cargo build --release --target x86_64-pc-windows-gnu
+
+### Steam Input actions (experimental)
+
+Controllers already work through Steam without this. `cargo build --release
+--features steam` adds the game's own list of actions, so that Steam shows *Fire* or
+*Cover Me* to rebind instead of buttons. It needs Valve's library beside the
+program: `libsteam_api.so`, or `steam_api64.dll` on Windows, from the Steamworks SDK
+(1.59 or later). Without the library, or without Steam running, controllers work as
+usual.
+
+**This has never been run with Steam itself**, only with a stand-in for its library.
+The game has no Steam app ID, so it borrows Valve's test app, 480, and Steam will say
+you're playing *Spacewar*; set `SteamAppId` to use another. Valve's library has its own
+licence, for people who have accepted the SDK's terms, so it isn't included here and
+released builds don't have this option on.
+
 ## How it was made
 
-By studying the data files and the printed manual. The game's program was not
-disassembled or decompiled. The file formats are written up in
-[FORMATS.md](FORMATS.md).
+From the data files, the printed manual, and the original running side by side with
+this engine. Its program was also disassembled and decompiled, to learn the rules and
+numbers that can't be seen from outside, such as how damage is shared between armour
+plates. No code from it is here: everything in this repository was written for it. The
+file formats are written up in [FORMATS.md](FORMATS.md).
 
 **Contributing:** please don't submit game files, extracts from them, or code
-derived from disassembling the original.
+copied or translated from the original program.
 
 ## Legal
 
