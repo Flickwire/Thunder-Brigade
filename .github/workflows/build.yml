@@ -38,6 +38,9 @@ jobs:
           gh release upload "$GITHUB_REF_NAME" thunder-brigade-linux-x86_64.tar.gz --clobber
 
   flatpak:
+    # Others' code runs here, so it can't change anything.
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
