@@ -124,7 +124,8 @@ impl Holo {
         let mut go = None;
         let done = if self.over.is_some() { self.over(d, nav, hands, at, k, sound) } else { self.menu(d, nav, at, k, sound) };
         match done { Ok(g) => go = g, Err(e) => self.trouble = Some((e, false)), }
-        if go.is_none() { self.refresh(k); }
+        // Only these change anything, and looking takes time: it reads the disk.
+        if go.is_none() && (nav.ok || nav.back || nav.click || nav.x != 0) { self.refresh(k); }
         self.lines(d);
         go
     }
