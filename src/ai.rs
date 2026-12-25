@@ -176,6 +176,11 @@ impl World {
         if v.is_empty() { return Event::Message("There are no wingmen in formation".into(), "IngameNoWingmen.wav".into()); }
         Event::Message(c.label().into(), match c { Command::FireAtWill => "IngameFireAtWill.wav", Command::GroupFire => "IngameGroupFire.wav", Command::CoverMe => "IngameCoverMe.wav", Command::CeaseFire => "IngameCeaseFire.wav" }.into())
     }
+    /// Calls one wingman back into formation.
+    pub fn recall(&mut self, id: u32) {
+        self.orders.remove(&id);
+        self.ai.pilots.entry(id).or_default().wing = Command::FireAtWill;
+    }
     /// A wingman's orders, as the map lists them.
     pub fn doing(&self, id: u32) -> &'static str {
         match self.orders.get(&id) {

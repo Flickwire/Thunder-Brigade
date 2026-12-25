@@ -49,6 +49,10 @@ Import your copy in desktop mode, then use *Add a Non-Steam Game* and pick
 | RT / LT | Fire / precise aim | Y | Next target |
 | LB / RB | Select weapon | D-pad | Wingman commands |
 | Right stick click | Change view | Menu / View | Pause / finish mission |
+| Left stick click | Toggle map | | |
+
+On the map the right stick moves the pointer, LB / RB zoom, A selects a wingman and
+then gives an order, and B goes back. The left stick still drives.
 
 Any controller Steam knows works, and can be remapped. Mouse and stick aim add
 together, so binding gyro to *mouse* works alongside the sticks.
@@ -62,6 +66,10 @@ together, so binding gyro to *mouse* works alongside the sticks.
 | Left / right button | Fire / precise aim | T | Next target |
 | Q / E, or 1 to 6 | Select weapon | F5 to F8 | Wingman commands |
 | I | Change view | P / F | Pause / finish mission |
+| M | Toggle map | + / - | Zoom the map |
+
+On the map, click a wingman or their status line, then a target, a place to fly to, or
+your own symbol to call them back. A click on the small view closes the map.
 
 ### Windows
 

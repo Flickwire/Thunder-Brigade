@@ -1,5 +1,5 @@
 //! Menus, briefings and campaign progress, drawn with the original's art.
-use crate::{Shell, hud::{Pen, wrap}, mixer::Audio, render::{Batch, Camera, Renderer, Scene, Layers}};
+use crate::{Shell, hud::{Pen, wrap}, map, mixer::Audio, render::{Batch, Camera, Renderer, Scene, Layers}};
 use glam::{Mat4, Vec2, Vec3, Vec4, vec2, vec4};
 use thunder_brigade::{assets::{cach::Archive, scenario::{Page, Scenario}, source::Source, ui::Atlas}, input::PadState, sim::{DIFFICULTIES, Score, Standing}};
 use sdl3::{event::{Event as Sdl, WindowEvent}, keyboard::Keycode, mouse::MouseButton};
@@ -44,10 +44,10 @@ impl Career {
 pub enum Kind { Single, Campaign(usize) }
 pub enum Choice { Play { mission: String, kind: Kind, difficulty: usize }, Ended, Quit }
 
-enum At { Main(usize), List { campaign: bool, pick: usize }, Pages { title: String, art: String, pages: Vec<Page>, page: usize, next: Option<(String, Kind)> } }
+enum At { Main(usize), List { campaign: bool, pick: usize }, Pages { title: String, art: String, pages: Vec<Page>, page: usize, next: Option<(String, Kind)>, map: Option<map::Brief> } }
 
 /// What to open the menus on.
-pub enum Start { Main, List(bool), Debrief { title: String, art: String, pages: Vec<Page>, /// After the campaign's final mission.
+pub enum Start { Main, Brief(String, usize), List(bool), Debrief { title: String, art: String, pages: Vec<Page>, /// After the campaign's final mission.
     last: bool } }
 
 #[derive(Default)]
@@ -83,6 +83,7 @@ pub fn campaign(src: &Source) -> Vec<String> { src.read("campaign.ini").map(|d| 
 pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, career: &mut Career, start: Start) -> Result<Choice, String> {
     let _gl = sh.context()?;
     let mut r = Renderer::new(sh.gl())?;
+    let mut chart = map::Chart::new(&r)?;
     let high = |sh: &Shell| sh.window.size_in_pixels().1.div_ceil(480) as usize;
     let campaign = campaign(src);
     let last = matches!(start, Start::Debrief { last: true, .. });
@@ -90,7 +91,8 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
     let mut at = match start {
         Start::Main => At::Main(0),
         Start::List(c) => At::List { campaign: c, pick: if c { career.done.min(campaign.len().saturating_sub(1)) } else { 0 } },
-        Start::Debrief { title, art, pages, .. } => At::Pages { title, art, pages, page: 0, next: None },
+        Start::Debrief { title, art, pages, .. } => At::Pages { title, art, pages, page: 0, next: None, map: None },
+        Start::Brief(mission, n) => { let mut b = brief(src, &mission, Kind::Single)?; if let At::Pages { page, pages, .. } = &mut b { *page = n.min(pages.len() - 1); } b }
     };
     sound.engine(None);
     sound.pause(false);
@@ -100,13 +102,16 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
     let mut atlas: Option<Atlas> = None;
     let mut was = sh.read_pad().unwrap_or_default();
     let (mut stick, mut said, mut pad_used, mut frame, mut held) = (0, None::<usize>, false, 0, Instant::now());
+    let mut then = Instant::now();
     loop {
+        let dt = then.elapsed().as_secs_f32().min(0.1);
+        then = Instant::now();
         // One backdrop at a time keeps the picture memory small.
         let art = match &at { At::Main(_) => "MainScreenBackground".to_string(), At::List { .. } => "HoloScreen".into(), At::Pages { art, .. } => art.clone() };
         let s = high(sh);
         if loaded != (art.clone(), s) {
             let art = if wrapper.names.contains_key(&art) { art.clone() } else { "HoloScreen".into() };
-            let a = Atlas::pictures(wrapper, &[&art, "MainScreenText"], s)?;
+            let a = Atlas::pictures(wrapper, &[&art, if matches!(at, At::Pages { .. }) { "MapBitmaps" } else { "MainScreenText" }], s)?;
             r.set_atlas(a.size, &a.rgba)?;
             atlas = Some(a);
             loaded = (match &at { At::Main(_) => "MainScreenBackground".into(), At::List { .. } => "HoloScreen".into(), At::Pages { art, .. } => art.clone() }, s);
@@ -159,6 +164,8 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
         // The part of the 640x480 screen that's always visible.
         let (top, bottom) = (-dy + 8.0, 480.0 + dy - 8.0);
         let mut go: Option<At> = None;
+        // Where the original has the map, but no taller than the screen allows.
+        let frame_at = { let y = (top + 32.0).max(57.0); [41.0, y, 310.0, (bottom - 62.0 - y).min(382.0)] };
         let difficulty = career.difficulty.unwrap_or(2).min(4);
         let click = |t: &str| sound.play(t, 0.6);
         match &mut at {
@@ -215,14 +222,18 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
                 if nav.back { click("WrapperMenuBack"); go = Some(At::Main(if camp { 2 } else { 3 })); }
                 else if nav.ok || (nav.click && hit) { click("WrapperMenuSelect"); go = Some(brief(src, &all[*pick], if camp { Kind::Campaign(*pick) } else { Kind::Single })?); }
             }
-            At::Pages { title, pages, page, next, .. } => {
+            At::Pages { title, pages, page, next, map, .. } => {
                 if said != Some(*page) { said = Some(*page); let v = &pages[*page].voice; sound.say(if v.is_empty() { None } else { src.read(&format!("voiceover/{v}")).ok() }); }
                 let last = *page + 1 == pages.len();
-                let lines: Vec<String> = plain(&pages[*page].text).split('\n').flat_map(|p| wrap(a, "BigHudFont", p, 500.0)).collect();
-                let tall = lines.len() as f32 * 18.0 + 16.0;
+                let lines: Vec<String> = plain(&pages[*page].text).split('\n').flat_map(|p| wrap(a, "BigHudFont", p, if map.is_some() { 228.0 } else { 500.0 })).collect();
+                let row = if map.is_some() { 16.0 } else { 18.0 };
+                let tall = lines.len() as f32 * row + 16.0;
                 let y0 = (bottom - 62.0 - tall).max(top + 40.0);
-                d.rect(60.0, y0, 520.0, tall, PANEL);
-                for (i, l) in lines.iter().enumerate() { d.text("BigHudFont", 70.0, y0 + 8.0 + i as f32 * 18.0, l, Vec4::ONE); }
+                // Beside the map, or along the bottom without one.
+                let (x0, y0, wide) = if map.is_some() { (360.0, frame_at[1], 248.0) } else { (60.0, y0, 520.0) };
+                if map.is_some() { let [x, y, w, h] = frame_at; d.rect(x - 2.0, y - 2.0, w + 4.0, h + 4.0, vec4(0.4, 0.55, 0.85, 1.0)); d.rect(x, y, w, h, vec4(0.0, 0.0, 0.05, 1.0)); }
+                d.rect(x0, y0, wide, tall, PANEL);
+                for (i, l) in lines.iter().enumerate() { d.text("BigHudFont", x0 + 10.0, y0 + 8.0 + i as f32 * row, l, Vec4::ONE); }
                 d.rect(60.0, top + 4.0, 520.0, 24.0, PANEL);
                 d.text("BigHudFont", 70.0, top + 8.0, title, PICKED);
                 if pages.len() > 1 { d.aligned("BigHudFont", 570.0, top + 8.0, 1.0, &format!("{} of {}", *page + 1, pages.len()), TEXT); }
@@ -254,8 +265,10 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
         let done = d.b;
         let none = Batch::new(a.white);
         r.draw(size, &cam, &Scene { fog: Vec3::ZERO, fade: (0.0, 1.0), light: 1.0, time: 0.0, beam: false, lamps: vec![] }, None, &[], &Layers { fx: &none, glass: &none, hud: &done })?;
+        let mut waiting = false;
+        if let At::Pages { map: Some(m), page, .. } = &mut at { m.draw(&r, &mut chart, a, size, frame_at, (k, dx, dy), *page, dt)?; waiting = !m.ready(); }
         frame += 1;
-        if let Some(f) = &sh.shot && frame >= 3 { fs::write(f, r.capture(size)).map_err(|e| e.to_string())?; return Ok(Choice::Quit); }
+        if let Some(f) = &sh.shot && frame >= 3 && !waiting { fs::write(f, r.capture(size)).map_err(|e| e.to_string())?; return Ok(Choice::Quit); }
         sh.window.gl_swap_window();
         if let Some(n) = go { if last && !nav.back { return Ok(Choice::Ended); } at = n; said = None; }
     }
@@ -265,7 +278,8 @@ fn loaded_name(w: &Archive, art: &str) -> String { if w.names.contains_key(art) 
 
 fn brief(src: &Source, mission: &str, kind: Kind) -> Result<At, String> {
     let (s, pages) = briefing(src, mission)?;
-    Ok(At::Pages { title: short(mission), art: s.backdrop, pages, page: 0, next: Some((mission.into(), kind)) })
+    let map = map::Brief::new(&s, &pages, src.read(&format!("planets/{}.lcs", s.terrain)).map_err(|e| e.to_string())?);
+    Ok(At::Pages { title: short(mission), art: s.backdrop, pages, page: 0, next: Some((mission.into(), kind)), map })
 }
 
 #[cfg(test)]

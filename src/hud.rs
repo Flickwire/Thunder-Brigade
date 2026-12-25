@@ -212,9 +212,9 @@ pub fn draw(a: &Atlas, v: &View) -> (Batch, Batch, f32) {
         d.rect(0.0, 0.0, wide, 480.0, vec4(0.0, 0.02, 0.06, 0.7));
         d.aligned("BigHudFont", wide / 2.0, 90.0, 0.5, "Game paused", AMBER);
         let help: &[(&str, &str)] = if v.pad {
-            &[("Left stick", "Thrust and strafe"), ("Right stick", "Aim"), ("RT", "Fire"), ("LT", "Precise aim"), ("LB / RB", "Select weapon"), ("A / B", "Hover up / down"), ("Y", "Next target"), ("X", "Sensors on / off"), ("D-pad", "Wingman commands"), ("Right stick click", "Change view"), ("Left stick click", "Map"), ("Menu", "Resume"), ("View", "Restart"), ("B", "Leave mission")]
+            &[("Left stick", "Thrust and strafe"), ("Right stick", "Aim"), ("RT", "Fire"), ("LT", "Precise aim"), ("LB / RB", "Select weapon"), ("A / B", "Hover up / down"), ("Y", "Next target"), ("X", "Sensors on / off"), ("D-pad", "Wingman commands"), ("Right stick click", "Change view"), ("Left stick click", "Toggle Map"), ("Menu", "Resume"), ("View", "Restart"), ("B", "Leave mission")]
         } else {
-            &[("W A S D", "Thrust and strafe"), ("Mouse or arrows", "Aim"), ("Left button", "Fire"), ("Right button", "Precise aim"), ("Q / E or 1 to 6", "Select weapon"), ("Space / Ctrl", "Hover up / down"), ("T", "Next target"), ("Tab", "Sensors on / off"), ("F5 to F8", "Wingman commands"), ("I", "Change view"), ("M", "Map"), ("P", "Resume"), ("R", "Restart"), ("Esc", "Leave mission")]
+            &[("W A S D", "Thrust and strafe"), ("Mouse or arrows", "Aim"), ("Left button", "Fire"), ("Right button", "Precise aim"), ("Q / E or 1 to 6", "Select weapon"), ("Space / Ctrl", "Hover up / down"), ("T", "Next target"), ("Tab", "Sensors on / off"), ("F5 to F8", "Wingman commands"), ("I", "Change view"), ("M", "Toggle Map"), ("P", "Resume"), ("R", "Restart"), ("Esc", "Leave mission")]
         };
         // Lessons can't be restarted, and have no wingmen.
         for (i, (k, t)) in help.iter().filter(|h| v.lesson.is_none() || !matches!(h.1, "Restart" | "Wingman commands")).enumerate() {
