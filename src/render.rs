@@ -162,6 +162,19 @@ impl Renderer {
         Ok(())
     }
 
+    /// Shows a film's next picture, which takes the place of the atlas.
+    pub fn set_film(&mut self, w: usize, h: usize, rgb: &[u8]) -> Result<(), String> { unsafe {
+        let gl = &self.gl;
+        if let Some(t) = self.atlas {
+            gl.bind_texture(glow::TEXTURE_2D, Some(t));
+            gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, w as i32, h as i32, glow::RGB, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(rgb)));
+            return Ok(());
+        }
+        self.atlas = Some(Self::texture(gl, w, h, rgb)?);
+        for (k, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] { gl.tex_parameter_i32(glow::TEXTURE_2D, k, v as i32); }
+        Ok(())
+    } }
+
     /// Picks the patches to draw: fine ones near the eye, coarser ones beyond.
     /// The number is a quarter, for when nearer quarters are drawn finer.
     fn pick(t: &Terrain, eye: Vec3, key: Key, out: &mut Vec<(Key, Option<i32>)>) {

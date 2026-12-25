@@ -78,8 +78,12 @@ against the original or tested widely.
 | 30-mission campaign with ranks and medals, 8 single scenarios, instant action | Guided lessons in the training mission |
 | Mission scripts, enemy plans, wingmen, all six weapons | Damage, handling and enemy skill are estimates, not the original's numbers |
 | Main menu, voiced briefings and debriefings, difficulty levels | Map view, mission editor, saving in mid-battle |
-| Original sound effects, speech and music | Films |
+| Original sound effects, speech and music | |
+| Company logos, intro and ending films from the ZOOM edition | The original CD's films, which use a codec (Indeo) that isn't supported yet |
 | Controllers, rumble, mouse and keyboard | Multiplayer, native Steam Input actions |
+
+Any key or button skips a film. To go straight to the menu every time, start with
+`--no-films`, or set `DisableIntro=1` in the copy's `tbrigade.ini`.
 
 Not working on your copy? Please open an issue saying which edition you have, and
 paste the output of `thunder-brigade survey`.

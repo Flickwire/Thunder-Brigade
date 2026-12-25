@@ -42,12 +42,13 @@ impl Career {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind { Single, Campaign(usize) }
-pub enum Choice { Play { mission: String, kind: Kind, difficulty: usize }, Quit }
+pub enum Choice { Play { mission: String, kind: Kind, difficulty: usize }, Ended, Quit }
 
 enum At { Main(usize), List { campaign: bool, pick: usize }, Pages { title: String, art: String, pages: Vec<Page>, page: usize, next: Option<(String, Kind)> } }
 
 /// What to open the menus on.
-pub enum Start { Main, List(bool), Debrief { title: String, art: String, pages: Vec<Page> } }
+pub enum Start { Main, List(bool), Debrief { title: String, art: String, pages: Vec<Page>, /// After the campaign's final mission.
+    last: bool } }
 
 #[derive(Default)]
 struct Nav { x: i32, y: i32, ok: bool, back: bool, mouse: Option<Vec2>, click: bool, wheel: i32 }
@@ -77,16 +78,19 @@ pub fn briefing(src: &Source, mission: &str) -> Result<(Scenario, Vec<Page>), St
     Ok((s, pages))
 }
 
+pub fn campaign(src: &Source) -> Vec<String> { src.read("campaign.ini").map(|d| String::from_utf8_lossy(&d).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).map(|l| format!("campaign scenarios/{}", l.to_ascii_lowercase())).collect()).unwrap_or_default() }
+
 pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, career: &mut Career, start: Start) -> Result<Choice, String> {
     let _gl = sh.context()?;
     let mut r = Renderer::new(sh.gl())?;
     let high = |sh: &Shell| sh.window.size_in_pixels().1.div_ceil(480) as usize;
-    let campaign: Vec<String> = src.read("campaign.ini").map(|d| String::from_utf8_lossy(&d).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).map(|l| format!("campaign scenarios/{}", l.to_ascii_lowercase())).collect()).unwrap_or_default();
+    let campaign = campaign(src);
+    let last = matches!(start, Start::Debrief { last: true, .. });
     let single: Vec<String> = crate::missions(src).into_iter().filter(|m| m.starts_with("single player")).collect();
     let mut at = match start {
         Start::Main => At::Main(0),
         Start::List(c) => At::List { campaign: c, pick: if c { career.done.min(campaign.len().saturating_sub(1)) } else { 0 } },
-        Start::Debrief { title, art, pages } => At::Pages { title, art, pages, page: 0, next: None },
+        Start::Debrief { title, art, pages, .. } => At::Pages { title, art, pages, page: 0, next: None },
     };
     sound.engine(None);
     sound.pause(false);
@@ -253,7 +257,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
         frame += 1;
         if let Some(f) = &sh.shot && frame >= 3 { fs::write(f, r.capture(size)).map_err(|e| e.to_string())?; return Ok(Choice::Quit); }
         sh.window.gl_swap_window();
-        if let Some(n) = go { at = n; said = None; }
+        if let Some(n) = go { if last && !nav.back { return Ok(Choice::Ended); } at = n; said = None; }
     }
 }
 
