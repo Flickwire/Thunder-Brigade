@@ -173,7 +173,7 @@ fn wording_matches_the_original() {
     // Controllers, widescreen, importing and the like came later.
     const OURS: &[&str] = &[
         // Settings, and the lists of controls for the newer key layout and controllers.
-        "Mouse Options", "Invert:", "Voice:", "Arrow keys or mouse", "Left button", "Right button", "Space / Ctrl", "Strafe up / down",
+        "Accessibility", "Distinct Colors", "Large Text", "Captions", "Mouse Options", "Invert:", "Voice:", "Arrow keys or mouse", "Left button", "Right button", "Space / Ctrl", "Strafe up / down",
         "Left stick", "Right stick", "Left stick click", "Right stick click", "Thrust and strafe",
         // The same for lessons, beside the original's text.
         "Thrust: W", "Thrust: left stick    Turn: right stick", "Reverse thrust: S", "Reverse thrust: left stick back", "Strafe: A / D, SPACE / CTRL", "Strafe: left stick, A / B",

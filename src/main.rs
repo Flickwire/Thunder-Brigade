@@ -52,6 +52,7 @@ const HELP: &str = "thunder-brigade: a native engine that plays from your own co
                   [--difficulty 0-4]         0 easiest, 2 normal, 4 hardest
   --profile with either of these              time every frame of a battle, in a file beside
                                              error.log
+  --no-vsync with either of these             draw as many frames as possible, for tests
   thunder-brigade survey                          show which files are understood
 
 Developer options for play: --shot <file.ppm> --frames <n> --auto --chase --map <zoom> --point <x,y>
@@ -73,14 +74,14 @@ fn main() {
     os::terminal();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Started for the menu, as from an icon or Steam, and not by a script.
-    let menu = args.first().is_none_or(|a| matches!(a.as_str(), "--window" | "--nointro" | "--profile"));
+    let menu = args.first().is_none_or(|a| matches!(a.as_str(), "--window" | "--nointro" | "--profile" | "--no-vsync"));
     let r = match args.first().map(String::as_str) {
         Some("import") => import(args.get(1)),
         Some("missions") => open_copy().map(|s| for m in missions(&s) { println!("{m}") }),
         Some("survey") => open_copy().map(|s| print!("{}", survey::report(&survey::run(&s)))),
         Some("play") => play(&args[1..]),
         None => guard(|| play(&[])),
-        Some("--window" | "--nointro" | "--profile") => guard(|| play(&args)),
+        Some("--window" | "--nointro" | "--profile" | "--no-vsync") => guard(|| play(&args)),
         // Windows: a copy was dropped on the program's icon.
         Some(a) if os::dropped(a) => os::with_console(|| import(args.first())).and_then(|_| guard(|| play(&[]))),
         _ => { println!("{HELP}"); Ok(()) }
@@ -167,8 +168,8 @@ pub struct Shell {
     pub pads: Pads, _speaker: Option<mixer::Speaker<mixer::Out>>,
     /// For taking a picture of a menu.
     pub shot: Option<String>,
-    /// Whether battles are timed.
-    pub profile: bool,
+    /// Whether battles are timed, and whether to wait for the screen.
+    pub profile: bool, pub vsync: bool,
     #[cfg(feature = "steam")]
     steam: Option<steam::Steam>,
 }
@@ -197,7 +198,7 @@ impl Shell {
             s.resume()?;
             Ok(mixer::Speaker(s))
         }).map_err(|e| eprintln!("No sound: {e}")).ok() };
-        Ok(Self { window, pads: Pads::new(sdl.gamepad().map_err(err)?), events: sdl.event_pump().map_err(err)?, video, sdl, _speaker: speaker, shot: None, profile: false, #[cfg(feature = "steam")] steam })
+        Ok(Self { window, pads: Pads::new(sdl.gamepad().map_err(err)?), events: sdl.event_pump().map_err(err)?, video, sdl, _speaker: speaker, shot: None, profile: false, vsync: true, #[cfg(feature = "steam")] steam })
     }
     /// The controller now, through Steam's own actions if they're in use.
     /// `was` is the last state read, and is replaced if another controller has
@@ -215,7 +216,7 @@ impl Shell {
     /// A fresh context for each screen, so dropping it frees all it loaded.
     fn context(&self) -> Res<GLContext> {
         let c = self.window.gl_create_context().map_err(|e| e.to_string())?;
-        let _ = self.video.gl_set_swap_interval(sdl3::video::SwapInterval::VSync);
+        let _ = self.video.gl_set_swap_interval(if self.vsync { sdl3::video::SwapInterval::VSync } else { sdl3::video::SwapInterval::Immediate });
         Ok(c)
     }
     fn gl(&self) -> glow::Context {
@@ -238,6 +239,7 @@ fn play(args: &[String]) -> Res<()> {
     sound.levels(&options);
     let mut sh = Shell::open(&sound, !options.fullscreen, value("--shot").is_some() || value("--clip").is_some(), value("--size").and_then(|s| { let (w, h) = s.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?)) }))?;
     sh.profile = flag("--profile");
+    sh.vsync = !flag("--no-vsync");
     // Naming a mission goes straight to it.
     if let Some(want) = args.first().filter(|a| !a.starts_with("--")).map(|a| a.to_ascii_lowercase()) {
         let mission = missions(&src).into_iter().find(|m| m.contains(&want)).ok_or(format!("No mission matches '{want}'. Try: thunder-brigade missions"))?;
@@ -539,6 +541,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
         if map.open {
             let (all, at) = ([0, 0, size.0 as i32, size.1 as i32], map::Map::inset(size));
             let small = (at[2] as u32, at[3] as u32);
+            map.apart = helm.access().colors;
             let large = if helm.access().large { hud::big(s) } else { 1.0 };
             let [symbols, over, pointer] = map.frame(&mut world, &atlas, size, dt, !paused && !helm.open(), below, large);
             map.ground(&r, &world, size)?;

@@ -2,7 +2,7 @@
 //! On wider screens the left and right groups keep to their edges.
 use crate::{options::Access, render::{Batch, Camera}};
 use glam::{Vec2, Vec3, Vec4, vec2, vec3, vec4};
-use thunder_brigade::{assets::ui::Atlas, sim::{Class, Gear, REACH, Unit, WEAPONS, World, forward, right}, training::Training};
+use thunder_brigade::{assets::ui::{APART, Atlas}, sim::{Class, Gear, REACH, Unit, WEAPONS, World, forward, right}, training::Training};
 
 const HUD: Vec4 = vec4(0.69, 0.71, 0.73, 1.0);
 const HOSTILE: Vec4 = vec4(1.0, 0.30, 0.12, 0.95);
@@ -10,6 +10,19 @@ const FRIEND: Vec4 = vec4(0.25, 0.85, 0.25, 0.95);
 const AMBER: Vec4 = vec4(1.0, 0.75, 0.05, 1.0);
 const SHADE: Vec4 = vec4(0.05, 0.07, 0.12, 0.55);
 const ALERT: Vec4 = vec4(1.0, 0.39, 0.0, 1.0);
+
+/// A colour of `APART`, for drawing.
+pub const fn rgb([r, g, b]: [u8; 3]) -> Vec4 { vec4(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0) }
+
+/// The shape of a foe, where colours aren't to be relied on.
+fn diamond(r: f32) -> [Vec2; 4] { [vec2(0.0, -r), vec2(r, 0.0), vec2(0.0, r), vec2(-r, 0.0)] }
+
+/// The corners of a mark on the radar, about its middle: a vehicle's points
+/// along `heading`, a `foe` set apart is a diamond, and None is the round blob.
+fn mark(foe: bool, heading: Option<Vec2>) -> Option<[Vec2; 4]> {
+    if foe { return Some(diamond(if heading.is_some() { 3.5 } else { 4.0 })); }
+    heading.map(|f| { let (tip, side) = (f * 4.5, f.perp() * 3.0); [tip, -f * 3.0 + side, -f * 3.0 - side, tip] })
+}
 
 /// Draws in 640x480 units, shifted so a group can follow a screen edge.
 /// `glass` holds the see-through parts, which brighten what is behind them.
@@ -43,7 +56,7 @@ impl Pen<'_> {
     pub fn aligned(&mut self, font: &str, x: f32, y: f32, align: f32, t: &str, c: Vec4) { let w = self.a.width(font, t); self.text(font, x - w * align, y, t, c); }
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Vec4) { self.b.rect((x + self.dx) * self.s, (y + self.dy) * self.s, w * self.s, h * self.s, c); }
     pub fn quad(&mut self, p: [Vec2; 4], c: Vec4) { let (s, d) = (self.s, vec2(self.dx, self.dy)); self.b.quad(p.map(|v| ((v + d) * s).extend(0.0)), c); }
-    fn line(&mut self, a: Vec2, b: Vec2, w: f32, c: Vec4) { let n = (b - a).perp().normalize_or_zero() * w / 2.0; self.quad([a + n, b + n, b - n, a - n], c); }
+    pub fn line(&mut self, a: Vec2, b: Vec2, w: f32, c: Vec4) { let n = (b - a).perp().normalize_or_zero() * w / 2.0; self.quad([a + n, b + n, b - n, a - n], c); }
 }
 
 /// How much larger "Large Text" makes letters at `s` screen pixels to one of the
@@ -120,14 +133,21 @@ pub fn draw(a: &Atlas, v: &View) -> (Batch, Batch, f32) {
     let mut d = Pen { b: Batch::new(a.white), glass: Batch::new(a.white), a, s, dx: 0.0, dy: 0.0 };
     let colour = |c: Option<[u8; 3]>, or: Vec4| c.map_or(or, |c| vec4(c[0] as f32, c[1] as f32, c[2] as f32, 255.0) / 255.0);
     let (ink, alert) = (colour(v.tint, HUD), colour(v.alert_tint, ALERT));
+    let apart = v.access.colors;
+    let [friend, foe, amber] = if apart { APART.map(rgb) } else { [FRIEND, HOSTILE, AMBER] };
     let vp = v.cam.proj * v.cam.view;
     let k = if v.access.large { big(s) } else { 1.0 };
     let project = |at: Vec3| { let c = vp * at.extend(1.0); (c.w > 1.0).then(|| vec2((c.x / c.w * 0.5 + 0.5) * wide, (0.5 - c.y / c.w * 0.5) * 480.0)) };
 
     // Crosshair along the gun line, so it is right in both views.
-    if let Some(at) = project(p.centre() + forward(p.yaw, p.aim()) * 900.0) { d.frame("crosshair", 0, at, HOSTILE); }
+    if let Some(at) = project(p.centre() + forward(p.yaw, p.aim()) * 900.0) {
+        // Red is lost on some eyes, so it's white there, with a dark edge.
+        if apart { for o in [vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0)] { d.frame("crosshair", 0, at + o, vec4(0.0, 0.0, 0.0, 0.8)); } }
+        d.frame("crosshair", 0, at, if apart { Vec4::ONE } else { HOSTILE });
+    }
     if let Some(t) = w.units.iter().find(|u| Some(u.id) == w.target) && let Some(at) = project(t.centre()) {
-        let c = if t.team == p.team { FRIEND } else { HOSTILE };
+        let c = if t.team == p.team { friend } else { foe };
+        if apart && t.team != p.team { d.quad(diamond(5.0).map(|q| q + at + vec2(0.0, 40.0)), c); }
         if t.class == Class::Vehicle && t.team != p.team && !t.stealthy() { for i in 0..4 { d.frame("missile_lock", i, at, c); } } else { d.frame("lock", 0, at, c); }
         let name = title(&t.kind);
         let n = a.width("SmallHudFont", &name);
@@ -157,23 +177,31 @@ pub fn draw(a: &Atlas, v: &View) -> (Batch, Batch, f32) {
     for u in &w.units[1..] {
         let o = local(u.pos) * (52.0 / REACH);
         if o.length() > 52.0 || !(sees && w.visible.contains(&u.id) || w.rules.checkpoint == Some(u.id)) { continue; }
-        let col = if Some(u.id) == w.target { Vec4::ONE } else if u.team == p.team { FRIEND } else { HOSTILE };
+        let (chosen, own, at) = (Some(u.id) == w.target, u.team == p.team, c + o);
+        let col = if chosen { Vec4::ONE } else if own { friend } else { foe };
         // Only active sensors tell which way a vehicle points.
-        if u.class == Class::Vehicle && w.active_sensors {
-            let f = local(p.pos + forward(u.yaw, 0.0));
-            let (tip, side) = (c + o + f * 4.5, f.perp() * 3.0);
-            d.quad([tip, c + o - f * 3.0 + side, c + o - f * 3.0 - side, tip], col);
-        } else { d.frame("rdr_blob", 0, c + o - vec2(24.0, 32.0), col); }
+        let heading = (u.class == Class::Vehicle && w.active_sensors).then(|| local(p.pos + forward(u.yaw, 0.0)));
+        match mark(apart && !own, heading) { Some(q) => d.quad(q.map(|q| q + at), col), None => d.frame("rdr_blob", 0, at - vec2(24.0, 32.0), col) }
+        // A foe's diamond has its heading on a stick.
+        if apart && !own && let Some(f) = heading { d.line(at, at + f * 7.0, 1.4, col); }
+        // Corners round the target.
+        if apart && chosen { for q in [vec2(1.0, 1.0), vec2(-1.0, 1.0), vec2(1.0, -1.0), vec2(-1.0, -1.0)] { d.line(at + q * 6.0, at + q * vec2(6.0, 2.5), 1.0, col); d.line(at + q * 6.0, at + q * vec2(2.5, 6.0), 1.0, col); } }
     }
-    for m in &w.shots { let o = local(m.pos) * (52.0 / REACH); if m.weapon == 2 && o.length() < 52.0 { d.rect(c.x + o.x - 1.0, c.y + o.y - 1.0, 2.0, 2.0, AMBER); } }
-    for m in &w.mines { let o = local(m.pos) * (52.0 / REACH); if m.team == p.team && o.length() < 52.0 { d.rect(c.x + o.x - 0.5, c.y + o.y - 0.5, 1.0, 1.0, FRIEND); } }
+    for m in &w.shots { let o = local(m.pos) * (52.0 / REACH); if m.weapon == 2 && o.length() < 52.0 { d.rect(c.x + o.x - 1.0, c.y + o.y - 1.0, 2.0, 2.0, amber); } }
+    for m in &w.mines { let o = local(m.pos) * (52.0 / REACH); if m.team == p.team && o.length() < 52.0 { d.rect(c.x + o.x - 0.5, c.y + o.y - 0.5, 1.0, 1.0, friend); } }
     if let Some(wp) = w.waypoint {
         let o = local(wp);
         let n = a.frames("rdr_arrow").len().max(1);
-        d.frame("rdr_arrow", (o.x.atan2(-o.y) / std::f32::consts::TAU * n as f32).round().rem_euclid(n as f32) as usize % n, Vec2::ZERO, AMBER);
+        d.frame("rdr_arrow", (o.x.atan2(-o.y) / std::f32::consts::TAU * n as f32).round().rem_euclid(n as f32) as usize % n, Vec2::ZERO, amber);
     }
     // Compass: blue points north, red south.
-    for (at, col) in [(1.0, vec4(1.0, 0.25, 0.15, 0.9)), (-1.0, vec4(0.25, 0.35, 1.0, 0.9))] { let n = local(p.pos + vec3(0.0, 0.0, at)); d.line(c + n * 34.0, c + n * 55.0, 1.2, col); }
+    let ends = if apart { [foe, friend] } else { [vec4(1.0, 0.25, 0.15, 0.9), vec4(0.25, 0.35, 1.0, 0.9)] };
+    for (at, col) in [1.0, -1.0].into_iter().zip(ends) {
+        let n = local(p.pos + vec3(0.0, 0.0, at));
+        d.line(c + n * 34.0, c + n * 55.0, 1.2, col);
+        // North has an arrowhead besides.
+        if apart && at < 0.0 { let (tip, base, side) = (c + n * 60.0, c + n * 52.0, n.perp() * 4.0); d.quad([tip, base + side, base - side, tip], col); }
+    }
 
     // Weapon selector: the original's four tabs, filled in slot order, with a
     // line from the one in use down to its count.
@@ -185,20 +213,24 @@ pub fn draw(a: &Atlas, v: &View) -> (Batch, Batch, f32) {
     for i in 0..shown {
         let on = i == p.slot;
         let broken = p.works(Gear::Gun(i)) == 0.0;
-        let col = if broken { HOSTILE } else { ink };
+        let col = if broken { foe } else { ink };
         d.frame(["wep1_tag", "wep2_tag", "wep3_tag", "wep4_tag"][i], on as usize, Vec2::ZERO, col);
         let (y, reach) = if i < 2 { (415.0, 87.0) } else { (432.0, 73.0) };
         if k == 1.0 {
             if i % 2 == 0 { d.aligned("SmallHudFont", 306.0, y, 1.0, &weapon(i), col); } else { d.text("SmallHudFont", 313.0, y, &weapon(i), col); }
         } else {
-            // With more than a row, the one in use stands out.
+            // With more than a row, the one in use stands out, and a dark ground
+            // keeps the others readable over the tank.
             let (at, align) = places[i];
-            let col = if on || align != 0.5 { col } else { col.with_w(0.6) };
-            let at = if align == 0.5 { vec2((at.x - labels[i].1 / 2.0).floor(), at.y) } else { at };
+            let col = if align != 0.5 || broken { col } else if on { Vec4::ONE } else { col.lerp(Vec4::ONE, 0.25) };
+            if align == 0.5 { let w = labels[i].1 * k + 8.0; d.rect(at.x - w / 2.0, at.y - 1.0, w, 8.0 * k + 1.0, SHADE); }
+            let at = if align == 0.5 { vec2((at.x - labels[i].1 * k / 2.0).floor(), at.y) } else { at };
             zoomed(&mut d, at, k, |d| d.aligned(face("SmallHudFont", k), at.x, at.y, if align == 1.0 { 1.0 } else { 0.0 }, &weapon(i), col));
         }
         if i % 2 == 0 { d.rect(309.0 - reach, y + 8.0, reach, 1.0, col); } else { d.rect(313.0 - if on { 4.0 } else { 0.0 }, y + 8.0, reach + 7.0 + if on { 4.0 } else { 0.0 }, 1.0, col); }
         if on { d.rect(309.0, y + 8.0, 1.0, 442.0 - y, col); }
+        // Struck through, not just another colour.
+        if broken && apart { d.rect(if i % 2 == 0 { 309.0 - reach } else { 313.0 }, y + 4.0, reach - 4.0, 1.0, col); }
     }
     // The number and its box grow together.
     let ammo = vec2(308.0, 460.0);
@@ -221,14 +253,14 @@ pub fn draw(a: &Atlas, v: &View) -> (Batch, Batch, f32) {
     for i in 0..3 { d.pane("stat_frame", i); }
     d.pane("stat_frame", 3);
     d.frame("stat_tag", 0, Vec2::ZERO, ink);
-    status(&mut d, p);
+    status(&mut d, p, apart);
 
     if v.map { (d.b, d.glass) = (Batch::new(a.white), Batch::new(a.white)); }
 
     // Messages, in the original's three places.
     d.dx = 0.0;
     let own = v.lesson.map(|l| l.controls(v.pad, v.original)).unwrap_or_default();
-    let below = messages(&mut d, &Messages { lesson: v.lesson.map(|l| l.panel()).unwrap_or_default(), own: &own, secondary: v.secondary, primary: v.primary, alerts: v.alerts, hint: v.hint, ink: alert }, wide, k, v.access.captions);
+    let below = messages(&mut d, &Messages { lesson: v.lesson.map(|l| l.panel()).unwrap_or_default(), own: &own, secondary: v.secondary, primary: v.primary, alerts: v.alerts, hint: v.hint, ink: alert, friend, amber }, wide, k, v.access.captions);
     (d.glass, d.b, below)
 }
 
@@ -253,7 +285,7 @@ fn selector(labels: &[(usize, f32)], wide: f32, k: f32) -> Vec<(Vec2, f32)> {
     } else { (vec2(309.0, (423.0 - (labels.len() - i) as f32 * row).floor()), 0.5) }).collect()
 }
 
-struct Messages<'a> { lesson: Vec<(&'a str, bool)>, own: &'a str, secondary: Option<&'a str>, primary: Option<&'a str>, alerts: &'a [(String, f32)], hint: Option<&'a str>, ink: Vec4 }
+struct Messages<'a> { lesson: Vec<(&'a str, bool)>, own: &'a str, secondary: Option<&'a str>, primary: Option<&'a str>, alerts: &'a [(String, f32)], hint: Option<&'a str>, ink: Vec4, friend: Vec4, amber: Vec4 }
 
 /// Draws the lesson `k` times as large, and returns how far down it reaches.
 fn teach(d: &mut Pen, m: &Messages, wide: f32, k: f32) -> f32 {
@@ -310,7 +342,7 @@ fn messages(d: &mut Pen, m: &Messages, wide: f32, k: f32, captions: bool) -> f32
         let mut under = if top > 0.0 { top + 4.0 } else { 10.0 };
         let mut y = if top > 0.0 { top + 4.0 } else { 3.0 };
         if let Some(t) = m.secondary {
-            for l in lines(t, wide - 20.0) { line(d, 10.0, y, &l, AMBER); y += 14.0; }
+            for l in lines(t, wide - 20.0) { line(d, 10.0, y, &l, m.amber); y += 14.0; }
             if large || captions { under = y + 2.0; }
         }
         let middle: Vec<String> = m.alerts.iter().flat_map(|t| lines(&t.0, wide - 40.0)).chain(m.primary.iter().flat_map(|t| wrap(a, font, t, wide - if large { 40.0 } else { 80.0 }))).collect();
@@ -323,16 +355,18 @@ fn messages(d: &mut Pen, m: &Messages, wide: f32, k: f32, captions: bool) -> f32
             // Between the radar and the status, ending where one line does.
             let l = lines(t, wide - 420.0 / k);
             let y = (354.0 / k).floor() - l.len() as f32 * 14.0;
-            for (i, l) in l.iter().enumerate() { centred(d, y + i as f32 * 14.0, l, FRIEND); }
+            for (i, l) in l.iter().enumerate() { centred(d, y + i as f32 * 14.0, l, m.friend); }
         }
         under * k
     })
 }
 
 /// The plan of the tank: see-through where all is well, green to red as armour
-/// wears off, and red where equipment is gone. A spent plate vanishes.
-fn status(d: &mut Pen, p: &Unit) {
-    let worn = |f: f32| { let t = 1.0 - f; vec4(0.15 + 0.55 * t, 0.50 * f, 0.02, 0.85) };
+/// wears off, and red where equipment is gone. A spent plate vanishes. Apart, a
+/// plate goes from dim blue to bright yellow, so that brightness alone tells.
+fn status(d: &mut Pen, p: &Unit, apart: bool) {
+    let worn = |f: f32| { let t = 1.0 - f; if apart { vec4(t, 0.35 + 0.45 * t, 0.6 - 0.4 * t, 0.85) } else { vec4(0.15 + 0.55 * t, 0.50 * f, 0.02, 0.85) } };
+    let lost = if apart { rgb(APART[1]).with_w(0.85) } else { vec4(0.70, 0.04, 0.02, 0.85) };
     for (i, frame) in [14, 17, 15, 16].into_iter().enumerate() {
         let f = p.armour[i] / p.plate.max(1.0);
         if f > 0.99 { d.pane("touch_pads", frame); } else if f > 0.0 { d.frame("touch_pads", frame, Vec2::ZERO, worn(f)); }
@@ -343,7 +377,7 @@ fn status(d: &mut Pen, p: &Unit) {
     let first = if stealth == 0 && sensors < 2 { 30 } else { pick(sensors, 27, 28, 28) };
     for (i, first) in [pick(plants, 18, 19, 21), pick(engines, 24, 25, 25), first, 32].into_iter().enumerate() {
         for k in 0..p.fitted[i] as usize {
-            if k < p.gear[i] as usize { d.pane("touch_pads", first + k); } else { d.frame("touch_pads", first + k, Vec2::ZERO, vec4(0.70, 0.04, 0.02, 0.85)); }
+            if k < p.gear[i] as usize { d.pane("touch_pads", first + k); } else { d.frame("touch_pads", first + k, Vec2::ZERO, lost); }
         }
     }
 }
@@ -403,7 +437,7 @@ mod tests {
         let a = atlas();
         let long = "Targets destroyed. Finish the mission or go defend the US depot";
         let alerts = [("Partial damage to laser designators".to_string(), 1.0), ("Front armor plate depleted".into(), 1.0), ("Missile incoming".into(), 1.0)];
-        let m = Messages { lesson: vec![], own: "", secondary: Some("Can't engage autopilot while still in battle!"), primary: Some(long), alerts: &alerts, hint: Some("Press 'View' to finish"), ink: ALERT };
+        let m = Messages { lesson: vec![], own: "", secondary: Some("Can't engage autopilot while still in battle!"), primary: Some(long), alerts: &alerts, hint: Some("Press 'View' to finish"), ink: ALERT, friend: FRIEND, amber: AMBER };
         for size in SHAPES {
             let wide = size.0 / size.1 * 480.0;
             for (k, captions) in [(big(size.1 / 480.0), false), (big(size.1 / 480.0), true), (1.0, true)] {
@@ -423,7 +457,7 @@ mod tests {
     fn with_both_off_messages_stay_where_they_were() {
         let a = atlas();
         let alerts = [("Damage".to_string(), 1.0)];
-        let m = Messages { lesson: vec![], own: "", secondary: Some("Two"), primary: Some("Primary"), alerts: &alerts, hint: Some("Hint"), ink: ALERT };
+        let m = Messages { lesson: vec![], own: "", secondary: Some("Two"), primary: Some("Primary"), alerts: &alerts, hint: Some("Hint"), ink: ALERT, friend: FRIEND, amber: AMBER };
         let (boxes, below) = laid(&a, &m, (640.0, 480.0), 1.0, false);
         let starts: Vec<[f32; 2]> = [0, 3, 9, 16].map(|i| [boxes[i][0], boxes[i][1]]).into();
         assert_eq!((starts, boxes.len(), below), (vec![[10.0, 3.0], [290.0, 157.0], [285.0, 171.0], [300.0, 340.0]], 20, 10.0));
@@ -475,7 +509,7 @@ mod tests {
         for size in SHAPES {
             let (k, wide) = (big(size.1 / 480.0), size.0 / size.1 * 480.0);
             for t in &said {
-                let m = Messages { lesson: vec![], own: "", secondary: Some("Enemy sensors are tracking you"), primary: Some(t), alerts: &alerts, hint: Some("Press 'View' to finish"), ink: ALERT };
+                let m = Messages { lesson: vec![], own: "", secondary: Some("Enemy sensors are tracking you"), primary: Some(t), alerts: &alerts, hint: Some("Press 'View' to finish"), ink: ALERT, friend: FRIEND, amber: AMBER };
                 for b in laid(&a, &m, size, k, true).0 { assert!(b[0] >= 0.0 && b[2] <= wide + 0.01 && b[3] <= 356.0, "{size:?} {t}: {b:?}"); }
             }
         }
@@ -483,7 +517,7 @@ mod tests {
             for size in SHAPES {
                 for pad in [false, true] {
                     let (own, k) = (lesson.controls(pad, false), big(size.1 / 480.0));
-                    let m = Messages { lesson: lesson.panel(), own: &own, secondary: Some("Enemy sensors are tracking you"), primary: Some("Exercise completed!"), alerts: &alerts, hint: None, ink: ALERT };
+                    let m = Messages { lesson: lesson.panel(), own: &own, secondary: Some("Enemy sensors are tracking you"), primary: Some("Exercise completed!"), alerts: &alerts, hint: None, ink: ALERT, friend: FRIEND, amber: AMBER };
                     // A lesson's line may end in spaces, which don't show.
                     let wide = size.0 / size.1 * 480.0;
                     for b in laid(&a, &m, size, k, true).0 { assert!(b[0] >= 0.0 && b[2] <= wide + if b[3] < 250.0 { 12.0 } else { 0.01 } && b[3] <= 334.0, "{size:?} {:?}: {b:?}", lesson.panel()[0]); }
@@ -491,5 +525,11 @@ mod tests {
             }
             lesson.next(&mut w, &mut vec![]);
         }
+    }
+    #[test]
+    fn a_foe_set_apart_has_a_shape_of_its_own() {
+        for heading in [None, Some(vec2(0.0, -1.0)), Some(vec2(0.6, 0.8))] { assert_ne!(mark(true, heading), mark(false, heading)); }
+        // Without a heading a friend is the round blob, and a foe is not.
+        assert!(mark(false, None).is_none() && mark(true, None).is_some());
     }
 }

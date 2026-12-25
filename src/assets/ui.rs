@@ -2,6 +2,7 @@
 use super::{cach::Archive, image, scale};
 use std::collections::HashMap;
 
+#[derive(Clone)]
 pub struct Bitmap { pub x: i32, pub y: i32, pub w: usize, pub h: usize, pub rgba: Vec<u8> }
 
 fn u16s(d: &[u8], o: usize) -> Result<usize, String> { d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or_else(|| "sprite data ended early".into()) }
@@ -69,6 +70,21 @@ pub struct Atlas {
     seen: Vec<u8>,
 }
 
+/// For those who can't tell red from green: Okabe and Ito's sky blue for
+/// friend, vermilion for foe and yellow for what to steer by or dodge.
+pub const APART: [[u8; 3]; 3] = [[86, 180, 233], [213, 94, 0], [240, 228, 66]];
+
+/// The coloured insides alone of one of the map's symbols, white so as to take
+/// any colour. Outlines, shadows and the yellow dot of a strike are left out.
+fn fill(b: &Bitmap) -> Bitmap {
+    let mut b = b.clone();
+    for p in b.rgba.chunks_exact_mut(4) {
+        let coloured = (p[0] != p[1] || p[1] != p[2]) && p[..3] != [255, 255, 0];
+        p.copy_from_slice(&[255, 255, 255, if coloured { p[3] } else { 0 }]);
+    }
+    b
+}
+
 pub const WINDOWS: [&str; 7] = ["GameCloseButton", "GameDoneButton", "GameSBUpArrow", "GameSBDownArrow", "GameSBVerThumb", "TrackBar", "CheckBox"];
 /// Pictures drawn at any size as they are, which would gain nothing from tracing.
 const TRAILS: [(&str, &str, usize); 4] = [("trail", "RailgunShort", 0), ("trail long", "RailgunLong", 0), ("trail near", "RailgunComplex", 0), ("puff", "RailgunComplex", 1)];
@@ -104,6 +120,10 @@ impl Atlas {
 
     /// `ready` are enlarged already, each with by how much.
     fn build(all: Vec<(String, Vec<Bitmap>)>, s: usize, ready: Vec<(String, Vec<Bitmap>, usize)>) -> Result<Self, String> {
+        let mut all = all;
+        // All sides share their shapes: one of each size and kind will do, then
+        // the discs behind targets.
+        if let Some(m) = all.iter().find(|a| a.0 == "MapBitmaps" && a.1.len() >= 393) { let v = (0..39).chain(390..393).map(|i| fill(&m.1[i])).collect(); all.push(("MapFill".into(), v)); }
         // Explosions are blurry and drawn at any size, so they gain nothing.
         let all: Vec<_> = all.into_iter().map(|(n, v)| {
             let s = if matches!(n.as_str(), "RExplosion" | "building_explosion" | "plasma" | "ground" | "regen" | "trail" | "trail long" | "trail near" | "puff") { 1 } else { s.clamp(1, 6) };
@@ -154,6 +174,33 @@ impl Atlas {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// What each of the three kinds of colour blindness sees (Machado and others, 2009), in Lab.
+    fn seen_as(c: [u8; 3]) -> [[f32; 3]; 3] {
+        let l = c.map(|v| { let v = v as f32 / 255.0; if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } });
+        [[[0.152286, 1.052583, -0.204868], [0.114503, 0.786281, 0.099216], [-0.003882, -0.048116, 1.051998]],
+         [[0.367322, 0.860646, -0.227968], [0.280085, 0.672501, 0.047413], [-0.011820, 0.042940, 0.968881]],
+         [[1.255528, -0.076749, -0.178779], [-0.078411, 0.930809, 0.147602], [0.004733, 0.691367, 0.303900]]].map(|m: [[f32; 3]; 3]| {
+            let c = m.map(|r| (r[0] * l[0] + r[1] * l[1] + r[2] * l[2]).clamp(0.0, 1.0));
+            let [x, y, z] = [([0.4124, 0.3576, 0.1805], 0.95047), ([0.2126, 0.7152, 0.0722], 1.0), ([0.0193, 0.1192, 0.9505], 1.08883)].map(|(r, white): ([f32; 3], f32)| {
+                let t = (r[0] * c[0] + r[1] * c[1] + r[2] * c[2]) / white;
+                if t > 0.008856 { t.cbrt() } else { 7.787 * t + 16.0 / 116.0 }
+            });
+            [116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z)]
+        })
+    }
+    #[test]
+    fn colours_apart_stay_apart() {
+        // Friend, foe, what to steer by, and the white of the target.
+        let all = [APART[0], APART[1], APART[2], [255; 3]].map(seen_as);
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                for (a, b) in a.iter().zip(b) {
+                    let far = (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt();
+                    assert!(far > 20.0 && (a[0] - b[0]).abs() > 9.0, "{far} {a:?} {b:?}");
+                }
+            }
+        }
+    }
     #[test]
     fn what_can_be_seen_is_known_without_the_pixels() {
         let b = Bitmap { x: 0, y: 0, w: 2, h: 1, rgba: vec![0, 0, 0, 255, 0, 0, 0, 0] };

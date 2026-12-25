@@ -106,6 +106,17 @@ ones in use.
 On the map, click a wingman or their status line, then a target, a place to fly to, or
 your own symbol to call them back. A click on the small view closes the map.
 
+### Accessibility
+
+Under *Options*, *Accessibility* in the menu bar, all off to begin with:
+
+- **Distinct Colors:** friend and foe differ in blue and orange, and in shape, on the
+  radar and the map. Damage shows by brightness.
+- **Large Text:** letters and numbers in battle are about half as large again. Menus and
+  briefings keep their size.
+- **Captions:** spoken messages stay on the screen until the voice ends, on a dark
+  ground, and the missile alarm is written out.
+
 ### Windows
 
 Get `thunder-brigade-windows-x86_64.zip` from [Releases](../../releases) and unpack
@@ -155,7 +166,7 @@ If the game stopped by itself, add `error.log`, which is beside the unpacked gam
 Too slow, or not smooth? Start the game with `--profile` (in Steam, add it at the end of
 the *Launch Options*), play until it happens, and quit. Every battle then leaves a file in
 the `profiles` folder, beside `error.log`, with the time each frame took and what it went
-on. It says which graphics card and driver you have, and nothing else about you. Attach
+on. Add `--no-vsync` as well to see how fast it can go. It says which graphics card and driver you have, and nothing else about you. Attach
 it to your issue.
 
 ## Build

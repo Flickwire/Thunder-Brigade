@@ -2,12 +2,12 @@
 //!
 //! Places are in cells here, x east and y north, and everything on the screen is
 //! laid out as on the original's 640x480 one.
-use crate::{hud::{Pen, face, title, zoomed}, render::{Batch, FLAT_VS, Program, Renderer, screen}};
+use crate::{hud::{Pen, face, rgb, title, zoomed}, render::{Batch, FLAT_VS, Program, Renderer, screen}};
 use glam::{Vec2, Vec3, Vec4, ivec2, vec2, vec3, vec4};
 use glow::HasContext;
 use sdl3::{event::Event as Sdl, keyboard::Keycode, mouse::MouseButton, video::Window};
 use thunder_brigade::{
-    assets::{planet::Picture, scenario::{Page, Scenario, coords}, ui::Atlas},
+    assets::{planet::Picture, scenario::{Page, Scenario, coords}, ui::{APART, Atlas}},
     input::PadState,
     sim::{Class, Order, Unit, World, to_engine},
     terrain::CELL,
@@ -134,9 +134,15 @@ fn pick(v: &View, list: &[Mark], p: Vec2, slack: f32, size: impl Fn(usize) -> Ve
     hit.or_else(|| (0..list.len()).rev().filter(|i| near(i) < slack).min_by(|a, b| near(a).total_cmp(&near(b))))
 }
 
-fn symbols(d: &mut Pen, v: &View, list: &[Mark], line: &[Vec2], lit: Option<usize>, chosen: Option<u32>, k: f32) {
+fn symbols(d: &mut Pen, v: &View, list: &[Mark], line: &[Vec2], lit: Option<usize>, chosen: Option<u32>, k: f32, apart: bool) {
     let n = v.icons();
-    let put = |d: &mut Pen, f: usize, at: Vec2| if let Some(g) = d.a.frames("MapBitmaps").get(f).copied() { d.frame("MapBitmaps", f, corner(v, at, g.w, g.h), WHITE); };
+    let put = |d: &mut Pen, f: usize, at: Vec2| {
+        let Some(g) = d.a.frames("MapBitmaps").get(f).copied() else { return };
+        let at = corner(v, at, g.w, g.h);
+        d.frame("MapBitmaps", f, at, WHITE);
+        // The same symbol with other insides.
+        if apart && let Some((f, c)) = recolour(f) { d.frame("MapFill", f, at, c); }
+    };
     let shown = |at: Vec2| { let p = v.place(at); p.cmpgt(Vec2::splat(-40.0)).all() && p.cmplt(v.size + 40.0).all() };
     for m in list.iter().filter(|m| m.target && shown(m.at)) { put(d, 390 + n, m.at); }
     // Dots with gaps of their own size.
@@ -149,15 +155,30 @@ fn symbols(d: &mut Pen, v: &View, list: &[Mark], line: &[Vec2], lit: Option<usiz
         }
     }
     for (i, m) in list.iter().enumerate().filter(|(_, m)| shown(m.at)) {
-        put(d, m.frame(n, lit == Some(i)), m.at);
+        let f = m.frame(n, lit == Some(i));
+        if apart && matches!(m.look, Look::Known | Look::Foe(_)) && let Some(g) = d.a.frames("MapBitmaps").get(f).copied() {
+            let (mid, r) = (corner(v, m.at, g.w, g.h) + vec2(g.w, g.h) / 2.0, g.w.max(g.h) * 0.75 + 1.0);
+            let c = if m.look == Look::Known { GREY } else { rgb(APART[1]) };
+            let ends = [vec2(0.0, -r), vec2(r, 0.0), vec2(0.0, r), vec2(-r, 0.0)];
+            for (w, c) in [(3.0, BLACK), (1.2, c)] { for k in 0..4 { d.line(mid + ends[k], mid + ends[(k + 1) % 4], w, c); } }
+        }
+        put(d, f, m.at);
         if m.id.is_some() && m.id == chosen { put(d, 393 + n, m.at); }
         if v.zoom >= 0 && let Some(name) = &m.crew {
             let p = corner(v, m.at, 0.0, 0.0);
-            let (c, at) = (vec4(0.106, 0.482, 0.0, 1.0), p + vec2(0.0, 13.0));
+            let (c, at) = (if apart { rgb(APART[0]) } else { vec4(0.106, 0.482, 0.0, 1.0) }, p + vec2(0.0, 13.0));
             if k == 1.0 { d.aligned("SmallHudFont", at.x, at.y, 0.5, name, c); }
             else { let half = (d.a.width("SmallHudFont", name) / 2.0).floor(); zoomed(d, at, k, |d| d.text(face("SmallHudFont", k), at.x - half, at.y, name, c)); }
         }
     }
+}
+
+/// What goes over a frame of `MapBitmaps` for those who can't tell red from
+/// green: a frame of `MapFill`, and its colour.
+fn recolour(f: usize) -> Option<(usize, Vec4)> {
+    // Sets of 39, each plain then lit, own, known and three foes; then the discs.
+    let (to, c, lit) = match f { 0..390 => (f % 39, match f / 78 { 0 => rgb(APART[0]), 1 => vec4(0.45, 0.45, 0.45, 1.0), _ => rgb(APART[1]) }, f / 39 % 2), 390..393 => (f - 351, rgb(APART[2]), 0), _ => return None };
+    Some((to, c.lerp(WHITE, lit as f32 / 3.0)))
 }
 
 /// What a click with a wingman selected would do.
@@ -179,6 +200,8 @@ fn order(w: &mut World, chosen: &mut Option<u32>, m: Option<&Mark>, at: Vec2) {
 /// The battle's map and how the player left it.
 pub struct Map {
     pub open: bool,
+    /// Colours and shapes that don't rest on telling red from green.
+    pub apart: bool,
     zoom: i32, land: Vec2,
     /// The pointer, in the 640x480 layout, and what moves it.
     at: Vec2, push: Vec2, pad: bool,
@@ -199,7 +222,7 @@ impl Map {
     fn blank(land: Vec2, s: &Scenario) -> Self {
         // Nothing is dark once every enemy shows all it has.
         let told = s.units.iter().filter(|u| u.team != s.player.team).all(|u| { let f = &s.federations[u.team as usize % 3]; f.disclose_buildings && f.disclose_vehicles });
-        Self { open: false, zoom: 0, land, at: Vec2::ZERO, push: Vec2::ZERO, pad: false, click: false, held: false, step: 0, chosen: None, line: s.line.iter().map(|&p| cells(p)).collect(), flags: s.flags.iter().map(|&p| cells(p)).collect(), told, chart: None }
+        Self { open: false, apart: false, zoom: 0, land, at: Vec2::ZERO, push: Vec2::ZERO, pad: false, click: false, held: false, step: 0, chosen: None, line: s.line.iter().map(|&p| cells(p)).collect(), flags: s.flags.iter().map(|&p| cells(p)).collect(), told, chart: None }
     }
 
     pub fn toggle(&mut self, open: bool) { (self.open, self.chosen, self.click, self.held, self.at) = (open, None, false, false, Vec2::splat(f32::NAN)); }
@@ -301,7 +324,7 @@ impl Map {
 
         let pen = || Pen { b: Batch::new(a.white), glass: Batch::new(a.white), a, s: v.s, dx: 0.0, dy: 0.0 };
         let mut under = pen();
-        symbols(&mut under, &v, &list, &self.line, hit.filter(|_| live), self.chosen, k);
+        symbols(&mut under, &v, &list, &self.line, hit.filter(|_| live), self.chosen, k, self.apart);
 
         let mut d = pen();
         frame(&mut d);
@@ -367,7 +390,7 @@ impl Brief {
     pub fn ready(&self) -> bool { self.ready }
 
     /// Draws into a rectangle of a screen laid out by `d`: left, top, width and height.
-    pub fn draw(&mut self, r: &Renderer, chart: &mut Chart, a: &Atlas, size: (u32, u32), at: [f32; 4], (s, dx, dy): (f32, f32, f32), page: usize, dt: f32) -> Result<(), String> {
+    pub fn draw(&mut self, r: &Renderer, chart: &mut Chart, a: &Atlas, size: (u32, u32), at: [f32; 4], (s, dx, dy): (f32, f32, f32), page: usize, dt: f32, apart: bool) -> Result<(), String> {
         if !self.ready && let Ok(p) = self.wait.try_recv() { chart.load(r, &p?)?; self.ready = true; }
         if !self.ready { return Ok(()); }
         let [x, y, w, h] = [(at[0] + dx) * s, (at[1] + dy) * s, at[2] * s, at[3] * s].map(|v| v.round() as i32);
@@ -376,7 +399,7 @@ impl Brief {
         let port = [x, size.1 as i32 - y - h, w, h];
         chart.draw(r, port, &v, None)?;
         let mut d = Pen { b: Batch::new(a.white), glass: Batch::new(a.white), a, s, dx: at[0] + dx, dy: at[1] + dy };
-        symbols(&mut d, &v, &self.list, &self.line, None, None, 1.0);
+        symbols(&mut d, &v, &self.list, &self.line, None, None, 1.0, apart);
         r.over(size, &d.b, port);
         Ok(())
     }
@@ -506,6 +529,13 @@ mod tests {
         assert_eq!(farthest(vec2(640.0, 640.0), SIZE), -1);
         assert_eq!(farthest(vec2(300.0, 200.0), SIZE), 1);
         assert_eq!(farthest(vec2(9000.0, 9000.0), SIZE), FARTHEST);
+    }
+    #[test]
+    fn sides_are_recoloured_apart() {
+        // The same symbol of each side, then flags and arrows, left as they are.
+        let c = |f| recolour(f).unwrap();
+        assert!(c(4).0 == 4 && c(82).0 == 4 && c(160).0 == 4 && c(4).1 != c(82).1 && c(4).1 != c(160).1 && c(82).1 != c(160).1);
+        assert_eq!((c(392).0, recolour(396), recolour(402)), (41, None, None));
     }
     #[test]
     fn frames_follow_the_sheet() {
