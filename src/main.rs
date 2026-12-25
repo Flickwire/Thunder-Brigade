@@ -266,9 +266,9 @@ fn play(args: &[String]) -> Res<()> {
 /// How a battle was left: for a save to go on with, or with a win and its awards.
 enum End { Quit, Left, Load(Option<Career>, Option<Resume>), Won(Score, Vec<Bonus>) }
 
-/// Whether an event queued during loading still applies: presses don't.
+/// Whether an event queued during loading still applies: presses and mouse movement don't.
 fn keep_queued(e: &Sdl) -> bool {
-    !matches!(e, Sdl::KeyDown { .. } | Sdl::MouseButtonDown { .. } | Sdl::GamepadButtonDown { .. })
+    !matches!(e, Sdl::MouseMotion { .. } | Sdl::KeyDown { .. } | Sdl::MouseButtonDown { .. } | Sdl::GamepadButtonDown { .. })
 }
 
 fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mut sortie: Sortie, args: &[String]) -> Res<End> {
@@ -330,6 +330,8 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
     // Presses queued while loading are stale: drop them, but keep quits and window events.
     let mut carried: Vec<Sdl> = sh.events.poll_iter().filter(keep_queued).collect();
     helm.rest(sh);
+    // Kept between frames, as a frame may be too short for a sim tick.
+    let mut intent = Intent::default();
 
     loop {
         let (mut finish, mut sensors, mut command, mut onward) = (false, false, None, false);
@@ -353,7 +355,8 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
                 _ => {}
             }
         }
-        let mut intent = helm.intent(sh, &mut map);
+        let had_map = map.open;
+        intent = intent.then(helm.intent(sh, &mut map));
         for deed in helm.decide(sh, &mut world, sound) {
             match deed {
                 Deed::Leave | Deed::Next => return Ok(if world.outcome == Outcome::Won { End::Won(helm.score(&world), helm::prizes(&world)) } else { End::Left }),
@@ -364,6 +367,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
                     map.close();
                     eye = Eye { out: chase as u8 as f32, ..Default::default() };
                     helm.restart();
+                    intent = intent.held_only();
                     sound.say(None);
                     sound.music(track(src, tune));
                     (primary.1, secondary.1) = (0.0, 0.0);
@@ -384,6 +388,8 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
         if flag("--auto") { intent = autopilot(&world); }
         if world.outcome != Outcome::Playing && map.open { map.close(); }
         let paused = helm.paused();
+        // What was done before the battle stopped, or the map came up, mustn't act later.
+        if paused || (map.open && !had_map) { intent = intent.held_only(); }
         let hush = paused && world.outcome == Outcome::Playing;
         if quiet != hush { quiet = hush; sound.pause(hush); }
 
@@ -398,7 +404,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
             happened.push(world.order_wing([Command::FireAtWill, Command::GroupFire, Command::CoverMe, Command::CeaseFire][i]));
         }
         while acc >= DT || !happened.is_empty() {
-            if happened.is_empty() { acc -= DT; happened = world.step(&intent); if let Some(l) = &mut lesson { l.tick(&mut world, &intent, &mut happened); } }
+            if happened.is_empty() { acc -= DT; happened = world.step(&intent); if let Some(l) = &mut lesson { l.tick(&mut world, &intent, &mut happened); } intent = intent.held_only(); }
             let (ear, yaw) = (world.player().pos, world.player().yaw);
             if world.outcome == Outcome::Playing { helm.why.clear(); }
             for e in std::mem::take(&mut happened) {
@@ -423,7 +429,6 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
                 };
                 sh.rumble(rumble);
             }
-            intent = intent.held_only();
         }
         if lesson.as_ref().is_some_and(|l| l.over) { return Ok(End::Left); }
         let p = world.player();
