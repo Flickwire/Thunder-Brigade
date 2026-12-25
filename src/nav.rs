@@ -1,6 +1,6 @@
 //! What the player does in menus and windows, whichever device it's done with.
 use glam::{Vec2, vec2};
-use sdl3::{event::Event, keyboard::Keycode, mouse::MouseButton, video::Window};
+use sdl3::{event::Event, keyboard::{Keycode, Mod}, mouse::MouseButton, video::Window};
 use std::time::{Duration, Instant};
 use thunder_brigade::input::PadState;
 
@@ -12,7 +12,8 @@ pub struct Nav {
     pub moved: bool, pub click: bool,
     /// Typing: new text, and how much to take away.
     pub text: String, pub erase: usize,
-    pub key: Option<Keycode>,
+    pub key: Option<Keycode>, /// Held down with it.
+    pub alt: bool, pub shift: bool,
 }
 
 /// What carries over from one frame to the next.
@@ -33,7 +34,7 @@ impl Hands {
     pub fn event(&mut self, nav: &mut Nav, e: &Event, w: &Window) {
         let size = (w.size_in_pixels().0 as f32 / w.size().0.max(1) as f32, w.size_in_pixels().1 as f32 / w.size().1.max(1) as f32);
         match e {
-            Event::KeyDown { keycode: Some(k), .. } => {
+            Event::KeyDown { keycode: Some(k), keymod, .. } => {
                 self.pad = false;
                 match *k {
                     Keycode::Up => nav.y -= 1, Keycode::Down => nav.y += 1, Keycode::Left => nav.x -= 1, Keycode::Right => nav.x += 1,
@@ -42,7 +43,7 @@ impl Hands {
                     Keycode::Backspace => nav.erase += 1,
                     _ => {}
                 }
-                nav.key = Some(*k);
+                (nav.key, nav.alt, nav.shift) = (Some(*k), keymod.intersects(Mod::LALTMOD | Mod::RALTMOD), keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD));
             }
             Event::TextInput { text, .. } => nav.text.push_str(text),
             Event::MouseMotion { x, y, .. } => { self.at = vec2(x * size.0, y * size.1); nav.moved = true; }

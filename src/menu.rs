@@ -249,7 +249,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
             }
             At::Edit(e) => {
                 backdrop(&mut d, "ScenarioEditorBackground", size);
-                if e.run(&mut d, &book, &nav, &hands, src, dt, &click).is_some() { go = Some(At::Holo(Box::new(Holo::scenario(&desk, None)))); }
+                if e.run(&mut d, &book, &nav, &hands, src, dt, desk.options.access.colors, &click).is_some() { go = Some(At::Holo(Box::new(Holo::scenario(&desk, None)))); }
                 asks = e.typing();
             }
             At::Read(p) => {
@@ -313,7 +313,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
         }
         if let At::Edit(e) = &mut at { e.over(&r, &mut chart, a, size, laid)?; }
         frame += 1;
-        if let Some(f) = &sh.shot && frame >= 3 && (over.is_none() || matches!(&at, At::Read(p) if p.brief.as_ref().and_then(|b| b.map.as_ref()).is_none_or(|m| m.ready()))) { fs::write(f, r.capture(size)).map_err(|e| e.to_string())?; return Ok(Choice::Quit); }
+        if let Some(f) = &sh.shot && frame >= 3 && !matches!(&at, At::Edit(e) if !e.ready()) && (over.is_none() || matches!(&at, At::Read(p) if p.brief.as_ref().and_then(|b| b.map.as_ref()).is_none_or(|m| m.ready()))) { fs::write(f, r.capture(size)).map_err(|e| e.to_string())?; return Ok(Choice::Quit); }
         sh.window.gl_swap_window();
         if let Some((mission, kind, resume)) = play {
             typing.stop(&sh.window);
