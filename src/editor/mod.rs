@@ -13,9 +13,11 @@ impl Editor {
     /// Opens a scenario, by its path without the ending.
     pub fn open(src: &Source, mission: &str) -> Result<Self, String> {
         let draft = Draft::parse(&src.read(&format!("{mission}.sce")).map_err(|e| e.to_string())?)?;
-        Ok(Self { draft, name: crate::menu::short(mission), team: 0, windows: Windows::default() })
+        Ok(Self { draft, name: crate::menu::title(src, mission), team: 0, windows: Windows::default() })
     }
-    pub fn pictures(&self) -> Vec<String> { vec!["ScenarioEditorBackground".into()] }
+    pub fn pictures(&self) -> Vec<String> { std::iter::once("ScenarioEditorBackground").chain(windows::PICTURES).map(Into::into).collect() }
+    /// The turning model that a window shows, and where.
+    pub fn model(&self) -> Option<(String, [f32; 4])> { self.windows.model() }
     pub fn typing(&self) -> bool { self.windows.typing() }
     /// One frame: takes the input, and draws all that goes under the map. Gives the
     /// scenario to go back to once it's time to leave.

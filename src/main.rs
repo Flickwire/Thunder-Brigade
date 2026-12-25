@@ -68,7 +68,7 @@ pub fn copy_set() -> bool { config().exists() }
 
 fn open_copy() -> Res<Source> {
     let p = fs::read_to_string(config()).map_err(|_| format!("No game copy set yet. Run: {} import <installer, CD image or folder>", os::command()))?;
-    Source::open(p.trim_end_matches('\n').as_ref()).map_err(|e| format!("Can't open your copy at {}: {e}", p.trim()))
+    Source::open(p.trim_end_matches('\n').as_ref()).map(|mut s| { s.own = Some(data_dir().join("scenarios")); s }).map_err(|e| format!("Can't open your copy at {}: {e}", p.trim()))
 }
 
 fn main() {

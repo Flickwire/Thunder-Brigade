@@ -115,6 +115,18 @@ pub fn short(path: &str) -> String {
     n.chars().map(|c| { let r = if up { c.to_ascii_uppercase() } else { c }; up = !c.is_alphanumeric(); r }).collect()
 }
 
+/// The same, with the capitals that its file has.
+pub fn title(src: &Source, mission: &str) -> String { src.title(&format!("{mission}.sce")).unwrap_or_else(|| short(mission)) }
+
+/// The single scenarios, the player's own among them.
+pub fn singles(src: &Source) -> Vec<String> { crate::missions(src).into_iter().filter(|m| m.starts_with("single player")).collect() }
+
+/// Whether a scenario can be read, and its planet is in the copy.
+pub fn playable(src: &Source, mission: &str) -> Result<(), String> {
+    let s = Scenario::parse(&src.read(&format!("{mission}.sce")).map_err(|e| e.to_string())?)?;
+    src.later(&format!("planets/{}.lcs", s.terrain)).map(|_| ()).map_err(|e| e.to_string())
+}
+
 pub fn briefing(src: &Source, mission: &str) -> Result<(Scenario, Vec<Page>), String> {
     let s = Scenario::parse(&src.read(&format!("{mission}.sce")).map_err(|e| e.to_string())?)?;
     let pages = if s.briefing.is_empty() { vec![Page { text: s.description.clone(), ..Default::default() }] } else { s.briefing.clone() };
@@ -139,9 +151,9 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
     let mut r = Renderer::new(sh.gl())?;
     let book = Book::parse(wrapper)?;
     let (missions, shelf, mut ratings) = (campaign(src), Shelf::open(), Ratings::load());
-    let singles: Vec<String> = crate::missions(src).into_iter().filter(|m| m.starts_with("single player")).collect();
-    if !singles.contains(&options.scenario) && let Some(m) = singles.first() { options.scenario = m.clone(); }
-    let mut desk = Desk { src, career, options, missions: &missions, singles: &singles, shelf: &shelf, ratings: &mut ratings };
+    let list = singles(src);
+    if !list.contains(&options.scenario) && let Some(m) = list.first() { options.scenario = m.clone(); }
+    let mut desk = Desk { src, career, options, missions: &missions, singles: list, shelf: &shelf, ratings: &mut ratings };
     let last = matches!(start, Start::Debrief { last: true, .. });
     let home = |pick: usize| At::Main { pick, dot: ROWS[pick], leave: None };
     let mut at = match start {
@@ -159,7 +171,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
     sh.sdl.mouse().set_relative_mouse_mode(&sh.window, false);
     let typing = sh.video.text_input();
     let mut hands = Hands::new(sh.read_pad(&mut Default::default()));
-    let (mut loaded, mut atlas, mut models) = ((vec![], 0), None::<Atlas>, std::collections::HashMap::<String, (f32, f32)>::new());
+    let (mut loaded, mut atlas, mut models) = ((vec![], 0), None::<Atlas>, std::collections::HashMap::<String, (f32, f32, f32, f32)>::new());
     let mut chart = map::Chart::new(&r)?;
     let (mut frame, mut clock, begun) = (0, Instant::now(), Instant::now());
     loop {
@@ -242,14 +254,18 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
                     Some(Go::Main) => go = Some(home(if h.campaign { 2 } else { 3 })),
                     Some(Go::Decorations) => go = Some(At::Read(Box::new(Reader { open: book.find("Decorations").into_iter().collect(), ..Reader::new(None) }))),
                     Some(Go::Brief(i)) => match brief(src, &missions[i], Kind::Campaign(i)) { Ok(b) => go = Some(b), Err(e) => trouble = unreadable(&e) },
-                    Some(Go::Edit(m)) => match Editor::open(src, &m) { Ok(e) => go = Some(At::Edit(Box::new(e))), Err(e) => trouble = unreadable(&e) },
+                    Some(Go::Edit(m)) => match playable(src, &m).and_then(|_| Editor::open(src, &m)) { Ok(e) => go = Some(At::Edit(Box::new(e))), Err(e) => trouble = unreadable(&e) },
                     Some(Go::Play(m)) => play = Some((m, Kind::Single, None)),
                     Some(Go::Battle(c, r)) => play = Some((r.battle.mission.clone(), c.map_or(Kind::Single, Kind::Campaign), Some(r))),
                 }
             }
             At::Edit(e) => {
                 backdrop(&mut d, "ScenarioEditorBackground", size);
-                if e.run(&mut d, &book, &nav, &hands, src, dt, &click).is_some() { go = Some(At::Holo(Box::new(Holo::scenario(&desk, None)))); }
+                // The last scenario that was saved or opened there is selected.
+                if let Some(name) = e.run(&mut d, &book, &nav, &hands, src, dt, &click) {
+                    if let Some(m) = singles(src).into_iter().find(|m| title(src, m).to_lowercase() == name.to_lowercase()) { desk.options.scenario = m; desk.options.save(); }
+                    go = Some(At::Holo(Box::new(Holo::scenario(&desk, None))));
+                }
                 asks = e.typing();
             }
             At::Read(p) => {
@@ -281,14 +297,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
         let mut cam = Camera { eye: Vec3::ZERO, view: Mat4::IDENTITY, proj: Mat4::IDENTITY };
         let (mut items, mut behind) = (vec![], None);
         if let Some((name, at)) = model {
-            if let std::collections::hash_map::Entry::Vacant(e) = models.entry(name.clone()) {
-                let store = Archive::parse(src.read("3dmodels.dat").map_err(|e| e.to_string())?)?;
-                let mut stock = Stock::default();
-                stock.add(&store, &name, side(&name))?;
-                for (n, m) in &stock.0 { r.add_model(n, m)?; }
-                e.insert((stock.shape(&name, side(&name)).radius, stock.rise(&name, side(&name))));
-            }
-            let (wide, rise) = models[&name];
+            let (wide, rise, ..) = load(&mut r, src, &mut models, &name)?;
             if wide > 0.0 {
                 let (w, h) = (size.0 as f32, size.1 as f32);
                 let mid = (vec2(at[0] + at[2] / 2.0 + d.dx, at[1] + at[3] / 2.0 + d.dy) * fit / vec2(w, h) * 2.0 - Vec2::ONE) * vec2(1.0, -1.0);
@@ -297,21 +306,45 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
                 let scale = vec3(at[2] * fit / w, at[3] * fit / h, 1.0);
                 let proj = Mat4::from_translation(mid.extend(0.0)) * Mat4::from_scale(scale) * perspective(0.628, at[2] / at[3], dist * 0.1, dist * 4.0);
                 cam = Camera { eye: Vec3::Y * dist * 0.105, view, proj };
-                let turn = Mat4::from_translation(vec3(0.0, 0.0, -dist)) * Mat4::from_rotation_y(begun.elapsed().as_secs_f32() * 0.6);
-                let set = sections(&name, side(&name));
-                items = if set.is_empty() { vec![(name, turn * AXES, [0.0; 3])] } else { set.iter().map(|s| (s.model.to_string(), turn * Mat4::from_translation(Vec3::Y * rise) * placed(s), [0.0; 3])).collect() };
+                items = turning(name, dist, rise, begun.elapsed().as_secs_f32());
                 behind = Some(d.b.sent_back((cam.proj * cam.view).inverse(), size));
             }
         }
         let front = if behind.is_some() { &none } else { &d.b };
         let laid = (d.s, d.dx, d.dy);
-        r.draw(size, &cam, &Scene { fog: Vec3::ZERO, fade: (1e6, 2e6), light: 0.4, time: 0.0, beam: false, studio: true, lamps: vec![] }, None, &items, &Layers { fx: behind.as_ref().unwrap_or(&none), glass: &none, hud: front })?;
+        r.draw(size, &cam, &studio(), None, &items, &Layers { fx: behind.as_ref().unwrap_or(&none), glass: &none, hud: front })?;
         // The map, and the edge of its frame.
         if let (Some((page, edge)), At::Read(p)) = (&over, &mut at) && let Some(m) = p.brief.as_mut().and_then(|b| b.map.as_mut()) {
             m.draw(&r, &mut chart, a, size, MAP, laid, *page, dt, desk.options.access.colors)?;
             r.over(size, edge, [0, 0, size.0 as i32, size.1 as i32]);
         }
-        if let At::Edit(e) = &mut at { e.over(&r, &mut chart, a, size, laid)?; }
+        if let At::Edit(e) = &mut at {
+            e.over(&r, &mut chart, a, size, laid)?;
+            // A window's model goes over the map, in a frame of its own.
+            if let Some((name, at)) = e.model() {
+                let (wide, rise, mid, tall) = load(&mut r, src, &mut models, &name)?;
+                let (s, dx, dy) = laid;
+                let [x, y, w, h] = [(at[0] + dx) * s, (at[1] + dy) * s, at[2] * s, at[3] * s].map(|v| v.round() as i32);
+                if wide > 0.0 && w > 0 && h > 0 {
+                    // As on a page, but the picture is only the middle of the view.
+                    // Far enough for a tall building to fit too.
+                    let dist = (wide * 3.4).max(tall * 3.4);
+                    let view = Mat4::from_rotation_x(0.105) * Mat4::from_translation(Vec3::Y * dist * -0.105);
+                    let proj = perspective(2.0 * (0.314f32.tan() * at[3] / 240.0).atan(), at[2] / at[3], dist * 0.1, dist * 4.0);
+                    let cam = Camera { eye: Vec3::Y * dist * 0.105, view, proj };
+                    let mut picture = Pen { b: Batch::new(a.white), glass: Batch::new(a.white), a, s, dx: 0.0, dy: 0.0 };
+                    picture.frame("ModelBackground", 0, Vec2::ZERO, Vec4::ONE);
+                    let behind = picture.b.sent_back((cam.proj * cam.view).inverse(), (w as u32, h as u32));
+                    let none = Batch::new(a.white);
+                    r.port = Some([x, size.1 as i32 - y - h, w, h]);
+                    // A building's origin is at its foot, and the picture's middle is for its middle.
+                    let mut items = turning(name, dist, rise, begun.elapsed().as_secs_f32());
+                    if mid > tall / 4.0 { for i in &mut items { i.1 = Mat4::from_translation(Vec3::Y * -mid) * i.1; } }
+                    r.draw(size, &cam, &studio(), None, &items, &Layers { fx: &behind, glass: &none, hud: &none })?;
+                    r.port = None;
+                }
+            }
+        }
         frame += 1;
         if let Some(f) = &sh.shot && frame >= 3 && (over.is_none() || matches!(&at, At::Read(p) if p.brief.as_ref().and_then(|b| b.map.as_ref()).is_none_or(|m| m.ready()))) { fs::write(f, r.capture(size)).map_err(|e| e.to_string())?; return Ok(Choice::Quit); }
         sh.window.gl_swap_window();
@@ -323,6 +356,32 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
         }
         if let Some(n) = go { at = n; }
     }
+}
+
+/// How a model on a page is lit.
+fn studio() -> Scene { Scene { fog: Vec3::ZERO, fade: (1e6, 2e6), light: 0.4, time: 0.0, beam: false, studio: true, lamps: vec![] } }
+
+/// Gets a model ready for a page, and gives its radius, how far it rises, and
+/// the height of its middle and of all of it.
+fn load(r: &mut Renderer, src: &Source, models: &mut std::collections::HashMap<String, (f32, f32, f32, f32)>, name: &str) -> Result<(f32, f32, f32, f32), String> {
+    if let Some(m) = models.get(name) { return Ok(*m); }
+    let store = Archive::parse(src.read("3dmodels.dat").map_err(|e| e.to_string())?)?;
+    let mut stock = Stock::default();
+    stock.add(&store, name, side(name))?;
+    for (n, m) in &stock.0 { r.add_model(n, m)?; }
+    let rise = stock.rise(name, side(name));
+    let (set, up) = (sections(name, side(name)), |n: &str, z: fn(&thunder_brigade::assets::model::Model) -> f32| stock.0.get(n).map_or(0.0, z));
+    let (low, high) = if set.is_empty() { (up(name, |m| m.min.z), up(name, |m| m.max.z)) } else { (0.0, set.iter().map(|s| rise + up(s.model, |m| m.max.z)).fold(0.0, f32::max)) };
+    let m = (stock.shape(name, side(name)).radius, rise, (low + high) / 2.0, high - low);
+    models.insert(name.into(), m);
+    Ok(m)
+}
+
+/// The model's parts, `dist` away and turned as far as `time` has it.
+fn turning(name: String, dist: f32, rise: f32, time: f32) -> Vec<(String, Mat4, [f32; 3])> {
+    let turn = Mat4::from_translation(vec3(0.0, 0.0, -dist)) * Mat4::from_rotation_y(time * 0.6);
+    let set = sections(&name, side(&name));
+    if set.is_empty() { vec![(name, turn * AXES, [0.0; 3])] } else { set.iter().map(|s| (s.model.to_string(), turn * Mat4::from_translation(Vec3::Y * rise) * placed(s), [0.0; 3])).collect() }
 }
 
 /// For a file that a screen can't do without; what's wrong with it is logged.

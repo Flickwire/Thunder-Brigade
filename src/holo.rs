@@ -1,6 +1,6 @@
 //! The Campaign and Scenario Setup screens: menus that open side by side on a
 //! glass pane, with lists of saves, scenarios and ratings.
-use crate::{hud::Pen, menu::{Career, short}, nav::{Hands, Nav, edit}, options::Options, pages::{inside, note}, report::{SIDES, sides}, saves::{Head, NAME, Ratings, Resume, Shelf, sum}};
+use crate::{hud::Pen, menu::{Career, short, title}, nav::{Hands, Nav, edit}, options::Options, pages::{inside, note}, report::{SIDES, sides}, saves::{Head, NAME, Ratings, Resume, Shelf, sum}};
 use glam::{Vec2, Vec4, vec2, vec4};
 use thunder_brigade::{assets::{scenario::Scenario, source::Source}, sim::DIFFICULTIES};
 
@@ -47,7 +47,7 @@ pub struct Holo { pub campaign: bool, columns: Vec<Column>, over: Option<Over>, 
     warned: bool, info: Vec<(String, String)>, print: String }
 
 /// What the screens work with.
-pub struct Desk<'a> { pub src: &'a Source, pub career: &'a mut Career, pub options: &'a mut Options, pub missions: &'a [String], pub singles: &'a [String], pub shelf: &'a Shelf, pub ratings: &'a mut Ratings }
+pub struct Desk<'a> { pub src: &'a Source, pub career: &'a mut Career, pub options: &'a mut Options, pub missions: &'a [String], pub singles: Vec<String>, pub shelf: &'a Shelf, pub ratings: &'a mut Ratings }
 impl Desk<'_> {
     pub fn print(&self, mission: &str) -> Option<String> { self.src.read(&format!("{mission}.sce")).ok().map(|d| sum(&d)) }
 }
@@ -87,7 +87,7 @@ impl Holo {
                 mates = s.units.iter().filter(|u| u.wingman).count();
             }
             let mates = match mates { 0 => "No wingmen".into(), n @ 1 => format!("{n} wingman"), n => format!("{n} wingmen") };
-            self.info = [short(&k.options.scenario), who, mates, format!("Difficulty: {}", DIFFICULTIES[k.options.difficulty])].map(|t| (t, String::new())).into();
+            self.info = [title(k.src, &k.options.scenario), who, mates, format!("Difficulty: {}", DIFFICULTIES[k.options.difficulty])].map(|t| (t, String::new())).into();
             vec![("Play Scenario", s.is_some()), ("Load Scenario", true), ("Edit Scenario", s.is_some()), ("Scenario Ratings", !k.ratings.of(&k.options.scenario, &self.print).is_empty()), ("Exit To Main Menu", true)]
         };
         match self.columns.first_mut() { Some(c) => c.items = items, None => self.columns.push(Column { items, pick: 0 }) }
@@ -117,8 +117,10 @@ impl Holo {
             (true, 1, 5) => self.over = Some(Over::Ratings { rows: k.missions.iter().map(|m| short(m)).zip(k.career.ratings.iter().copied()).collect(), first: 0 }),
             (true, 1, _) => { self.leave(k.career)?; return Ok(Some(Go::Main)); }
             (false, 1, 1) => {
+                // The editor, or the player, may have added some.
+                k.singles = crate::menu::singles(k.src);
                 let pick = k.singles.iter().position(|m| *m == k.options.scenario).unwrap_or(0);
-                self.over = list(k.singles.iter().map(|m| Head::named(short(m))).collect(), pick);
+                self.over = list(k.singles.iter().map(|m| Head::named(title(k.src, m))).collect(), pick);
             }
             (false, 1, 2) => return Ok(Some(Go::Edit(k.options.scenario.clone()))),
             (false, 1, 3) => self.over = Some(Over::Ratings { rows: k.ratings.of(&k.options.scenario, &self.print).into_iter().map(|r| (r.name, r.rating)).collect(), first: 0 }),
@@ -286,9 +288,12 @@ impl Holo {
                     self.over = None;
                     k.shelf.save(&t, Some(k.career.clone()), None)?;
                 } else if !campaign && self.columns.len() == 1 {
-                    k.options.scenario = k.singles[*pick].clone();
-                    k.options.save();
+                    let m = k.singles[*pick].clone();
                     self.over = None;
+                    // A file of the player's own may be anything.
+                    if let Err(e) = crate::menu::playable(k.src, &m) { eprintln!("{m}: {e}"); return Err("File read error".into()); }
+                    k.options.scenario = m;
+                    k.options.save();
                 } else {
                     let head = rows[*pick].clone();
                     self.over = None;
