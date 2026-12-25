@@ -41,6 +41,10 @@ without being run. An installed folder is read where it is.
 
 ### Steam Deck, ROG Ally and other handhelds
 
+Played on a ROG Ally with Bazzite, from the Flatpak and the ZOOM installer: a steady
+120 frames a second, with sound, films and controls all working. Not yet tried on a
+Steam Deck; please say how it goes.
+
 The easiest way is the Flatpak. In desktop mode, download
 `thunder-brigade-linux-x86_64.flatpak` from [Releases](../../releases) into
 *Downloads*, then in Konsole:
