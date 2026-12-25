@@ -197,16 +197,21 @@ pub struct Map {
     click: bool, held: bool, step: i32,
     chosen: Option<u32>,
     line: Vec<Vec2>, flags: Vec<Vec2>, told: bool,
-    chart: Chart,
+    /// None only in tests, which have no graphics card.
+    chart: Option<Chart>,
 }
 
 impl Map {
     pub fn new(r: &Renderer, p: &Picture, s: &Scenario) -> Result<Self, String> {
         let mut chart = Chart::new(r)?;
         chart.load(r, p)?;
+        Ok(Self { chart: Some(chart), ..Self::blank(vec2(p.w as f32, p.h as f32), s) })
+    }
+
+    fn blank(land: Vec2, s: &Scenario) -> Self {
         // Nothing is dark once every enemy shows all it has.
         let told = s.units.iter().filter(|u| u.team != s.player.team).all(|u| { let f = &s.federations[u.team as usize % 3]; f.disclose_buildings && f.disclose_vehicles });
-        Ok(Self { open: false, zoom: 0, land: vec2(p.w as f32, p.h as f32), at: Vec2::ZERO, push: Vec2::ZERO, pad: false, click: false, held: false, step: 0, chosen: None, line: s.line.iter().map(|&p| cells(p)).collect(), flags: s.flags.iter().map(|&p| cells(p)).collect(), told, chart })
+        Self { open: false, zoom: 0, land, at: Vec2::ZERO, push: Vec2::ZERO, pad: false, click: false, held: false, step: 0, chosen: None, line: s.line.iter().map(|&p| cells(p)).collect(), flags: s.flags.iter().map(|&p| cells(p)).collect(), told, chart: None }
     }
 
     fn toggle(&mut self, open: bool) { (self.open, self.chosen, self.click, self.held, self.at) = (open, None, false, false, Vec2::splat(f32::NAN)); }
@@ -256,7 +261,7 @@ impl Map {
         let mine = w.player().team;
         let spots: Vec<_> = w.units.iter().filter(|u| u.team == mine).map(|u| (cell(u.pos), sight(u))).filter(|s| s.1 > 0.0).collect();
         let v = self.view(w, size);
-        self.chart.draw(r, [0, 0, size.0 as i32, size.1 as i32], &v, (!self.told).then_some(&spots))
+        self.chart.as_mut().map_or(Ok(()), |c| c.draw(r, [0, 0, size.0 as i32, size.1 as i32], &v, (!self.told).then_some(&spots)))
     }
 
     /// Where the small view of the battle goes: left, bottom, width and height.
@@ -472,4 +477,141 @@ impl Chart {
         gl.disable(glow::SCISSOR_TEST);
         Ok(())
     } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thunder_brigade::{sim::Standing, terrain::Terrain};
+
+    fn world(extra: &str) -> World {
+        let s = format!("#Map\nTerrain=\"a.dat\"\nSky=\"a.sky\"\n#Player\nCoords=0,0\nTank=UTB\nFederation=0\n{extra}");
+        World::new(Terrain::flat(256), Scenario::parse(s.as_bytes()).unwrap(), 2, Standing::default())
+    }
+    const CREW: &str = "#Wingmen\nTank=UTB\nName=\"A\"\n\nTank=UTS2\nName=\"B\"\n";
+    const FOES: &str = "#Federation 1\n#Installation Gun\nCoords=20480,0\nType=MTurret\n#VehicleGroup T\nCoords=0,20480\nTankType=MTB\n#VehicleGroup J\nCoords=0,-20480\nTruckType=Jeep\n";
+    const SIZE: Vec2 = vec2(640.0, 480.0);
+    fn find(list: &[Mark], kind: usize, foe: bool) -> usize { list.iter().position(|m| m.kind == kind && matches!(m.look, Look::Foe(_) | Look::Known) == foe).unwrap() }
+
+    #[test]
+    fn places_and_pixels_agree() {
+        for (zoom, s) in [(0, 1.0), (2, 1.5), (-3, 4.5)] {
+            let v = View::new(vec2(-816.3, 815.7), zoom, SIZE, s);
+            let at = vec2(-790.0, 800.0);
+            assert!(v.cell(v.place(at)).distance(at) < 0.01);
+            // East is right, north is up, and a step of zoom doubles the size.
+            let d = v.place(at + vec2(1.0, 1.0)) - v.place(at);
+            assert!((d - vec2(1.0, -1.0) * (zoom as f32).exp2()).length() < 0.01, "{d}");
+        }
+        // One cell is 16 metres, and north is minus z.
+        assert_eq!(cell(vec3(32.0, 5.0, -48.0)), vec2(2.0, 3.0));
+        assert_eq!(cells(vec2(2048.0, -1024.0)), vec2(2.0, -1.0));
+    }
+    #[test]
+    fn zoom_stops_where_the_planet_fits() {
+        assert_eq!(farthest(vec2(1792.0, 1792.0), SIZE), -2);
+        assert_eq!(farthest(vec2(640.0, 640.0), SIZE), -1);
+        assert_eq!(farthest(vec2(300.0, 200.0), SIZE), 1);
+        assert_eq!(farthest(vec2(9000.0, 9000.0), SIZE), FARTHEST);
+    }
+    #[test]
+    fn frames_follow_the_sheet() {
+        let m = |look, kind| Mark { look, kind, ..Mark::flag(Vec2::ZERO) };
+        assert_eq!((m(Look::Own, 4).frame(0, false), m(Look::Known, 4).frame(1, false), m(Look::Foe(2), 11).frame(2, true)), (4, 95, 312 + 39 + 26 + 11));
+        assert_eq!((m(Look::Flag, 0).frame(2, false), m(Look::Player(4), 0).frame(1, true)), (398, 402 + 32 + 16 + 4));
+        assert_eq!(["UTS2", "MTB", "TTH+", "UTD", "Truck", "Transport"].map(|k| symbol(k, true)), [7, 8, 9, 10, 11, 11]);
+        assert_eq!(["UCommand", "TDepot", "MSpaceship", "USensor", "TTurret", "MLauncher", "UVillage"].map(|k| symbol(k, false)), [0, 1, 2, 3, 4, 5, 6]);
+    }
+    #[test]
+    fn the_topmost_solid_symbol_is_picked() {
+        let v = View::new(Vec2::ZERO, 0, SIZE, 1.0);
+        let list = [vec2(10.0, 0.0), vec2(14.0, 0.0)].map(Mark::flag);
+        let hit = |p: Vec2, slack| pick(&v, &list, p, slack, |_| Vec2::splat(20.0), |_, q| q.x >= 2.0);
+        let (a, b) = (v.place(list[0].at), v.place(list[1].at));
+        assert_eq!((hit(b, 0.0), hit(a, 0.0)), (Some(1), Some(1)));
+        // The top one can be seen through here.
+        assert_eq!(hit(corner(&v, list[1].at, 20.0, 20.0) + vec2(1.0, 5.0), 0.0), Some(0));
+        assert_eq!((hit(a - vec2(15.0, 0.0), 0.0), hit(a - vec2(15.0, 0.0), 16.0)), (None, Some(0)));
+    }
+    #[test]
+    fn clicks_give_orders() {
+        let mut w = world(&format!("{CREW}{FOES}"));
+        w.visible.extend(w.units.iter().map(|u| u.id));
+        w.known.extend(w.units.iter().filter(|u| u.class != Class::Vehicle).map(|u| u.id));
+        let list = marks(&w, &[]);
+        let (a, b) = (w.units[1].id, w.units[2].id);
+        let man = |id| list.iter().find(|m| m.id == Some(id)).unwrap();
+        let mut chosen = None;
+        // Nothing happens until a wingman is selected.
+        order(&mut w, &mut chosen, Some(&list[find(&list, 4, true)]), Vec2::ZERO);
+        assert!(w.orders.is_empty() && chosen.is_none());
+        order(&mut w, &mut chosen, Some(man(a)), Vec2::ZERO);
+        order(&mut w, &mut chosen, Some(man(b)), Vec2::ZERO);
+        assert_eq!(chosen, Some(b));
+        for (kind, says) in [(8, "Attack tank"), (11, "Attack vehicle"), (4, "Attack building")] {
+            let foe = &list[find(&list, kind, true)];
+            assert_eq!(action(Some(foe)), "attack");
+            chosen = Some(a);
+            order(&mut w, &mut chosen, Some(foe), Vec2::ZERO);
+            assert_eq!((w.orders[&a], duty(&w, a), chosen), (Order::Attack(foe.id.unwrap()), says, None));
+        }
+        chosen = Some(b);
+        assert_eq!(action(None), "fly to");
+        order(&mut w, &mut chosen, None, vec2(5.0, 7.0));
+        assert!(matches!(w.orders[&b], Order::FlyTo(p) if cell(p) == vec2(5.0, 7.0)) && duty(&w, b) == "Fly To");
+        // Clicking the player calls one back; the other keeps its order.
+        w.command = Command::CeaseFire;
+        chosen = Some(a);
+        let player = list.last().unwrap();
+        assert_eq!(action(Some(player)), "return");
+        order(&mut w, &mut chosen, Some(player), Vec2::ZERO);
+        assert!(w.orders.len() == 1 && duty(&w, a) == "Formation, Fire at will");
+    }
+    #[test]
+    fn a_controller_works_the_map() {
+        let mut m = Map::blank(Vec2::splat(1792.0), &world("").mission);
+        let (none, drive) = (PadState::default(), PadState { left: vec2(0.0, 1.0), right: vec2(1.0, 0.0), rt: 1.0, climb: true, next: true, ..Default::default() });
+        // Closed, it leaves everything to the tank.
+        assert!(m.buttons(drive, &none) == drive && !m.open);
+        assert_eq!(m.buttons(PadState { map: true, ..none }, &none), none);
+        assert!(m.open);
+        assert_eq!(m.buttons(drive, &none), PadState { left: drive.left, ..none });
+        assert_eq!((m.step, m.click, m.push), (1, true, drive.right));
+        // Held buttons act once.
+        (m.step, m.click) = (0, false);
+        m.buttons(drive, &drive);
+        assert_eq!((m.step, m.click), (0, false));
+        // The first press lets go of the wingman, the second closes the map.
+        m.chosen = Some(1);
+        let back = PadState { descend: true, ..none };
+        m.buttons(back, &none);
+        assert!(m.open && m.chosen.is_none());
+        m.buttons(back, &none);
+        assert!(!m.open);
+    }
+    #[test]
+    fn only_what_is_known_is_shown() {
+        let mut w = world(&format!("#Installation Base\nCoords=-9000,0\nType=UDepot\n{FOES}"));
+        w.visible.clear();
+        w.known.clear();
+        assert_eq!(marks(&w, &[Vec2::ONE]).iter().map(|m| m.look).collect::<Vec<_>>(), [Look::Flag, Look::Own, Look::Player(0)]);
+        let gun = w.units.iter().find(|u| u.kind == "MTurret").unwrap().id;
+        w.known.insert(gun);
+        assert_eq!(marks(&w, &[])[0].look, Look::Known);
+        w.visible.insert(gun);
+        assert_eq!(marks(&w, &[])[0].look, Look::Foe(1));
+    }
+    #[test]
+    fn briefings_show_buildings_and_glide() {
+        let s = Scenario::parse(format!("#Map\nTerrain=\"a.dat\"\nSky=\"a.sky\"\n#Player\nCoords=0,0\nTank=UTB\nFederation=0\n#Location L\n0,0\n#Briefing\nMapLocation=L\nVoiceover=\"a\"\nText=\"One\"\nMapCoords=1024000,0\nMapZoom=-1\nVoiceover=\"b\"\nText=\"Two\"\nVoiceover=\"c\"\nText=\"Three\"\n#Installation D\nCoords=1,1\nType=UDepot\n#Installation Off\nCoords=1,1\nType=UDepot\nInactive=1\n#Federation 1\nDiscloseTargets=1\n#Installation A\nCoords=1,1\nType=MDepot\nSeen=1\n#Installation B\nCoords=1,1\nType=MDepot\nTarget=1\n#Installation C\nCoords=1,1\nType=MDepot\n").as_bytes()).unwrap();
+        assert_eq!(plans(&s).iter().map(|m| m.look).collect::<Vec<_>>(), [Look::Known, Look::Foe(1), Look::Own]);
+        let mut b = Brief::new(&s, &s.briefing, vec![]).unwrap();
+        assert_eq!(b.glide(0, 0.1), (Vec2::ZERO, 0));
+        // A tenth of a second covers a tenth of the 1000 cells; the zoom jumps.
+        let (at, zoom) = b.glide(1, 0.1);
+        assert!((at.x - 100.0).abs() < 0.1 && zoom == -1);
+        for _ in 0..200 { b.glide(1, 0.1); }
+        // A page that names no place stays where the last one was.
+        assert_eq!(b.glide(2, 0.1), (vec2(1000.0, 0.0), 0));
+    }
 }

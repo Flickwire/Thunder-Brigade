@@ -49,6 +49,10 @@ Import your copy in desktop mode, then use *Add a Non-Steam Game* and pick
 | RT / LT | Fire / precise aim | Y | Next target |
 | LB / RB | Select weapon | D-pad | Wingman commands |
 | Right stick click | Change view | Menu / View | Pause / finish mission |
+| Left stick click | Toggle map | | |
+
+On the map the right stick moves the pointer, LB / RB zoom, A selects a wingman and
+then gives an order, and B goes back. The left stick still drives.
 
 Any controller Steam knows works, and can be remapped. Mouse and stick aim add
 together, so binding gyro to *mouse* works alongside the sticks.
@@ -62,6 +66,10 @@ together, so binding gyro to *mouse* works alongside the sticks.
 | Left / right button | Fire / precise aim | T | Next target |
 | Q / E, or 1 to 6 | Select weapon | F5 to F8 | Wingman commands |
 | I | Change view | P / F | Pause / finish mission |
+| M | Toggle map | + / - | Zoom the map |
+
+On the map, click a wingman or their status line, then a target, a place to fly to, or
+your own symbol to call them back. A click on the small view closes the map.
 
 ### Windows
 
@@ -77,7 +85,7 @@ against the original or tested widely.
 | All 12 planets, tanks, buildings and wrecks | Water animation, moving parts, some multi-part buildings |
 | 30-mission campaign with ranks and medals, 8 single scenarios, instant action | Guided lessons in the training mission |
 | Mission scripts, enemy plans, wingmen, all six weapons | Damage, handling and enemy skill are estimates, not the original's numbers |
-| Main menu, voiced briefings and debriefings, difficulty levels | Map view, mission editor, saving in mid-battle |
+| Main menu, voiced briefings and debriefings, difficulty levels, map view with wingman orders | Mission editor, saving in mid-battle |
 | Original sound effects, speech and music | Films |
 | Controllers, rumble, mouse and keyboard | Multiplayer, native Steam Input actions |
 
