@@ -64,7 +64,7 @@ pub struct Scenario {
     pub line: Vec<Vec2>, pub flags: Vec<Vec2>, pub debriefing: Vec<Page>, pub backdrop: String, pub end_backdrop: String,
 }
 
-fn quoted(s: &str) -> &str { let s = s.trim(); s.strip_prefix('"').map_or(s, |s| s.strip_suffix('"').unwrap_or(s)) }
+pub(super) fn quoted(s: &str) -> &str { let s = s.trim(); s.strip_prefix('"').map_or(s, |s| s.strip_suffix('"').unwrap_or(s)) }
 
 impl Section {
     fn get(&self, key: &str) -> Option<&str> { self.pairs().find(|(k, _)| *k == key).map(|(_, v)| v) }
