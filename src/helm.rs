@@ -39,7 +39,7 @@ pub struct Helm<'a> {
 impl<'a> Helm<'a> {
     pub fn new(sh: &mut Shell, src: &'a Source, book: &'a Book, sortie: &'a Sortie, options: &'a mut Options) -> Self {
         let print = src.read(&format!("{}.sce", sortie.mission)).map(|d| sum(&d)).unwrap_or_default();
-        let hands = Hands::new(sh.read_pad());
+        let hands = Hands::new(sh.read_pad(&mut Default::default()));
         // Instant action has no list of best results.
         let single = sortie.kind == Kind::Single && sortie.mission.starts_with("single") && !(sortie.mission.ends_with("instant action") && sortie.difficulty == 0);
         let best = single.then(|| Ratings::load().of(&sortie.mission, &print).first().map_or(0.0, |r| r.rating));
@@ -47,7 +47,7 @@ impl<'a> Helm<'a> {
     }
 
     /// The pad as it is now, so a button held since loading isn't a new press.
-    pub fn rest(&mut self, sh: &mut Shell) { self.hands.was = sh.read_pad().unwrap_or_default(); }
+    pub fn rest(&mut self, sh: &mut Shell) { self.hands.was = sh.read_pad(&mut Default::default()).unwrap_or_default(); }
     /// The controller was used last, so prompts name its buttons.
     pub fn pad(&self) -> bool { self.hands.pad }
     /// The battle stands still while a window is open.
@@ -96,7 +96,7 @@ impl<'a> Helm<'a> {
         self.keys.keys = one.keys;
         let mut intent = Intent { aim_delta: one.aim_delta, weapon_step: one.weapon_step, pick: one.pick, next_target: one.next_target, keys: one.keys, ..held };
         if open { intent = Intent { drive: held.drive, keys: one.keys, ..Default::default() }; }
-        if let Some(all) = sh.read_pad() {
+        if let Some(all) = sh.read_pad(&mut self.hands.was) {
             let was = self.hands.was;
             let mut now = if open { all } else { map.buttons(all, &was) };
             for v in [&mut now.left, &mut now.right] { *v = deadzone(*v, self.options.dead as f32 * 0.004); }

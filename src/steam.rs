@@ -106,7 +106,7 @@ impl Steam {
             // Steam has already applied the player's own deadzone.
             let [left, right] = self.sticks.map(|a| deadzone(self.pads.iter().map(|&p| { let s = (api.stick)(input, p, a); vec2(s.x, s.y) }).sum::<Vec2>(), 0.04));
             let [fire, precise, climb, descend, target, prev, next, camera, pause, restart, sensors, dpad @ ..] = self.buttons.map(|a| self.pads.iter().any(|&p| (api.button)(input, p, a).down));
-            Some(PadState { left, right, rt: fire as u8 as f32, lt: precise as u8 as f32, climb, descend, target, prev, next, camera, pause, restart, sensors, dpad })
+            Some(PadState { left, right, rt: fire as u8 as f32, lt: precise as u8 as f32, climb, descend, target, prev, next, camera, pause, restart, sensors, dpad, ..Default::default() })
         }
     }
 
