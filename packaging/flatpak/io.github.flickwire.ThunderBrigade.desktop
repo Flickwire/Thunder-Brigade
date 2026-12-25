@@ -7,3 +7,8 @@ Exec=thunder-brigade
 Icon=io.github.flickwire.ThunderBrigade
 Terminal=false
 Categories=Game;ActionGame;
+Actions=setup;
+
+[Desktop Action setup]
+Name=Set up your copy
+Exec=thunder-brigade setup

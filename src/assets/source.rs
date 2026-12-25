@@ -63,6 +63,12 @@ impl Later {
             Loc::Extent { lba } => read_extent(&mut File::open(&self.root)?, self.sector, *lba, self.size),
         }
     }
+    /// Just the first `n` bytes, or all if there are fewer.
+    pub fn start(mut self, n: u64) -> io::Result<Vec<u8>> {
+        if let Loc::Path(p) = &self.loc { let mut d = vec![]; File::open(p)?.take(n).read_to_end(&mut d)?; return Ok(d); }
+        self.size = self.size.min(n);
+        self.read()
+    }
 }
 
 fn read_extent(f: &mut File, (raw, off): (u64, u64), lba: u64, size: u64) -> io::Result<Vec<u8>> {
@@ -148,6 +154,9 @@ impl Source {
         }
         Ok(s)
     }
+
+    /// Whether this is a raw image, which can hold a CD's music.
+    pub fn raw(&self) -> bool { self.sector.0 != 2048 }
 
     /// Where the game itself is, which can be a folder further in than the one given.
     pub fn game_folder(&self) -> Option<PathBuf> {

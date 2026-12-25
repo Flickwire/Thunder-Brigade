@@ -4,6 +4,7 @@ pub mod cach;
 pub mod cd;
 pub mod draft;
 pub mod film;
+pub mod find;
 pub mod gauges;
 pub mod image;
 pub mod inno;

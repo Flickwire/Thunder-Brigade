@@ -76,7 +76,7 @@ fn drafts_keep_and_agree() {
 fn films_decode() {
     let Some(s) = game() else { return };
     for f in s.list().map(|f| f.0).filter(|f| f.ends_with(".avi")) {
-        let d = s.read(f).unwrap();
+        let d = s.read(&f).unwrap();
         // Losing the end is noticed, rather than played up to.
         assert!(Film::open(d[..d.len() - 1000].to_vec()).is_err(), "{f}");
         let mut film = match Film::open(d) { Err(e) if e.contains("codec") => continue, r => r.unwrap_or_else(|e| panic!("{f}: {e}")) };
@@ -101,10 +101,10 @@ fn films_decode() {
 fn installer_matches_the_installed_folder() {
     let (Some(s), Some(setup)) = (game(), std::env::var_os("THUNDER_BRIGADE_SETUP")) else { return };
     let out = std::env::temp_dir().join(format!("thunder-brigade-setup-{}", std::process::id()));
-    let n = inno::unpack(Path::new(&setup), &out, |_| {}).unwrap();
+    let n = inno::unpack(Path::new(&setup), &out, |_| Ok(())).unwrap();
     let t = Source::open(&out).unwrap();
     assert!(n >= 600);
-    for (f, _) in s.list().filter(|f| !f.0.ends_with(".exe")) { assert!(t.read(f).is_ok_and(|d| d == s.read(f).unwrap()), "{f}"); }
+    for (f, _) in s.list().filter(|f| !f.0.ends_with(".exe")) { assert!(t.read(&f).is_ok_and(|d| d == s.read(&f).unwrap()), "{f}"); }
     std::fs::remove_dir_all(out).unwrap();
 }
 
@@ -165,9 +165,9 @@ fn original_disc_matches_the_installed_folder() {
     let out = std::env::temp_dir().join(format!("thunder-brigade-cd-{}", std::process::id()));
     let disc = Source::open(img.as_ref()).unwrap();
     assert!(cd::is_original(&disc));
-    let (files, tracks) = cd::unpack(&disc, None, &out, |_, _| ()).unwrap();
+    let (files, tracks) = cd::unpack(&disc, None, &out, |_, _| Ok(())).unwrap();
     let got = Source::open(&out).unwrap();
-    let differ: Vec<String> = got.list().filter(|f| !f.0.starts_with("music/")).filter(|f| have.read(f.0).unwrap() != got.read(f.0).unwrap()).map(|f| f.0.to_string()).collect();
+    let differ: Vec<String> = got.list().filter(|f| !f.0.starts_with("music/")).filter(|f| have.read(&f.0).unwrap() != got.read(&f.0).unwrap()).map(|f| f.0.to_string()).collect();
     std::fs::remove_dir_all(&out).unwrap();
     assert_eq!((files, tracks), (570, 9));
     // Two editor maps and one art archive were revised between releases.

@@ -32,7 +32,13 @@ the films; install it and import again to add them.
 
 **2. Get this engine.** Download it from [Releases](../../releases), or [build it](#build).
 
-**3. Import your copy, once,** then play:
+**3. Put your copy in *Downloads* and start `thunder-brigade`.** The first time, it
+lists the copies it finds there. Pick one, with a controller, mouse or keyboard, and it's
+set up and the game starts. *Choose a file* takes one from anywhere else; for an
+installed game, choose its `TBrigade.exe`.
+
+To change to another copy later, start it with `thunder-brigade setup`. Or do it all in
+a terminal:
 
     ./thunder-brigade import ~/Downloads/your-copy.exe
     ./thunder-brigade
@@ -48,17 +54,22 @@ Steam Deck; please say how it goes.
 
 The easiest way is the Flatpak. In desktop mode, download
 `thunder-brigade-linux-x86_64.flatpak` from [Releases](../../releases) into
-*Downloads*, then in Konsole:
+*Downloads*, with your copy of the game beside it, then in Konsole:
 
     flatpak install --user ~/Downloads/thunder-brigade-linux-x86_64.flatpak
-    flatpak run io.github.flickwire.ThunderBrigade import ~/Downloads/your-copy.exe
 
 Then in Steam use *Add a Non-Steam Game*, pick *Thunder Brigade*, leave Proton off
-and use the *Gamepad* template. Import before you start it: without a copy it only
-tells you how to import one.
+and use the *Gamepad* template. Start it, in gaming mode if you like: the first time, it
+finds your copy in *Downloads* and sets it up.
 
-It can only read your *Downloads* folder. To import from somewhere else, such as an
-SD card, first let it read that folder:
+To change to another copy later, right-click *Thunder Brigade* in desktop mode's menu
+and choose *Set up your copy*. You can also import one in Konsole:
+
+    flatpak run io.github.flickwire.ThunderBrigade import ~/Downloads/your-copy.exe
+
+It can only read your *Downloads* folder, and in desktop mode what you pick with
+*Choose a file*. To use another folder, such as one on an SD card, for importing in
+Konsole, first let it read that:
 
     flatpak override --user --filesystem=/run/media:ro io.github.flickwire.ThunderBrigade
 
@@ -70,8 +81,8 @@ beside it in `config/thunder-brigade`.
 It updates along with your other Flatpaks, in the system's app store or with
 `flatpak update`.
 
-Without Flatpak, import your copy in desktop mode, then use *Add a Non-Steam Game*
-and pick `thunder-brigade`. Leave Proton off and use Steam's *Gamepad* template.
+Without Flatpak, use *Add a Non-Steam Game* and pick `thunder-brigade`. Leave Proton
+off and use Steam's *Gamepad* template. It sets up your copy in the same way.
 
 | Control | Action | Control | Action |
 | --- | --- | --- | --- |
@@ -133,9 +144,9 @@ Under *Options*, *Accessibility* in the menu bar, all off to begin with:
 ### Windows
 
 Get `thunder-brigade-windows-x86_64.zip` from [Releases](../../releases) and unpack
-it anywhere. Then drag your copy onto `thunder-brigade.exe`: the ZOOM installer, a
-CD image, or the folder the game is installed in, wherever that is. After that, just
-open the program. In a terminal, it's the same as on Linux:
+it anywhere. Open `thunder-brigade.exe`, and it helps you to set up your copy, as above.
+You can also drag your copy onto it: the ZOOM installer, a CD image, or the folder the
+game is installed in, wherever that is. In a terminal, it's the same as on Linux:
 
     .\thunder-brigade import "C:\Program Files (x86)\Thunder Brigade"
     .\thunder-brigade

@@ -80,7 +80,7 @@ pub fn replace(to: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
 }
 
 impl Options {
-    fn file() -> PathBuf { crate::config().with_file_name("options.json") }
+    fn file() -> PathBuf { crate::os::settings().join("options.json") }
     /// Settings are easily made again, so a damaged file only costs those.
     pub fn load() -> Self { fs::read(Self::file()).ok().and_then(|d| serde_json::from_slice::<Self>(&d).map_err(|e| eprintln!("{}: {e}", Self::file().display())).ok()).unwrap_or_default().tidy() }
     pub fn save(&self) { if let Err(e) = replace(&Self::file(), &serde_json::to_vec_pretty(self).unwrap()) { eprintln!("{}: {e}", Self::file().display()); } }

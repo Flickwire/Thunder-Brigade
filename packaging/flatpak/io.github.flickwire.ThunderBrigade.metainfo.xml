@@ -10,8 +10,7 @@
   </developer>
   <description>
     <p>A fan-made engine for Thunder Brigade, the 1998 hovertank game by Bluemoon Interactive. It is unofficial, and not affiliated with or endorsed by the game's developer or publishers.</p>
-    <p>You need your own copy of the game, as nothing from it is included. Import it once from a terminal before playing:</p>
-    <p><code>flatpak run io.github.flickwire.ThunderBrigade import ~/Downloads/your-copy.exe</code></p>
+    <p>You need your own copy of the game, as nothing from it is included. Put it in your Downloads folder, and it is found and set up the first time you play.</p>
     <p>The copy can be the ZOOM Platform installer, a raw image of the original CD, or the folder of an installed game.</p>
   </description>
   <launchable type="desktop-id">io.github.flickwire.ThunderBrigade.desktop</launchable>
