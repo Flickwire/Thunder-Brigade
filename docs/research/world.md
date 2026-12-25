@@ -689,7 +689,7 @@ MDepot 6, TDepot 6, every space transport 6. The rest follow in the rhythm above
 1. The tank asks for a door as in 8.8. Its goal heading is the door heading + 180 degrees.
 2. It flies at throttle 0.5 to a point 5000 units from the inside point, on the outside of the door.
 3. Within 1000 units of that point it brakes and turns, up to 5 degrees per tick, until it is within 5 degrees of the goal heading and its door is open.
-4. Drive in: wanted speed 0.05 * distance to the inside point, limited to top speed, changing by at most 20 units per tick each tick. Sideways speed is
+4. Drive in: wanted speed 0.05 * distance to the inside point, limited to top speed; it rises by at most 20 units per tick each tick and falls at once. Sideways speed is
    multiplied by 0.85 per tick, bearing corrected by up to 0.3 degrees per tick, pitch and roll levelled by up to 0.5 degrees per tick.
 5. Within 300 units (checked every 8 ticks) the door starts closing. Once it is closed the tank counts as parked.
 

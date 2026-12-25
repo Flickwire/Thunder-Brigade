@@ -200,6 +200,9 @@ Firing position search:
 - Choose the lowest danger-map value, then the lowest cost. Points at r <= r0 count as worse than any danger. Stop early once a danger-free point is found and angle x R exceeds its cost.
 - Drive there, arrival radius 6144.
 
+**The aimed section falls** (0x418750): a parked pilot judges its spot again on the next think step, measured to the new aim point, and drives to
+another at once if it is no good. One that is still driving does so when it arrives.
+
 While parked: brake, aim with tolerance = building radius, no random error. Every 32 ticks check again. After **3 shots that hit no object** (or burst within 1024 gu of the muzzle, GUESS), or when the sight line is blocked, search again for a different spot. With the designator it stays put until 2 s after the called missile lands.
 
 ## 2. Group (0x41e480, 0x41cfd0, 0x41eae0)
@@ -272,6 +275,23 @@ Each building has, for each side, a "believed standing" flag (0x4142a0, 0x413f20
 - a group keeps it on its DestroyInstallation list; a dead one is dropped once the team sees it or the flag is clear. A ProtectInstallation list drops it only when seen dead (0x41e390);
 - the commander keeps it in its attack task (0x49e4c0, 0x4a1280);
 - a bunker stays on the danger map (0x4312a0).
+
+Where the truth is used instead (0x413cb0, "any section standing"):
+
+- **A player's order** to attack a building is taken without any check (0x41a260). The pilot drops it at its next state choice, saying the target is
+  destroyed, once the building has truly fallen, seen or not (0x41a530). The map lists the order as "Attack building" until then.
+- **A plan's command** names every building listed, fallen or not (0x49f3d0); the group's list then drops them by the rule above. So a building that
+  fell unseen is still gone after. FlyTo(installation) does not look at all: it flies to where the building was (0x41cfd0).
+
+### 2.4 Going into a base (order 4)
+
+The group gives order 4 to a tank within 320 m that is neither leaving a base nor already on the way in (0x41cae0). The tank takes a door at once (the
+first free one in a standing section, else a place in the line at a random one, 0x4166a0) and its order becomes 0. From then on no order, fight or dodge
+touches it until it is inside (0x437590, 0x41abc0); a new order only brings it out again.
+
+Positions and speeds of the run are in world.md 8.9 (0x437590). To the point 78 m out from the door it steers as the path follower does, at throttle
+0.5, braking while the point is off the nose; arrival is within 16 m. It then brakes (and overshoots at speed) and turns until it faces the door within
+5 degrees and the door is open; then it is run straight in from wherever it is. The door starts closing within 5 m, and once shut the tank is parked.
 
 ## 3. Shooting
 
@@ -428,9 +448,9 @@ When DefaultGroup/FixedGroup's plan ends for good, the reservation is lifted.
 
 Entry in #TOC: Trigger, Plan, Importance (0..10), optional DefaultGroup or FixedGroup.
 
-`IsFinished(plan)` is true when **any** entry running that plan, in any team, has got to the end of it (0x49b940; the name may end in `*`). The mark is set at the end of every pass, repeating plans included, and is not cleared (0x49f3d0).
+`IsFinished(plan)` is true when **any** entry running that plan, in any team, has got to the end of it (0x49b940; the name may end in `*`). The mark is set at the end of every pass, repeating plans included, and is not cleared (0x49f3d0). Only scripted tasks are ever marked.
 
-A plan that has **no group**, trigger `Default` and exactly **one** command DestroyInstallation or DestroyGroup is turned into a normal Attack task with W = Importance (it can then hold several groups). Every other plan is a scripted task for one group.
+A plan that has **no group**, trigger `Default` and exactly **one** command DestroyInstallation or DestroyGroup is turned into a normal Attack task with W = Importance (it can then hold several groups). Every other plan is a scripted task for one group. Such a task is named "Attack ..." and not after the plan (0x4a0160, 0x49e700), and is never marked, so neither IsFinished nor IsExecuting of the plan's name is ever true of it. No shipped mission asks about one.
 
 Active only while its trigger is true. Trigger types: Disposable = true once, stays true, plan runs once. Permanent = stays true, plan repeats. Dynamic = checked each time, repeats. DynamicDisposable = checked each time, dead after it turns false, runs once. DynamicRamp = true only at the moment it turns true.
 

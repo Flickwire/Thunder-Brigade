@@ -61,8 +61,9 @@ struct Pilot {
     route: Vec<Vec2>, to: Vec2, close: f32, began: f32, ready: u64, there: bool,
     /// Which edition of the danger map the route is from.
     chart: u32,
-    /// Shots at a building that hit nothing.
-    wasted: u32,
+    /// Shots at a building that hit nothing, and the point on it that the spot
+    /// to shoot from was last judged by.
+    wasted: u32, aim: Vec3,
     /// Holding fire after hitting a friend, and weaving after hitting a mine.
     sorry: f32, weave: f32,
     /// Controls stay as they are between decisions.
@@ -176,18 +177,54 @@ impl World {
     }
     /// Whether a tank inside a base has been sent for.
     pub(super) fn leaves(&self, u: &Unit) -> bool { self.ai.groups.iter().any(|g| g.team == u.team && g.name == u.name && !matches!(g.errand, Errand::None | Errand::Land)) }
-    /// Takes in tanks that have reached the base they were to land at.
-    pub(super) fn take_in(&mut self) {
-        for i in (1..self.units.len()).rev() {
-            let u = &self.units[i];
-            let Some(Duty::Land(b)) = self.ai.pilots.get(&u.id).map(|p| p.duty) else { continue };
-            let Some(b) = self.unit(b).filter(|b| u.tank() && !u.dead && b.gap(u.pos) < 25.0) else { continue };
-            let (name, at) = (b.name.clone(), b.pos);
-            let mut u = self.units.remove(i);
-            u.mend();
-            (u.base, u.pos, u.vel) = (Some(name), at, Vec3::ZERO);
-            self.parked.push(u);
+    /// Sends a tank for a way into the base it is to land at: a free door in a
+    /// standing part, or else a place in the line at any such door.
+    fn call_door(&mut self, i: usize, base: u32) {
+        let doors: Vec<usize> = (0..self.doors.len()).filter(|&k| self.doors[k].base == base && self.doorway(k).is_some()).collect();
+        if doors.is_empty() { return; }
+        let free = doors.iter().copied().find(|&k| { let d = &self.doors[k]; d.user.is_none() && d.queue.is_empty() && d.open == 0.0 });
+        let k = free.unwrap_or_else(|| doors[(self.random() * doors.len() as f32) as usize % doors.len()]);
+        let id = self.units[i].id;
+        self.doors[k].queue.push(id);
+        self.units[i].dock = Some(Dock::Make(k));
+        // The order is spent: once inside, it has none until it's given another.
+        self.instruct(id, Duty::Wait);
+    }
+    /// The controls of a tank on its way in, which nothing else now touches: to a
+    /// point 78 metres out from the door, then round to face it. Once it does and
+    /// the door is open, it is run in.
+    fn dock(&mut self, i: usize) -> Intent {
+        let mut c = Intent::default();
+        let u = &self.units[i];
+        let Some(dock) = u.dock else { return c };
+        let k = dock.door();
+        let Some((inside, out)) = self.doorway(k) else { self.units[i].dock = None; return c };
+        match dock {
+            Dock::Make(_) => {
+                let d = flat(inside + out * 78.125 - u.pos);
+                if d.length() < 15.625 { self.units[i].dock = Some(Dock::Turn(k)); }
+                else if let Some(turn) = veer(d, flat(u.vel), u.yaw, u.top_speed(), 46.875) { (c.drive.y, c.aim_rate.x) = (0.5, turn); }
+                else { (c.drive.y, c.aim_rate.x) = (BRAKE, d.dot(flat(right(u.yaw))).signum()); }
+            }
+            Dock::Turn(_) => {
+                let off = (-flat(out).dot(flat(right(u.yaw)))).atan2(-flat(out).dot(nose(u.yaw)));
+                let d = &self.doors[k];
+                if off.abs() < 5f32.to_radians() && d.user == Some(u.id) && d.open > 0.993 { self.units[i].dock = Some(Dock::Enter(k)); }
+                else { (c.drive.y, c.aim_rate.x) = (BRAKE, (off * 0.917).clamp(-0.4, 0.4)); }
+            }
+            Dock::Enter(_) => {}
         }
+        c
+    }
+    /// Takes in a tank that a door has shut behind.
+    pub(super) fn take_in(&mut self, id: u32) {
+        let Some(i) = self.units.iter().position(|u| u.id == id) else { return };
+        let Some(b) = self.units[i].dock.and_then(|d| self.unit(self.doors[d.door()].base)) else { return };
+        let (name, at) = (b.name.clone(), b.pos);
+        let mut u = self.units.remove(i);
+        u.mend();
+        (u.base, u.pos, u.vel, u.dock) = (Some(name), at, Vec3::ZERO, None);
+        self.parked.push(u);
     }
 
     // ---- Wingmen ---------------------------------------------------------------
@@ -209,7 +246,7 @@ impl World {
     pub fn doing(&self, id: u32) -> &'static str {
         match self.orders.get(&id) {
             Some(Order::FlyTo(_)) => "Fly To", Some(Order::Sentry(_)) => "Sentry",
-            Some(Order::Attack(t)) => match self.unit(*t) { Some(t) if t.class != Class::Vehicle => "Attack building", Some(t) if !t.tank() => "Attack vehicle", _ => "Attack tank" },
+            Some(Order::Attack(t)) => match self.units.iter().chain(&self.wrecks).find(|u| u.id == *t) { Some(t) if t.class != Class::Vehicle => "Attack building", Some(t) if !t.tank() => "Attack vehicle", _ => "Attack tank" },
             None => match self.ai.pilots.get(&id).map_or(Command::FireAtWill, |p| p.wing) {
                 Command::FireAtWill => "Formation, Fire at will", Command::GroupFire => "Formation, Group fire", Command::CoverMe => "Formation, Cover leader", Command::CeaseFire => "Formation, Cease fire",
             },
@@ -395,8 +432,8 @@ impl World {
             Stance::Fly | Stance::Near | Stance::Hide => self.tell(g, way.map_or(Duty::Wait, Duty::Go)),
             Stance::Land => {
                 let Some((id, at)) = base else { self.ai.groups[g].errand = Errand::None; return self.tell(g, Duty::Wait) };
-                // Only tanks go inside.
-                let v: Vec<(u32, bool)> = self.out(g).map(|u| (u.id, u.tank() && flat(u.pos).distance(flat(at)) < 320.0)).collect();
+                // Only tanks go inside, and whoever is on the way in is left to it.
+                let v: Vec<(u32, bool)> = self.out(g).filter(|u| u.dock.is_none()).map(|u| (u.id, u.tank() && u.leaving <= 0.0 && flat(u.pos).distance(flat(at)) < 320.0)).collect();
                 for (u, inside) in v { self.instruct(u, if inside { Duty::Land(id) } else { Duty::Go(flat(at)) }); }
             }
         }
@@ -499,7 +536,7 @@ impl World {
             let steps = self.mission.plans.get(&o.plan).cloned().unwrap_or_default();
             // A bare order to destroy something is open to any number of groups.
             let job = match (&o.group, o.trigger.as_str(), &steps[..]) {
-                (None, "Default", [c]) => match self.errand(c) { Some(Errand::Raze(v)) => Some(Job::Raid(v)), Some(Errand::Hunt(o)) => Some(Job::Attack(o)), _ => None },
+                (None, "Default", [c]) => match self.errand(team, c) { Some(Errand::Raze(v)) => Some(Job::Raid(v)), Some(Errand::Hunt(o)) => Some(Job::Attack(o)), _ => None },
                 _ => None,
             };
             let mut t = self.task(job.unwrap_or(Job::Plan { step: 0, since: 0.0, waiting: false, lit: false }), self.mission.orders[e].importance as f32);
@@ -559,7 +596,6 @@ impl World {
                     *lit |= t.live;
                 }
             }
-            if t.over && let (Some(p), Job::Attack(_) | Job::Raid(_)) = (plan, &t.job) { self.finished.insert(p.plan); }
         }
         for (o, at) in lost {
             let mut t = self.task(Job::Search(o), toc.recon as f32);
@@ -801,21 +837,30 @@ impl World {
                 "Wait" => { (*waiting, *since) = (true, self.time); self.send(g, Errand::None); self.direct(g, false); }
                 "FightBack" => { let tank = self.all().any(|u| u.tank() && self.ai.groups[g].members.contains(&u.id)); self.ai.groups[g].fights = tank && c.args.first().is_none_or(|a| a != "0"); }
                 // Whatever isn't there is passed over.
-                _ => if let Some(e) = self.errand(c) { self.send(g, e); },
+                _ => if let Some(e) = self.errand(entry.team, c) { self.send(g, e); },
             }
         }
     }
-    /// A plan's command, if what it is about exists.
-    fn errand(&self, c: &Condition) -> Option<Errand> {
+    /// A plan's command, if what it is about exists, or as far as its side knows
+    /// still stands.
+    fn errand(&self, team: u8, c: &Condition) -> Option<Errand> {
         let a = c.args.first().map(String::as_str);
         let names = |n: &str| c.args.iter().any(|a| matches(a, n));
-        let buildings = || { let v: Vec<u32> = self.units.iter().filter(|u| u.class != Class::Vehicle && names(&u.name)).map(|u| u.id).collect(); (!v.is_empty()).then_some(v) };
+        let buildings = || {
+            let mut v: Vec<u32> = self.units.iter().chain(&self.wrecks).filter(|u| u.class != Class::Vehicle && names(&u.name) && self.held(team, u.id).is_some()).map(|u| u.id).collect();
+            v.sort_unstable();
+            (!v.is_empty()).then_some(v)
+        };
         let group = || (0..self.ai.groups.len()).find(|&g| names(&self.ai.groups[g].name) && self.lives(g));
         let on = |plan: &str| self.ai.tasks.iter().flatten().filter(|t| t.entry.is_some_and(|e| self.mission.orders[e].plan == plan)).find_map(|t| (0..self.ai.groups.len()).find(|&g| self.ai.groups[g].task == t.id && self.lives(g)));
         match c.call.as_str() {
             "Land" => Some(Errand::Land),
             "FlyAlong" => self.mission.paths.get(a?).filter(|p| !p.is_empty()).map(|p| Errand::Fly(p.iter().map(|p| to_engine(*p)).collect())),
-            "FlyTo" => { let u = self.units.iter().find(|u| Some(u.name.as_str()) == a && u.class != Class::Vehicle); Some(Errand::Fly(vec![flat(self.place(a?)?) + Vec2::X * u.map_or(0.0, |u| u.radius)])) }
+            // A building is flown to whether or not it still stands.
+            "FlyTo" => {
+                let b = self.units.iter().chain(&self.wrecks).chain(&self.ruins).find(|u| Some(u.name.as_str()) == a && u.class != Class::Vehicle);
+                Some(Errand::Fly(vec![match b { Some(b) => flat(b.pos) + Vec2::X * b.radius, None => flat(self.place(a?)?) }]))
+            }
             "DestroyInstallation" => buildings().map(Errand::Raze),
             "ProtectInstallation" => buildings().map(Errand::Keep),
             "DestroyGroup" => group().map(Errand::Hunt),
@@ -964,6 +1009,12 @@ impl World {
         let u = &self.units[i];
         let (id, t, slot) = (u.id, self.tick / TICK + u.id as u64, u.slot);
         if self.rules.enemies_still && u.team != self.units[0].team { return (Intent::default(), None, slot); }
+        if u.dock.is_none() && u.tank() && u.leaving <= 0.0 && let Some(Duty::Land(b)) = self.ai.pilots.get(&id).map(|p| p.duty) { self.call_door(i, b); }
+        // Going in, it does nothing else, whatever it's told meanwhile.
+        if self.units[i].dock.is_some() {
+            self.units[i].active = false;
+            return (self.dock(i), None, slot);
+        }
         let mut p = self.ai.pilots.remove(&id).unwrap_or_default();
         let out = if self.tick % TICK == 1 && t.is_multiple_of(4) { self.decide(i, &mut p, t) }
             // The trigger is let go, all else stays as it was.
@@ -1109,22 +1160,19 @@ impl World {
                 c = self.steer(me, p, t);
                 if p.there { p.duty = Duty::Wait; p.fresh = true; arrived = true; }
             },
-            (State::Stay | State::There | State::Approach | State::Land, _) => {
+            (State::Stay | State::There | State::Approach, _) => {
                 let (to, close, every) = match (p.state, p.duty) {
                     (State::Stay, _) => {
                         let k = self.ai.groups[p.group].members.iter().position(|m| *m == id).unwrap_or(0);
                         (self.objective(p.group).map(|o| flat(o.0) + Vec2::X * (109.0 + 31.0 * k as f32)), 96.0, 64)
                     }
                     (_, Duty::There(at) | Duty::Sentry(at)) => (Some(at), 96.0, 64),
-                    (_, Duty::Land(b)) => (self.unit(b).map(|b| flat(b.pos)), 5.0, 64),
                     _ => (foe.map(|f| flat(f.pos)), 96.0, 128),
                 };
                 if let Some(to) = to {
                     let away = !p.there || to.distance(flat(me.pos)) > close;
                     if start || lost(p) || (t.is_multiple_of(every) && away) { self.go(me, p, to, close); }
                     c = self.steer(me, p, t);
-                    // At a post the controls are let go and it coasts; a base is stopped at.
-                    if p.route.is_empty() && p.state == State::Land { c.drive.y = BRAKE; }
                 }
             }
             (State::Raze, Some(b)) => (c, slot) = self.besiege(me, b, p, t, start),
@@ -1223,7 +1271,10 @@ impl World {
         let good = at.distance(me.centre()) <= reach && self.open(at, me.centre());
         // A missile that has been called for needs watching until it lands.
         let called = laser && self.strikes.iter().any(|s| s.owner == me.id);
-        if !called && (start || (p.route.is_empty() && (p.wasted >= 3 || !p.there || t.is_multiple_of(32)))) {
+        // When the part it aimed at has fallen it judges its spot again at once.
+        let fell = p.aim != at;
+        if (fell && p.route.is_empty()) || (!called && (start || (p.route.is_empty() && (p.wasted >= 3 || !p.there || t.is_multiple_of(32))))) {
+            p.aim = at;
             if good && p.wasted < 3 { p.route.clear(); p.there = true; }
             else { let to = self.stand(me, b, at, reach, laser).unwrap_or(flat(b.pos)); self.go(me, p, to, 96.0); p.wasted = 0; }
         }
@@ -1311,6 +1362,7 @@ mod tests {
     #[test]
     fn plans_are_followed_step_by_step() {
         let mut w = world(&side(0, "Trigger=Default\nPlan=Go\nImportance=10\nFixedGroup=T\n", "#Installation Ship\nCoords=0,120000\nType=USpaceship\n#VehicleGroup T\nCoords=30000,0\nTankType=UTB\nNumber=2\n#Plan Go\nDestroyGroup(Nobody)\nFlyAlong(P)\nWait(10)\nLand()\n#Path P\n30000,-90000\n30000,30000\n30000,60000\n#Trigger Done\nIsFinished(Go)\nIsIntact(T,2)\n#Action\nTrigger=Done\nAction=Win\n"));
+        w.shape(|k, _| Shape { doors: if k == "USpaceship" { vec![(0, 0, Vec3::ZERO, vec3(0.0, 0.0, -20.0))] } else { vec![] }, ..Default::default() });
         w.step(&Intent::default());
         let g = group(&w, "T");
         // What isn't there is skipped, and the path is joined where it's nearest.
@@ -1335,6 +1387,67 @@ mod tests {
         w.shape(|k, _| Shape { doors: if k == "UDepot" { vec![(1, 0, Vec3::ZERO, vec3(0.0, 0.0, -20.0))] } else { vec![] }, ..Default::default() });
         run(&mut w, 25.0);
         assert!(w.units.iter().filter(|u| u.name == "A").count() == 2 && w.parked.len() == 1 && w.parked[0].name == "B");
+    }
+    #[test]
+    fn tanks_go_into_a_base_by_its_door() {
+        let toc = "Trigger=Default\nPlan=P\nImportance=10\nFixedGroup=T\n";
+        let mut w = world(&side(0, toc, "#Installation D\nCoords=0,60000\nType=UDepot\n#VehicleGroup T\nCoords=10000,70000\nTankType=UTB\nNumber=2\n#Plan P\nLand()\n"));
+        // The door faces away from where they come.
+        w.shape(|k, _| Shape { doors: if k == "UDepot" { vec![(0, 0, Vec3::ZERO, vec3(0.0, 0.0, -20.0))] } else { vec![] }, ..Default::default() });
+        let (mut order, mut last, mut seen) = (vec![], None, false);
+        for _ in 0..(120.0 / DT) as usize {
+            w.step(&Intent::default());
+            let Some((inside, out)) = w.doorway(0) else { panic!() };
+            for u in w.units.iter().filter(|u| u.name == "T") {
+                // Only the door's own tank runs in, once it is open and the tank faces it.
+                if let Some(Dock::Enter(_)) = u.dock {
+                    assert!(w.doors[0].user == Some(u.id));
+                    if last != Some(u.id) { assert!(w.doors[0].open > 0.99 && nose(u.yaw).dot(-flat(out)) > 0.99); last = Some(u.id); }
+                    seen |= u.pos.distance(inside) < 6.0 && w.doors[0].closing;
+                }
+            }
+            if order.last() != Some(&w.parked.len()) { order.push(w.parked.len()); }
+        }
+        // One at a time, and the door shuts behind each.
+        assert!(seen && order == [0, 1, 2] && w.units.iter().all(|u| u.name != "T"), "{order:?}");
+        assert!(w.doors[0].open == 0.0 && w.doors[0].queue.is_empty() && w.parked.iter().all(|u| u.dock.is_none()));
+    }
+    #[test]
+    fn a_fallen_part_is_left_for_the_next_at_once() {
+        let mut w = world(&(side(1, "", "#Installation D\nCoords=0,30000\nType=UDepot\n") + "#VehicleGroup Q\nCoords=60000,0\nTankType=UTB\nNumber=1\n"));
+        // The second part is on the far side, hidden from here.
+        let hubs = vec![vec3(0.0, 8.0, 0.0), vec3(0.0, -50.0, 0.0)];
+        w.shape(|k, _| if k == "UDepot" { Shape { boxes: hubs.iter().enumerate().map(|(i, h)| Solid { section: i, low: *h - 5.0, high: *h + 5.0 }).collect(), hubs: hubs.clone(), radius: 34.0, ..Default::default() } } else { Default::default() });
+        let (k, b) = (first(&w, "Q"), first(&w, "D"));
+        w.units[k].pos = w.units[b].pos + vec3(100.0, 4.0, 0.0);
+        let mut p = Pilot::default();
+        let judge = |w: &World, p: &mut Pilot, t: u64, start: bool| { w.besiege(&w.units[k], &w.units[b], p, t, start); };
+        judge(&w, &mut p, 1, true);
+        assert!(p.route.is_empty() && p.there);
+        judge(&w, &mut p, 5, false);
+        assert!(p.route.is_empty());
+        w.units[b].sections[0].down = true;
+        judge(&w, &mut p, 9, false);
+        assert!(!p.route.is_empty() && p.aim == w.units[b].bullseye().unwrap());
+    }
+    #[test]
+    fn plans_count_unseen_ruins_and_converted_ones_are_never_finished() {
+        let entry = "Trigger=Default\nPlan=Raze\nImportance=10\n";
+        let mut w = world(&(side(0, entry, "#Installation H\nCoords=0,-90000\nType=UDepot\n") + &side(1, "", "#Installation G\nCoords=0,900000\nType=MDepot\nSeen=1\n#Plan Raze\nDestroyInstallation(G)\n")));
+        w.step(&Intent::default());
+        let k = first(&w, "G");
+        let raze = Condition { call: "DestroyInstallation".into(), args: vec!["G".into()] };
+        let id = w.units[k].id;
+        let mut ruin = w.units.remove(k);
+        ruin.dead = true;
+        w.wrecks.push(ruin);
+        // Its side knew of it and hasn't seen it fall; the other never knew.
+        w.ai.stands[2].remove(&id);
+        assert!(w.errand(0, &raze) == Some(Errand::Raze(vec![id])) && w.errand(2, &raze).is_none());
+        w.ai.stands[0].remove(&id);
+        assert!(w.errand(0, &raze).is_none());
+        run(&mut w, 20.0);
+        assert!(w.ai.tasks[0].iter().all(|t| !matches!(t.job, Job::Raid(_))) && !w.finished.contains("Raze"));
     }
     #[test]
     fn a_waiting_group_does_not_fight_back() {
