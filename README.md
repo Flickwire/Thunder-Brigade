@@ -25,9 +25,10 @@ voices, and adds widescreen, sharp interface art up to 4K, and modern controller
 | Already installed somewhere | The game's folder |
 
 The CD's music is in audio tracks, which a plain `.iso` leaves out, so use a raw
-image of the whole disc if you want it. Its films use an old format (Indeo), so they
-are converted as you import, if you have [FFmpeg](https://ffmpeg.org) installed.
-Without it you get everything but the films; install it and import again to add them.
+image of the whole disc if you want it. If yours has a file for each track, import
+the `.cue`. Its films use an old format (Indeo), so they are converted as you import,
+if you have [FFmpeg](https://ffmpeg.org) installed. Without it you get everything but
+the films; install it and import again to add them.
 
 **2. Get this engine.** Download it from [Releases](../../releases), or [build it](#build).
 
