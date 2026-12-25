@@ -41,8 +41,11 @@ impl Career {
     }
     pub fn save(&self) -> Result<(), String> { self.save_to(&Self::file()) }
     fn save_to(&self, file: &Path) -> Result<(), String> {
-        // A damaged record is left as it is, for the player to mend.
-        if let Err(e) = Self::load_from(file) { eprintln!("{e}"); return Err("File read error".into()); }
+        // A damaged record is put aside, in case the player can mend it.
+        if Self::load_from(file).is_err() {
+            let aside = (1..).map(|n| file.with_extension(format!("damaged{n}"))).find(|p| !p.exists()).unwrap();
+            fs::rename(file, &aside).map_err(|e| { eprintln!("{}: {e}", file.display()); "File write error".to_string() })?;
+        }
         replace(file, &serde_json::to_vec_pretty(self).unwrap()).map_err(|e| { eprintln!("{}: {e}", file.display()); "File write error".into() })
     }
     pub fn standing(&self) -> Standing { Standing { rating: self.ratings.iter().fold(0.0, |a, b| a + b) / self.ratings.len().max(1) as f32, rank: self.rank_name().into() } }
@@ -555,8 +558,8 @@ mod tests {
         let (file, c) = (dir.join("campaign.json"), Career::new("Ann"));
         fs::write(&file, "half a rec").unwrap();
         assert!(Career::load_from(&file).is_err());
-        assert_eq!(c.save_to(&file).unwrap_err(), "File read error");
-        assert_eq!(fs::read(&file).unwrap(), b"half a rec");
+        c.save_to(&file).unwrap();
+        assert_eq!(fs::read(dir.join("campaign.damaged1")).unwrap(), b"half a rec");
         // A file where the folder should be can't be written to.
         assert!(c.save_to(&file.join("campaign.json")).is_err());
         fs::remove_file(&file).unwrap();
