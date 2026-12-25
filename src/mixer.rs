@@ -1,20 +1,22 @@
 //! Mixes effects, speech and music in software, so it can also be recorded.
 use glam::Vec3;
-use thunder_brigade::{assets::{audio::{self, Sound}, cach::Archive}, sim::right};
+use thunder_brigade::{assets::{audio::{self, Sound}, cach::Archive}, sim::{forward, right}};
 use crate::options::Options;
 use lewton::inside_ogg::OggStreamReader;
 use std::{collections::HashMap, io::Cursor, sync::{Arc, Mutex}};
 
 pub const RATE: u32 = 48000;
-const VOICES: usize = 40;
+/// As many as the original plays at once.
+const VOICES: usize = 10;
 
 struct Voice { sound: Arc<Sound>, at: f64, speed: f64, gain: [f32; 2] }
+fn ratio(db: f32) -> f32 { 10f32.powf(db / 20.0) }
 /// `ogg` is absent for music from the CD, which is all in `buf` already.
 struct Music { ogg: Option<OggStreamReader<Cursor<Vec<u8>>>>, data: Vec<u8>, buf: Sound, at: f64 }
 
 /// `levels` are for effects, music and speech, from 0 to 1.
-pub struct Mixer { voices: Vec<Voice>, speech: Option<Voice>, engine: Option<Voice>, music: Option<Music>, pub paused: bool, levels: [f32; 3] }
-impl Default for Mixer { fn default() -> Self { Mixer { voices: vec![], speech: None, engine: None, music: None, paused: false, levels: [1.0; 3] } } }
+pub struct Mixer { voices: Vec<Voice>, speech: Option<Voice>, engine: Option<Voice>, hums: Vec<(u64, Voice)>, music: Option<Music>, film: Option<Voice>, pub paused: bool, levels: [f32; 3] }
+impl Default for Mixer { fn default() -> Self { Mixer { voices: vec![], speech: None, engine: None, hums: vec![], music: None, film: None, paused: false, levels: [1.0; 3] } } }
 
 impl Voice {
     fn new(sound: Arc<Sound>, gain: [f32; 2]) -> Self { Voice { speed: sound.rate as f64 / RATE as f64, sound, at: 0.0, gain } }
@@ -75,12 +77,14 @@ impl Mixer {
         out.fill(0.0);
         // Music steps back while someone is talking.
         let [effects, music, speech] = self.levels;
+        if self.film.as_mut().is_some_and(|v| !v.add(out, 0.6 * effects, false)) { self.film = None; }
         let level = music * if self.speech.is_some() { 0.22 } else { 0.42 };
         if self.music.as_mut().is_some_and(|m| !m.add(out, level)) { self.music = None; }
         if self.paused { return; }
         self.voices.retain_mut(|v| v.add(out, 0.6 * effects, false));
         if self.speech.as_mut().is_some_and(|v| !v.add(out, speech, false)) { self.speech = None; }
-        if let Some(e) = &mut self.engine { e.add(out, 0.16 * effects, true); }
+        if let Some(e) = &mut self.engine { e.add(out, 0.6 * effects, true); }
+        for h in &mut self.hums { h.1.add(out, 0.6 * effects, true); }
         for s in out { *s = s.clamp(-1.0, 1.0); }
     }
 }
@@ -94,18 +98,41 @@ impl Audio {
         Audio { mixer: Arc::default(), sounds }
     }
     fn with(&self, f: impl FnOnce(&mut Mixer)) { if let Ok(mut m) = self.mixer.lock() { f(&mut m) } }
-    pub fn play(&self, name: &str, gain: f32) { self.start(name, [gain; 2]); }
-    fn start(&self, name: &str, gain: [f32; 2]) {
-        let Some(s) = self.sounds.get(name) else { return };
-        self.with(|m| { if m.voices.len() >= VOICES { m.voices.remove(0); } m.voices.push(Voice::new(s.clone(), gain)); });
+    /// A sound without a place, such as the player's own guns.
+    pub fn play(&self, name: &str, gain: f32) { if let Some(s) = self.sounds.get(name) { self.start(s, [gain * ratio(s.level); 2]); } }
+    fn start(&self, s: &Arc<Sound>, gain: [f32; 2]) {
+        self.with(|m| {
+            m.voices.push(Voice::new(s.clone(), gain));
+            // The loudest ones are kept.
+            if m.voices.len() > VOICES && let Some(i) = (0..m.voices.len()).min_by(|&a, &b| { let g = |i: usize| m.voices[i].gain[0] + m.voices[i].gain[1]; g(a).total_cmp(&g(b)) }) { m.voices.remove(i); }
+        });
     }
-    pub fn play_at(&self, name: &str, at: Vec3, ear: Vec3, yaw: f32) {
+    /// How loud a sound is on each side, by the original's rules.
+    fn placed(s: &Sound, at: Vec3, ear: Vec3, yaw: f32, db: f32) -> [f32; 2] {
+        let to = at - ear;
+        let mut level = s.level + db - 3.0 - 20.0 * (to.length() / s.range).max(1.0).log10();
+        let flat = Vec3::new(to.x, 0.0, to.z).normalize_or(forward(yaw, 0.0));
+        let from_right = flat.dot(right(yaw)).clamp(-1.0, 1.0).acos().to_degrees();
+        // Quieter from behind.
+        if flat.dot(forward(yaw, 0.0)) < 0.0 { level -= 6.0 * (1.0 - (from_right - 90.0).abs() / 90.0); }
+        let balance = 20.0 * (1.0 / (0.125 + 0.75 * from_right / 180.0) - 1.0).log10();
+        [ratio(level - balance.max(0.0)), ratio(level + balance.min(0.0))]
+    }
+    pub fn play_at(&self, name: &str, at: Vec3, ear: Vec3, yaw: f32, db: f32) {
         let Some(s) = self.sounds.get(name) else { return };
-        let (d, full) = (at.distance(ear), (s.range / 64.0).clamp(40.0, 400.0));
-        let gain = full / d.max(full);
-        if gain < 0.04 { return; }
-        let pan = (at - ear).normalize_or_zero().dot(right(yaw)) * 0.7 * (d / 30.0).min(1.0);
-        self.start(name, [gain * (1.0 - pan).min(1.0), gain * (1.0 + pan).min(1.0)]);
+        let gain = Self::placed(s, at, ear, yaw, db);
+        if gain[0].max(gain[1]) > 0.002 { self.start(s, gain); }
+    }
+    /// Sounds that go on for as long as they are asked for, each with its own key.
+    pub fn hums(&self, list: &[(u64, &str, Vec3, f32)], ear: Vec3, yaw: f32) {
+        self.with(|m| {
+            m.hums.retain(|h| list.iter().any(|l| l.0 == h.0));
+            for (key, name, at, db) in list {
+                let Some(s) = self.sounds.get(*name) else { continue };
+                let gain = Self::placed(s, *at, ear, yaw, *db);
+                match m.hums.iter_mut().find(|h| h.0 == *key) { Some(h) => h.1.gain = gain, None => m.hums.push((*key, Voice::new(s.clone(), gain))) }
+            }
+        });
     }
     /// Speaks, instead of whatever was being said; `None` only stops that.
     pub fn say(&self, wav: Option<Vec<u8>>) { let v = wav.and_then(|w| audio::wav(&w).ok()).map(|s| Voice::new(Arc::new(s), [1.0; 2])); self.with(|m| m.speech = v); }
@@ -113,14 +140,28 @@ impl Audio {
     /// Volumes as the player set them. Half way sounds half as loud.
     pub fn levels(&self, o: &Options) { let v = [o.effects, o.music, o.voice].map(|v| (v as f32 / 100.0).powi(2)); self.with(|m| m.levels = v); }
     pub fn music(&self, ogg: Option<Vec<u8>>) { let t = ogg.and_then(Music::new); self.with(|m| m.music = t); }
-    /// `effort` 0 to 1 sets the pitch; `None` stops the engine.
-    pub fn engine(&self, effort: Option<f32>) {
-        let Some(s) = self.sounds.get("Engine01") else { return };
-        self.with(|m| match effort {
-            None => m.engine = None,
-            Some(e) => { let base = s.rate as f64 / RATE as f64; m.engine.get_or_insert_with(|| Voice::new(s.clone(), [1.0; 2])).speed = base * (0.8 + 0.6 * e as f64); }
+    /// The player's own engine, by the kind of tank and how hard it works, from 0
+    /// to 1. `None` stops it.
+    pub fn engine(&self, on: Option<(&str, f32)>) {
+        let Some((kind, effort)) = on else { self.with(|m| m.engine = None); return };
+        let (name, level) = match kind {
+            "TTS" | "MTS" | "UTS1" | "UTS1+" => ("Engine03", -20.0),
+            "TTS+" | "MTB" | "UTS2" => ("Engine05", -15.0),
+            "TTB1" | "TTB2" | "MTH1" | "UTB" => ("Engine06", -7.0),
+            "TTD" | "MTD" | "UTH" | "UTD" => ("Engine02", 0.0),
+            _ => ("Engine01", -10.0),
+        };
+        let Some(s) = self.sounds.get(name) else { return };
+        self.with(|m| {
+            let e = m.engine.get_or_insert_with(|| Voice::new(s.clone(), [1.0; 2]));
+            e.speed = s.rate as f64 / RATE as f64 * (0.8 + 0.4 * effort as f64);
+            e.gain = [ratio(level + s.level) * (0.4 + 0.6 * effort); 2];
         });
     }
+    /// Silences everything else, and plays a film's sound if it has any.
+    pub fn film(&self, s: Option<Sound>) { self.with(|m| *m = Mixer { film: s.map(|s| Voice::new(Arc::new(s), [1.0; 2])), levels: m.levels, ..Default::default() }); }
+    /// How far into the film's sound we are, in seconds; 0 once it's over.
+    pub fn film_time(&self) -> f32 { self.mixer.lock().ok().and_then(|m| m.film.as_ref().map(|v| (v.at / v.sound.rate as f64) as f32)).unwrap_or(0.0) }
     pub fn pause(&self, on: bool) { self.with(|m| m.paused = on); }
 }
 
@@ -147,5 +188,18 @@ mod tests {
         let mut m = Mixer { voices: vec![Voice::new(s, [1.0; 2])], levels: [0.25, 1.0, 1.0], ..Default::default() };
         m.mix(&mut out);
         assert!((out[0] - 0.075).abs() < 1e-5);
+    }
+    #[test]
+    fn films_play_alone_and_tell_the_time() {
+        let sound = || Sound { rate: RATE / 2, channels: 1, samples: vec![16384; 101], ..Default::default() };
+        let a = Audio { mixer: Arc::default(), sounds: HashMap::new() };
+        a.with(|m| { m.speech = Some(Voice::new(Arc::new(sound()), [1.0; 2])); m.paused = true; });
+        a.film(Some(sound()));
+        let mut out = [0.0; 200];
+        a.with(|m| m.mix(&mut out));
+        assert!(out.iter().all(|v| (v - 0.3).abs() < 1e-5));
+        assert!((a.film_time() - 100.0 / RATE as f32).abs() < 1e-6);
+        for _ in 0..2 { a.with(|m| m.mix(&mut out)); }
+        assert!(out.iter().all(|v| *v == 0.0) && a.film_time() == 0.0);
     }
 }

@@ -1,11 +1,11 @@
 //! The main menu, briefings, debriefings and information pages, and the pilot's
 //! record, drawn with the original's art in the original's places.
-use crate::{Shell, holo::{Desk, Go, Holo}, hud::Pen, mixer::Audio, nav::{Hands, Nav}, options::{Options, replace}, pages::{Inserts, inside, lay}, render::{Batch, Camera, Layers, Renderer, Scene, perspective}, report, saves::{Ratings, Resume, Shelf}};
+use crate::{Shell, holo::{Desk, Go, Holo}, hud::Pen, map, mixer::Audio, nav::{Hands, Nav}, options::{Options, replace}, pages::{Inserts, inside, lay}, render::{Batch, Camera, Layers, Renderer, Scene, perspective}, report, saves::{Ratings, Resume, Shelf}};
 use glam::{Mat4, Vec2, Vec3, Vec4, vec2, vec3, vec4};
 use sdl3::{event::{Event as Sdl, WindowEvent}, keyboard::Keycode};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf, time::{Duration, Instant}};
-use thunder_brigade::{assets::{cach::Archive, page::{BACK, Book, VOICE, What}, scenario::{Bonus, Page, Scenario}, source::Source, ui::Atlas}, input::read_pad, shape::{AXES, Stock, placed, sections}, sim::{Score, Standing}};
+use thunder_brigade::{assets::{cach::Archive, page::{BACK, Book, VOICE, What}, scenario::{Bonus, Page, Scenario}, source::Source, ui::Atlas}, shape::{AXES, Stock, placed, sections}, sim::{Score, Standing}};
 
 const RANKS: [&str; 8] = ["Recruit", "Private", "Corporal", "Sergeant", "Lieutenant", "Captain", "Major", "Colonel"];
 const SHORT: [&str; 8] = ["Rct.", "Pvt.", "Cpl.", "Sgt.", "Lt.", "Cpt.", "Maj.", "Col."];
@@ -71,12 +71,14 @@ impl Career {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind { Single, Campaign(usize) }
-/// `resume` is a saved battle to go on with.
-pub enum Choice { Play { mission: String, kind: Kind, difficulty: usize, resume: Option<Resume> }, Quit }
+/// `resume` is a saved battle to go on with. The campaign has `Ended` once its
+/// last debriefing has been read.
+pub enum Choice { Play { mission: String, kind: Kind, difficulty: usize, resume: Option<Resume> }, Ended, Quit }
 
 /// What to open the menus on. A scenario may come with a result for the list of
 /// the best ones.
-pub enum Start { Main, List(bool, Option<(f32, f32)>), Debrief { art: String, pages: Vec<Page>, awards: Vec<Bonus> } }
+pub enum Start { Main, List(bool, Option<(f32, f32)>), Debrief { art: String, pages: Vec<Page>, awards: Vec<Bonus>, /// After the campaign's final mission.
+    last: bool } }
 
 /// The game's pages, and what the player has open of them.
 struct Reader {
@@ -84,10 +86,12 @@ struct Reader {
     brief: Option<Brief>,
     /// Information pages opened on top, by number.
     open: Vec<usize>, hot: Option<usize>,
+    /// What goes over the map, once the page is laid out.
+    edge: Option<Batch>,
     /// Recordings still to be played, and when to go on.
     queue: Vec<String>, wait: Instant, told: Option<(usize, usize)>,
 }
-struct Brief { art: String, pages: Vec<Page>, page: usize, next: Option<(String, Kind)>, awards: Vec<Bonus> }
+struct Brief { art: String, pages: Vec<Page>, page: usize, next: Option<(String, Kind)>, awards: Vec<Bonus>, map: Option<map::Brief> }
 
 enum At { Main { pick: usize, dot: Vec2, leave: Option<Instant> }, Holo(Box<Holo>), Read(Box<Reader>) }
 
@@ -106,6 +110,13 @@ pub fn briefing(src: &Source, mission: &str) -> Result<(Scenario, Vec<Page>), St
 
 pub fn campaign(src: &Source) -> Vec<String> { src.read("campaign.ini").map(|d| String::from_utf8_lossy(&d).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).map(|l| format!("campaign scenarios/{}", l.to_ascii_lowercase())).collect()).unwrap_or_default() }
 
+/// Opens the briefing of a mission in the campaign.
+fn brief(src: &Source, missions: &[String], i: usize) -> Result<At, String> {
+    let (s, pages) = briefing(src, &missions[i])?;
+    let map = src.read(&format!("planets/{}.lcs", s.terrain)).ok().and_then(|p| map::Brief::new(&s, &pages, p));
+    Ok(At::Read(Box::new(Reader::new(Some(Brief { art: s.backdrop, pages, page: 0, next: Some((missions[i].clone(), Kind::Campaign(i))), awards: vec![], map })))))
+}
+
 const INSTANT: &str = "single player scenarios/instant action";
 
 #[allow(clippy::too_many_arguments)]
@@ -117,12 +128,13 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
     let singles: Vec<String> = crate::missions(src).into_iter().filter(|m| m.starts_with("single player")).collect();
     if !singles.contains(&options.scenario) && let Some(m) = singles.first() { options.scenario = m.clone(); }
     let mut desk = Desk { src, career, options, missions: &missions, singles: &singles, shelf: &shelf, ratings: &mut ratings };
+    let last = matches!(start, Start::Debrief { last: true, .. });
     let home = |pick: usize| At::Main { pick, dot: ROWS[pick], leave: None };
     let mut at = match start {
         Start::Main => home(0),
         Start::List(true, _) => At::Holo(Box::new(Holo::campaign(&desk))),
         Start::List(_, best) => At::Holo(Box::new(Holo::scenario(&desk, best))),
-        Start::Debrief { art, pages, awards } => At::Read(Box::new(Reader::new(Some(Brief { art, pages, page: 0, next: None, awards })))),
+        Start::Debrief { art, pages, awards, .. } => At::Read(Box::new(Reader::new(Some(Brief { art, pages, page: 0, next: None, awards, map: None })))),
     };
     sound.engine(None);
     sound.pause(false);
@@ -130,9 +142,10 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
     let mut tune = 0;
     sh.sdl.mouse().set_relative_mouse_mode(&sh.window, false);
     let typing = sh.video.text_input();
-    let mut hands = Hands::new(sh.pad.as_ref().map(read_pad));
+    let mut hands = Hands::new(sh.read_pad());
     let (mut loaded, mut atlas, mut models) = ((vec![], 0), None::<Atlas>, std::collections::HashMap::<String, (f32, f32)>::new());
-    let (mut frame, mut last, begun) = (0, Instant::now(), Instant::now());
+    let mut chart = map::Chart::new(&r)?;
+    let (mut frame, mut clock, begun) = (0, Instant::now(), Instant::now());
     loop {
         // One screen's art at a time keeps the picture memory small.
         let art = at.pictures(&book, wrapper);
@@ -158,9 +171,9 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
                 _ => {}
             }
         }
-        if let Some(p) = &sh.pad { hands.pad(&mut nav, read_pad(p)); }
-        let dt = last.elapsed().as_secs_f32().min(0.1);
-        last = Instant::now();
+        if let Some(p) = sh.read_pad() { hands.pad(&mut nav, p); }
+        let dt = clock.elapsed().as_secs_f32().min(0.1);
+        clock = Instant::now();
 
         // The original's whole screen is in sight, in the middle of wider ones.
         let fit = (size.0 as f32 / 640.0).min(size.1 as f32 / 480.0);
@@ -168,7 +181,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
         let click = |t: &str| sound.play(t, 0.6);
         let mut go: Option<At> = None;
         let mut play: Option<(String, Kind, Option<Resume>)> = None;
-        let (mut model, mut asks) = (None, false);
+        let (mut model, mut asks, mut over) = (None, false, None);
         match &mut at {
             At::Main { pick, dot, leave } => {
                 // This picture has nothing at its edges, so it can fill the screen.
@@ -211,13 +224,14 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
                     None => {}
                     Some(Go::Main) => go = Some(home(if h.campaign { 2 } else { 3 })),
                     Some(Go::Decorations) => go = Some(At::Read(Box::new(Reader { open: book.find("Decorations").into_iter().collect(), ..Reader::new(None) }))),
-                    Some(Go::Brief(i)) => { let (s, pages) = briefing(src, &missions[i])?; go = Some(At::Read(Box::new(Reader::new(Some(Brief { art: s.backdrop, pages, page: 0, next: Some((missions[i].clone(), Kind::Campaign(i))), awards: vec![] }))))); }
+                    Some(Go::Brief(i)) => go = Some(brief(src, &missions, i)?),
                     Some(Go::Play(m)) => play = Some((m, Kind::Single, None)),
                     Some(Go::Battle(c, r)) => play = Some((r.battle.mission.clone(), c.map_or(Kind::Single, Kind::Campaign), Some(r))),
                 }
             }
             At::Read(p) => {
                 let next = p.run(&mut d, &book, &nav, &hands, desk.career, desk.options, size, &click);
+                over = p.over(&mut d);
                 p.speak(src, &book, sound, desk.options.read_aloud);
                 model = p.model(&book);
                 match next {
@@ -228,10 +242,9 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
                         match p.brief.as_mut().and_then(|b| b.next.take()) {
                             Some((m, k)) => play = Some((m, k, None)),
                             // A debriefing leads to the next mission.
-                            None => match missions.get(desk.career.done) {
-                                Some(m) if p.brief.is_some() => { let (s, pages) = briefing(src, m)?; go = Some(At::Read(Box::new(Reader::new(Some(Brief { art: s.backdrop, pages, page: 0, next: Some((m.clone(), Kind::Campaign(desk.career.done))), awards: vec![] }))))); }
-                                _ => go = Some(At::Holo(Box::new(Holo::campaign(&desk)))),
-                            },
+                            None if last => return Ok(Choice::Ended),
+                            None if p.brief.is_some() && desk.career.done < missions.len() => go = Some(brief(src, &missions, desk.career.done)?),
+                            None => go = Some(At::Holo(Box::new(Holo::campaign(&desk)))),
                         }
                     }
                 }
@@ -267,9 +280,15 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
             }
         }
         let front = if behind.is_some() { &none } else { &d.b };
-        r.draw(size, &cam, &Scene { fog: Vec3::ZERO, fade: (1e6, 2e6), light: 0.4, time: 0.0 }, None, &items, &Layers { shadows: behind.as_ref().unwrap_or(&none), fx: &none, glass: &none, hud: front })?;
+        let laid = (d.s, d.dx, d.dy);
+        r.draw(size, &cam, &Scene { fog: Vec3::ZERO, fade: (1e6, 2e6), light: 0.4, time: 0.0, beam: false, lamps: vec![] }, None, &items, &Layers { fx: behind.as_ref().unwrap_or(&none), glass: &none, hud: front })?;
+        // The map, and the edge of its frame.
+        if let (Some((page, edge)), At::Read(p)) = (&over, &mut at) && let Some(m) = p.brief.as_mut().and_then(|b| b.map.as_mut()) {
+            m.draw(&r, &mut chart, a, size, MAP, laid, *page, dt)?;
+            r.over(size, edge, [0, 0, size.0 as i32, size.1 as i32]);
+        }
         frame += 1;
-        if let Some(f) = &sh.shot && frame >= 3 { fs::write(f, r.capture(size)).map_err(|e| e.to_string())?; return Ok(Choice::Quit); }
+        if let Some(f) = &sh.shot && frame >= 3 && (over.is_none() || matches!(&at, At::Read(p) if p.brief.as_ref().and_then(|b| b.map.as_ref()).is_none_or(|m| m.ready()))) { fs::write(f, r.capture(size)).map_err(|e| e.to_string())?; return Ok(Choice::Quit); }
         sh.window.gl_swap_window();
         if let Some((mission, kind, resume)) = play {
             typing.stop(&sh.window);
@@ -281,6 +300,8 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
     }
 }
 
+/// Where briefings have their map.
+const MAP: [f32; 4] = [41.0, 57.0, 310.0, 382.0];
 /// Where the dot stands for each line of the main menu, and the one that isn't
 /// here yet.
 const ROWS: [Vec2; 6] = [vec2(210.0, 109.0), vec2(210.0, 141.0), vec2(210.0, 176.0), vec2(210.0, 210.0), vec2(210.0, 244.0), vec2(210.0, 278.0)];
@@ -299,7 +320,7 @@ fn loading(sh: &Shell, r: &mut Renderer, wrapper: &Archive) -> Result<(), String
     d.frame("LaserDot", 0, vec2(275.0, 331.0), Vec4::ONE);
     d.frame("LoadingText", 0, Vec2::ZERO, Vec4::ONE);
     let none = Batch::new(a.white);
-    r.draw(size, &Camera { eye: Vec3::ZERO, view: Mat4::IDENTITY, proj: Mat4::IDENTITY }, &Scene { fog: Vec3::ZERO, fade: (0.0, 1.0), light: 1.0, time: 0.0 }, None, &[], &Layers { shadows: &none, fx: &none, glass: &none, hud: &d.b })?;
+    r.draw(size, &Camera { eye: Vec3::ZERO, view: Mat4::IDENTITY, proj: Mat4::IDENTITY }, &Scene { fog: Vec3::ZERO, fade: (0.0, 1.0), light: 1.0, time: 0.0, beam: false, lamps: vec![] }, None, &[], &Layers { fx: &none, glass: &none, hud: &d.b })?;
     sh.window.gl_swap_window();
     Ok(())
 }
@@ -322,7 +343,7 @@ impl At {
             At::Holo(_) => ["HoloScreen", "HoloAnim", "HoloSBUpArrow", "HoloSBDownArrow", "HoloSBVerThumb", "HoloExit", "GameDoneButton"].map(Into::into).into(),
             At::Read(p) => {
                 let mut v = vec!["BackButton".to_string(), "MoreButton".into(), "StartButton".into(), "NextButton".into()];
-                if let Some(b) = &p.brief { v.push(b.art.clone()); }
+                if let Some(b) = &p.brief { v.extend([b.art.clone(), "MapBitmaps".into()]); }
                 if let Some(p) = p.page(book) { for e in &book.pages[p].elements { match &e.what { What::Picture(n, _) => v.push(n.clone()), What::Medals => v.extend(["Medals", "RankBadge", "LoRankCap", "HiRankCap1", "HiRankCap2", "HiRankCap3"].map(Into::into)), _ => {} } } }
                 v
             }
@@ -338,7 +359,7 @@ impl At {
 enum Turn { Leave, On }
 
 impl Reader {
-    fn new(brief: Option<Brief>) -> Self { Reader { brief, open: vec![], hot: None, queue: vec![], wait: Instant::now(), told: None } }
+    fn new(brief: Option<Brief>) -> Self { Reader { brief, open: vec![], hot: None, edge: None, queue: vec![], wait: Instant::now(), told: None } }
 
     /// The page to show, by number.
     fn page(&self, book: &Book) -> Option<usize> { self.open.last().copied().or_else(|| book.find(if self.brief.as_ref()?.next.is_some() { "Briefing" } else { "Debriefing" })) }
@@ -382,7 +403,12 @@ impl Reader {
         else if nav.y != 0 { let all = (n + turns.len()) as i32; self.hot = (all > 0).then(|| self.hot.map_or(if nav.y > 0 { 0 } else { all - 1 }, |h| (h as i32 + nav.y).rem_euclid(all)) as usize); }
         self.hot = self.hot.filter(|h| *h < n + turns.len());
         let plain = |n: &str| page.elements.iter().any(|e| matches!(&e.what, What::Picture(p, _) if p == n));
-        l.draw(d, book, page, Vec2::ZERO, self.hot, hands.held, options.read_aloud);
+        // The map is drawn between what stands before it on the page and after.
+        let map = page.elements.iter().position(|e| e.what == What::Map).map_or(page.elements.len(), |i| i + 1);
+        l.draw(d, book, page, 0..map, Vec2::ZERO, self.hot, hands.held, options.read_aloud);
+        let mut edge = Pen { b: Batch::new(d.a.white), glass: Batch::new(d.a.white), ..*d };
+        l.draw(&mut edge, book, page, map..page.elements.len(), Vec2::ZERO, self.hot, hands.held, options.read_aloud);
+        self.edge = (map < page.elements.len()).then_some(edge.b);
         for (i, t) in turns.iter().enumerate() { d.frame(t.0, (self.hot == Some(n + i)) as usize * (1 + hands.held as usize), vec2(t.1[0], t.1[1]), Vec4::ONE); }
         if page.elements.iter().any(|e| e.what == What::Medals) { medals(d, career, p); }
 
@@ -419,6 +445,16 @@ impl Reader {
             to if (0..book.pages.len() as i32).contains(&to) => { click("WrapperMenuSelect"); self.open.push(to as usize); self.hot = None; }
             _ => {}
         }
+        None
+    }
+
+    /// The briefing's page, and what goes over its map. Without a map it's drawn
+    /// with the rest.
+    fn over(&mut self, d: &mut Pen) -> Option<(usize, Batch)> {
+        let edge = self.edge.take()?;
+        let b = self.brief.as_ref()?;
+        if b.map.is_some() { return Some((b.page, edge)); }
+        d.b.join(edge);
         None
     }
 

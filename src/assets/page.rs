@@ -16,9 +16,9 @@ pub enum Bit {
 }
 
 /// How a piece of text looks. Colours are ARGB with 0 for solid: as written,
-/// links, and links under the pointer.
+/// links, and links under the pointer; `back` is for what is behind the text.
 #[derive(Clone, Debug, Default)]
-pub struct Style { pub name: String, pub font: String, pub middle: bool, pub gap: f32, pub tabs: Vec<f32>, pub ink: [u32; 3] }
+pub struct Style { pub name: String, pub font: String, pub middle: bool, pub gap: f32, pub tabs: Vec<f32>, pub ink: [u32; 3], pub back: u32 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum What {
@@ -112,10 +112,10 @@ impl Book {
         let styles = list("HyperTextStyle", 168)?.iter().filter(|d| d.len() == 168).map(|d| Ok(Style {
             name: name(&d[..32]), font: name(&d[32..64]), middle: int(d, 68)? == 2, gap: int(d, 72)? as f32,
             tabs: (0..16).map(|i| Ok(int(d, 80 + i * 4)? as f32)).collect::<Result<_, String>>()?,
-            ink: [int(d, 144)? as u32, int(d, 148)? as u32, int(d, 152)? as u32],
+            ink: [int(d, 144)? as u32, int(d, 148)? as u32, int(d, 152)? as u32], back: int(d, 156)? as u32,
         })).collect::<Result<_, String>>()?;
         let pictures: Vec<(String, Option<i32>)> = list("HyperTextImageIdx", 1088)?.iter().filter(|d| d.len() == 1088).map(|d| Ok((name(&d[..64]), if int(d, 84)? == 1 { Some(int(d, 64)?) } else { None }))).collect::<Result<_, String>>()?;
-        let models = list("HyperTextModelIdx", 220)?.iter().map(|d| name(&d[..d.len().min(16)])).collect();
+        let models = list("HyperTextModelIdx", 160)?.iter().map(|d| name(&d[..d.len().min(16)])).collect();
         let v = a.named("HyperTextVoiceIndex")?;
         let voices = v.get(4..).unwrap_or(&[]).chunks(68).map(name).collect();
         let d = a.named("HyperTextIndex")?;

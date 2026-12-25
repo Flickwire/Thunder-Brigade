@@ -1,22 +1,30 @@
+// On Windows, no console opens beside the game; `os` joins one that's there.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 mod bar;
+mod films;
 mod helm;
 mod holo;
 mod hud;
+mod looks;
+mod map;
 mod menu;
 mod mixer;
 mod nav;
 mod options;
+mod os;
 mod pages;
 mod render;
 mod report;
 mod saves;
+#[cfg(feature = "steam")]
+mod steam;
 
-use glam::{Mat4, Vec3, Vec4, vec2, vec3, vec4};
+use glam::{Mat4, Vec3, vec2, vec3};
 use thunder_brigade::{
     assets::{cach::Archive, cd, inno, jpeg::Tables, page::Book, planet::{self, Planet}, scenario::{Bonus, Scenario}, source::Source, survey, ui::Atlas},
-    input::{Intent, steam_handle},
+    input::{Intent, PadState, read_pad, steam_handle},
     shape::{AXES, Stock, placed, sections},
-    sim::{BlastKind, PLASMA, Class, Command, DT, Event, Outcome, MISSILE, RAIL, ROCKETS, Score, Standing, WEAPONS, World, forward, right},
+    sim::{PLASMA, Class, Command, DT, Event, Outcome, MISSILE, RAIL, Score, Standing, World, forward, right},
     terrain::{CELL, Terrain},
 };
 use helm::{Deed, Helm, Sortie};
@@ -33,20 +41,17 @@ const HELP: &str = "thunder-brigade: a native engine that plays from your own co
   thunder-brigade import <file or folder>         set up your copy: the ZOOM installer, an
                                              image of the original CD, or an installed folder
   thunder-brigade missions                        list the missions in it
-  thunder-brigade [--window]                      open the main menu
+  thunder-brigade [--window] [--nointro]         open the main menu
   thunder-brigade play <mission> [--window]       go straight to a mission
                   [--difficulty 0-4]         0 easiest, 2 normal, 4 hardest
   thunder-brigade survey                          show which files are understood
 
-Developer options for play: --shot <file.ppm> --frames <n> --auto --chase
+Developer options for play: --shot <file.ppm> --frames <n> --auto --chase --map <zoom> --point <x,y>
   --clip <frames.ppm> --clip-sound <sound.f32>";
 
 type Res<T> = Result<T, String>;
 
-pub fn config() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")).join("thunder-brigade/source")
-}
+fn config() -> PathBuf { os::settings().join("source") }
 
 fn open_copy() -> Res<Source> {
     let p = fs::read_to_string(config()).map_err(|_| "No game copy set yet. Run: thunder-brigade import <installer, CD image or folder>")?;
@@ -54,6 +59,7 @@ fn open_copy() -> Res<Source> {
 }
 
 fn main() {
+    os::terminal();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.first().map(String::as_str) {
         Some("import") => import(args.get(1)),
@@ -61,17 +67,22 @@ fn main() {
         Some("survey") => open_copy().map(|s| print!("{}", survey::report(&survey::run(&s)))),
         Some("play") => play(&args[1..]),
         None => play(&[]),
-        Some(a) if a == "--window" => play(&args),
+        Some("--window" | "--nointro") => play(&args),
+        // Windows: a copy was dropped on the program's icon.
+        Some(a) if os::dropped(a) => os::with_console(|| import(args.first())).and_then(|_| play(&[])),
         _ => { println!("{HELP}"); Ok(()) }
     };
-    if let Err(e) = r { eprintln!("{e}"); std::process::exit(1); }
+    if let Err(e) = r { os::complain(&e, || open_copy().is_ok()); std::process::exit(1); }
 }
 
 fn import(p: Option<&String>) -> Res<()> {
-    let mut p = fs::canonicalize(p.ok_or("Give the installer, folder or disc image to import")?).map_err(|e| e.to_string())?;
+    let mut p = os::full_path(p.ok_or("Give the installer, folder or disc image to import")?).map_err(|e| e.to_string())?;
     if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cue")) { p = cue(&p)?; }
     if inno::is_installer(&p) || Source::open(&p).is_ok_and(|s| cd::is_original(&s)) { p = unpack(&p)?; }
-    let s = Source::open(&p).map_err(|e| e.to_string())?;
+    // The game's own program stands for the folder it's in.
+    else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) { p.pop(); }
+    let mut s = Source::open(&p).map_err(|e| e.to_string())?;
+    if let Some(inner) = s.game_folder().filter(|f| *f != p) { p = inner; s = Source::open(&p).map_err(|e| e.to_string())?; }
     let planets = s.list().filter(|f| f.0.ends_with(".lcs")).count();
     if planets == 0 { return Err("No planets found there. Install the game first, then import the installed folder.".into()); }
     let c = config();
@@ -81,10 +92,7 @@ fn import(p: Option<&String>) -> Res<()> {
     Ok(())
 }
 
-pub fn data_dir() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")).join("thunder-brigade")
-}
+pub fn data_dir() -> PathBuf { os::data() }
 
 /// The image that a cue sheet describes.
 fn cue(p: &std::path::Path) -> Res<PathBuf> {
@@ -113,7 +121,13 @@ fn unpack(installer: &std::path::Path) -> Res<PathBuf> {
         _ => {}
     }
     if done.exists() { fs::remove_dir_all(&done).map_err(text)?; }
-    fs::rename(&new, &done).map_err(text)?;
+    // Virus scanners on Windows can hold on to new files for a moment.
+    let mut tries = 0;
+    while let Err(e) = fs::rename(&new, &done) {
+        tries += 1;
+        if !cfg!(windows) || tries > 20 { return Err(text(e)); }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
     Ok(done)
 }
 
@@ -125,11 +139,15 @@ pub struct Shell {
     pub pad: Option<Gamepad>, _speaker: Option<sdl3::audio::AudioStreamWithCallback<mixer::Out>>,
     /// For taking a picture of a menu.
     pub shot: Option<String>,
+    #[cfg(feature = "steam")]
+    steam: Option<steam::Steam>,
 }
 
 impl Shell {
     fn open(sound: &Audio, windowed: bool, offline: bool, size: Option<(u32, u32)>) -> Res<Self> {
         let err = |e: sdl3::Error| e.to_string();
+        #[cfg(feature = "steam")]
+        let steam = steam::Steam::open();
         // Lets Steam's own controller layer stay in charge of the pads it manages.
         sdl3::hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "0");
         let sdl = sdl3::init().map_err(err)?;
@@ -149,7 +167,18 @@ impl Shell {
             s.resume()?;
             Ok(s)
         }).map_err(|e| eprintln!("No sound: {e}")).ok() };
-        Ok(Self { window, pads: sdl.gamepad().map_err(err)?, events: sdl.event_pump().map_err(err)?, video, sdl, pad: None, _speaker: speaker, shot: None })
+        Ok(Self { window, pads: sdl.gamepad().map_err(err)?, events: sdl.event_pump().map_err(err)?, video, sdl, pad: None, _speaker: speaker, shot: None, #[cfg(feature = "steam")] steam })
+    }
+    /// The controller now, through Steam's own actions if they're in use.
+    fn read_pad(&mut self) -> Option<PadState> {
+        #[cfg(feature = "steam")]
+        if let Some(p) = self.steam.as_mut().and_then(|s| s.read()) { return Some(p); }
+        self.pad.as_ref().map(read_pad)
+    }
+    fn rumble(&mut self, (low, high, ms): (f32, f32, u32)) {
+        #[cfg(feature = "steam")]
+        if self.steam.as_mut().is_some_and(|s| s.rumble(low, high, ms)) { return; }
+        if let Some(p) = &mut self.pad { let _ = p.set_rumble((low * 65535.0) as u16, (high * 65535.0) as u16, ms); }
     }
     /// A fresh context for each screen, so dropping it frees all it loaded.
     fn context(&self) -> Res<GLContext> {
@@ -173,6 +202,7 @@ fn play(args: &[String]) -> Res<()> {
     let sound = Audio::load(&Archive::parse(read("sound.dat")?)?);
     let mut options = Options::load();
     if flag("--window") { options.fullscreen = false; }
+    sound.levels(&options);
     let mut sh = Shell::open(&sound, !options.fullscreen, value("--shot").is_some() || value("--clip").is_some(), value("--size").and_then(|s| { let (w, h) = s.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?)) }))?;
     // Naming a mission goes straight to it.
     if let Some(want) = args.first().filter(|a| !a.starts_with("--")).map(|a| a.to_ascii_lowercase()) {
@@ -184,15 +214,20 @@ fn play(args: &[String]) -> Res<()> {
     let mut career = Career::load()?;
     let mut at = Start::Main;
     sh.shot = value("--shot").cloned();
-    if let Some(m) = value("--brief") { let (s, pages) = menu::briefing(&src, m)?; at = Start::Debrief { art: s.backdrop, pages, awards: vec![] }; } else if flag("--campaign") { at = Start::List(true, None); }
+    if let Some(m) = value("--brief") { let (s, pages) = menu::briefing(&src, m)?; at = Start::Debrief { art: s.backdrop, pages, awards: vec![], last: false }; } else if flag("--campaign") { at = Start::List(true, None); }
+    let films = !flag("--nointro") && sh.shot.is_none();
+    if films && matches!(at, Start::Main) && !films::no_opening(&src) && !films::play(&mut sh, &src, &sound, &films::OPENING)? { return Ok(()); }
     // A save made in battle goes straight back into it.
     let mut next: Option<Sortie> = None;
     loop {
         let sortie = match next.take() {
             Some(s) => s,
             None => {
-                let Choice::Play { mission, kind, difficulty, resume } = menu::run(&mut sh, &src, &wrapper, &sound, &mut career, &mut options, at)? else { return Ok(()) };
-                Sortie { mission, kind, difficulty, career: career.clone(), resume }
+                match menu::run(&mut sh, &src, &wrapper, &sound, &mut career, &mut options, at)? {
+                    Choice::Play { mission, kind, difficulty, resume } => Sortie { mission, kind, difficulty, career: career.clone(), resume },
+                    Choice::Ended => { if films && !films::play(&mut sh, &src, &sound, &films::ENDING)? { return Ok(()); } at = Start::List(true, None); continue }
+                    Choice::Quit => return Ok(()),
+                }
             }
         };
         let (mission, kind) = (sortie.mission.clone(), sortie.kind);
@@ -209,7 +244,7 @@ fn play(args: &[String]) -> Res<()> {
                 career.won(i, &score, &awards);
                 career.save()?;
                 let s = Scenario::parse(&read(&format!("{mission}.sce"))?)?;
-                if s.debriefing.is_empty() { Start::List(true, None) } else { Start::Debrief { art: s.end_backdrop, pages: s.debriefing, awards } }
+                if s.debriefing.is_empty() { Start::List(true, None) } else { Start::Debrief { art: s.end_backdrop, pages: s.debriefing, awards, last: i + 1 == menu::campaign(&src).len() } }
             }
             (_, Kind::Campaign(_)) => Start::List(true, None),
             (End::Won(score, _), Kind::Single) if single => Start::List(false, Some((score.total, score.time))),
@@ -233,20 +268,20 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
     // Models are needed first: units take their solid shapes from them.
     let mut stock = Stock::default();
     for u in std::iter::once(&sce.player).chain(&sce.units) { stock.add(&models, &u.kind, u.team)?; }
-    for n in SHOTS { stock.load(&models, n)?; }
+    for n in looks::MODELS { stock.load(&models, n)?; }
     let resume = sortie.resume.take();
     let sortie = &sortie;
     let standing = if sortie.kind == Kind::Single { Standing::default() } else { sortie.career.standing() };
     let start = || { let mut w = World::new(Terrain::from_planet(&planet), sce.clone(), sortie.difficulty, standing.clone()); w.shape(|kind, team| stock.shape(kind, team)); w };
     let mut world = match resume { Some(r) => { let mut w = *r.world; w.resume(Terrain::from_planet(&planet), sce.clone()); w.ease(sortie.difficulty); w } None => start() };
     if let Some(p) = value("--pitch").and_then(|p| p.parse::<f32>().ok()) { world.units[0].pitch = p.to_radians(); }
-    sound.levels(options);
-    sound.music(track(src, sce.tracks.first().copied().unwrap_or(6)));
+    let tune = sce.tracks.first().copied().unwrap_or(6);
+    sound.music(track(src, tune));
     let offline = value("--shot").is_some() || value("--clip").is_some();
     let _ctx = sh.context()?;
     let wrapper = Archive::parse(read("wrapper.dat")?)?;
     let book = Book::parse(&wrapper)?;
-    let atlas = Atlas::load(&Archive::parse(read("sprites.dat")?)?, &wrapper, sh.window.size_in_pixels().1.div_ceil(480) as usize)?;
+    let atlas = Atlas::load(&Archive::parse(read("sprites.dat")?)?, &wrapper, &models, sh.window.size_in_pixels().1.div_ceil(480) as usize)?;
     let mut clip = value("--clip").map(fs::File::create).transpose().map_err(|e| e.to_string())?;
     let mut clip_sound = value("--clip-sound").map(fs::File::create).transpose().map_err(|e| e.to_string())?;
     let mut r = Renderer::new(sh.gl())?;
@@ -255,9 +290,12 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
     if let Ok(d) = src.read(&format!("planets/{wat}")) { let (w, h, px) = planet::water(&d)?; r.set_water(w, h, &px)?; }
     r.set_sky(&sky)?;
     r.set_atlas(atlas.size, &atlas.rgba)?;
+    let mut map = map::Map::new(&r, &planet.picture, &sce)?;
+    if let Some(z) = value("--map") { map.show(z.parse().unwrap_or(0), value("--point").and_then(|p| thunder_brigade::assets::scenario::coords(p))); }
     for (name, m) in &stock.0 { r.add_model(name, m)?; }
     let fog = Vec3::from_array(sce.fog.map(|c| c as f32 / 255.0));
-    let mut scene = Scene { fog, fade: ((sce.fade * CELL).min(2200.0), 2240.0), light: sce.lighting.clamp(0.0, 1.0), time: 0.0 };
+    let mut scene = Scene { fog, fade: ((sce.fade * CELL).min(2200.0), 2240.0), light: sce.lighting.clamp(0.0, 1.0), time: 0.0, beam: false, lamps: vec![] };
+    let (mut looks, mut turning, mut effort) = (looks::Looks::default(), std::collections::HashMap::new(), 0.0f32);
 
     let mut chase = flag("--chase");
     let mut eye = Eye { out: chase as u8 as f32, ..Default::default() };
@@ -272,7 +310,9 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
         let (mut finish, mut sensors, mut command) = (false, false, None);
         let events: Vec<Sdl> = sh.events.poll_iter().collect();
         for e in &events {
-            helm.event(e, &sh.window);
+            // The map has the mouse to itself.
+            let taken = !helm.open() && !offline && map.event(e, &sh.window);
+            helm.event(e, &sh.window, taken || map.open);
             match e {
                 Sdl::Quit { .. } => return Ok(End::Quit),
                 Sdl::GamepadAdded { which, .. } if sh.pad.is_none() => {
@@ -288,17 +328,19 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
                 _ => {}
             }
         }
-        let mut intent = helm.intent(sh);
+        let mut intent = helm.intent(sh, &mut map);
         for deed in helm.decide(sh, &mut world, sound) {
             match deed {
                 Deed::Leave | Deed::Next => return Ok(if world.outcome == Outcome::Won { End::Won(helm.score(&world), helm::prizes(&world)) } else { End::Left }),
                 Deed::Load(pilot, battle) => return Ok(End::Load(pilot, battle)),
                 Deed::Restart => {
                     world = start();
+                    looks.clear();
+                    map.close();
                     eye = Eye { out: chase as u8 as f32, ..Default::default() };
                     helm.restart();
                     sound.say(None);
-                    sound.music(track(src, sce.tracks.first().copied().unwrap_or(6)));
+                    sound.music(track(src, tune));
                     (primary.1, secondary.1) = (0.0, 0.0);
                     alerts.clear();
                 }
@@ -306,11 +348,13 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
                 Deed::Finish => finish = true,
                 Deed::Sensors => sensors = true,
                 Deed::View => chase = !chase,
+                Deed::Map => map.toggle(!map.open),
                 Deed::Order(i) => command = Some(i),
                 Deed::Tell(t) => secondary = (t.into(), 2.0),
             }
         }
         if flag("--auto") { intent = autopilot(&world); }
+        if world.outcome != Outcome::Playing && map.open { map.close(); }
         let paused = helm.paused();
         let hush = paused && world.outcome == Outcome::Playing;
         if quiet != hush { quiet = hush; sound.pause(hush); }
@@ -336,24 +380,34 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
             if world.outcome == Outcome::Playing { helm.why.clear(); }
             for e in std::mem::take(&mut happened) {
                 let rumble = match &e {
-                    Event::Fired(w) => { sound.play(WEAPONS[*w].sound, 0.8); if matches!(*w, MISSILE | PLASMA) { (0.5, 0.3, 120) } else { (0.0, 0.25, 50) } }
-                    Event::Sound(n, at) => { sound.play_at(n, *at, ear, yaw); continue }
+                    Event::Fired(n, w) => { sound.play(n, 1.0); if matches!(*w, MISSILE | PLASMA) { (0.5, 0.3, 120) } else { (0.0, 0.25, 50) } }
+                    Event::Sound(n, at) => { sound.play_at(n, *at, ear, yaw, 0.0); continue }
+                    Event::Warning(n) => { sound.play(n, 1.0); continue }
+                    Event::Crash(w, at) => {
+                        let own = at.distance(ear) < 1.0;
+                        if own || (at.distance(ear) < 320.0 && (*at - ear).dot(forward(yaw, 0.0)) > 0.0) { sound.play_at(if *w > 0.35 { "Collis01" } else if *w > 0.1 { "Collis02" } else { "Collis03" }, *at, ear, yaw, 15.0 * (w - 1.0) - if own { 0.0 } else { 10.0 }); }
+                        if own { (0.6, 0.3, 150) } else { continue }
+                    }
                     Event::Notice(t) => { secondary = (t.clone(), 4.0); continue }
                     // The mission's own words come just before this, if it has any.
                     Event::Accomplished => { if helm.why.is_empty() { primary = ("Mission completed!".into(), 5.0); sound.say(read("voiceover/IngameMissionCompleted.wav").ok()); } (0.3, 0.3, 250) }
-                    Event::Hurt(d) => { shake = (shake + d / 10.0).min(3.0); ((0.3 + d / 60.0).min(1.0), 0.4, 180) }
+                    Event::Hurt(d, jolt) => { shake = shake.max(*jolt); ((0.3 + d / 60.0).min(1.0), 0.4, 180) }
                     Event::Alert(t) => { alerts.push((t.clone(), 5.0)); if alerts.len() > 3 { alerts.remove(0); } continue }
                     Event::Killed(_) => (0.4, 0.0, 200),
                     Event::Message(m, voice) => { if !m.is_empty() { primary = (tidy(m), 7.0); helm.why = tidy(m); } if !voice.is_empty() { sound.say(read(&format!("voiceover/{voice}")).ok()); } continue }
                     Event::Selected(n) => { secondary = (format!("{n} selected"), 2.5); sound.play("WrapperWeaponSel2", 0.5); (0.0, 0.12, 30) }
                     Event::Ended(_) => (0.8, 0.8, 500),
                 };
-                if let Some(p) = &mut sh.pad { let _ = p.set_rumble((rumble.0 * 65535.0) as u16, (rumble.1 * 65535.0) as u16, rumble.2); }
+                sh.rumble(rumble);
             }
             intent = intent.held_only();
         }
         let p = world.player();
-        sound.engine((world.outcome == Outcome::Playing).then(|| (p.vel.length() / p.top_speed().max(1.0)).min(1.2)));
+        // The engine follows the controls, not the speed.
+        let work = intent.drive.length().hypot(intent.lift).min(1.0);
+        effort += (work - effort).clamp(-0.667 * dt, 0.667 * dt);
+        sound.engine((world.outcome == Outcome::Playing && p.alive()).then_some((p.kind.as_str(), effort)));
+        if !paused { sound.hums(&looks::hums(&world, &mut turning, dt), p.pos, p.yaw); }
         shake = (shake - dt * 5.0).max(0.0);
         for t in [&mut primary.1, &mut secondary.1] { *t -= dt; }
         alerts.retain_mut(|a| { a.1 -= dt; a.1 > 0.0 });
@@ -363,7 +417,8 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
         eye.step(&world, chase, if paused { 0.0 } else { dt });
         let cam = eye.camera(&world, size, shake, intent.precise);
         let mut items = vec![];
-        let far = cam.eye.distance(world.player().pos) > world.player().radius;
+        looks.follow(&world, &cam);
+        let far = world.player().alive() && cam.eye.distance(world.player().pos) > world.player().radius;
         for u in world.units.iter().skip(!far as usize).chain(world.wrecks.iter().chain(&world.ruins).filter(|u| u.class != Class::Vehicle)) {
             if u.class == Class::Vehicle { items.push((u.kind.clone(), u.stance() * AXES, [0.0; 3])); continue; }
             let at = Mat4::from_translation(u.pos) * Mat4::from_rotation_y(u.yaw);
@@ -373,23 +428,38 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
                 let ruin = u.sections.get(i).is_some_and(|p| p.down && world.time - p.since > 0.75);
                 let name = if ruin { s.wreck } else { s.model };
                 let up = match stock.0.get(name) { Some(m) if ruin && set.len() == 1 => -m.min.z, _ => stock.rise(&u.kind, u.team) };
-                let pose = if s.doors > 0 { let mut p = [0.0; 3]; for d in world.doors.iter().filter(|d| d.base == u.id && d.section == i) { p[d.number as usize % 3] = d.open; } p } else { [(u.barrel.x / std::f32::consts::TAU).rem_euclid(1.0), if u.class == Class::Turret { (u.barrel.y.to_degrees() + 50.0) / 100.0 } else { u.barrel.y.to_degrees() / 90.0 }, 0.0] };
+                let pose = if s.model == "TSensor" { [if ruin { 0.0 } else { (world.time / 4.096).fract() }, 0.0, 0.0] } else if s.doors > 0 { let mut p = [0.0; 3]; for d in world.doors.iter().filter(|d| d.base == u.id && d.section == i) { p[d.number as usize % 3] = d.open; } p } else { [(u.barrel.x / std::f32::consts::TAU).rem_euclid(1.0), if u.class == Class::Turret { (u.barrel.y.to_degrees() + 50.0) / 100.0 } else { u.barrel.y.to_degrees() / 90.0 }, 0.0] };
                 items.push((name.to_string(), at * Mat4::from_translation(Vec3::Y * up) * placed(s), pose));
             }
         }
-        items.extend(flying(&world));
+        items.extend(looks.models(&world));
         let on = |m: &'_ (String, f32)| m.1 > 0.0 && !m.0.is_empty();
         let screen = hud::draw(&atlas, &hud::View {
-            world: &world, cam: &cam, size, alerts: &alerts, tint: sce.hud, alert_tint: sce.alert,
+            world: &world, cam: &cam, size, map: map.open, alerts: &alerts, tint: sce.hud, alert_tint: sce.alert,
             hint: (world.may_finish() && world.outcome == Outcome::Playing).then_some(if helm.pad() { "Press 'View' to finish" } else { "Press 'F' to finish" }),
             primary: on(&primary).then_some(&primary.0), secondary: on(&secondary).then_some(&secondary.0),
         });
         scene.time = world.time;
         let s = size.1 as f32 / 480.0;
         let mut pen = hud::Pen { b: screen.1, glass: screen.0, a: &atlas, s, dx: 0.0, dy: 0.0 };
-        helm.draw(sh, &mut pen, size.0 as f32 / s, &world);
+        helm.draw(sh, &mut pen, size.0 as f32 / s, &world, map.open);
         let (glass, screen) = (pen.glass, pen.b);
-        r.draw(size, &cam, &scene, Some(&world.terrain), &items, &Layers { shadows: &shadows(&world, &atlas, far), fx: &effects(&world, &cam, &atlas), glass: &glass, hud: &screen })?;
+        scene.lamps = looks.lamps(&world, &cam, scene.light);
+        scene.beam = world.active_sensors && world.player().alive() && scene.light < 1.0;
+        let (fx, none) = (looks.draw(&world, &cam, &atlas), Batch::new(atlas.white));
+        if map.open {
+            let (all, at) = ([0, 0, size.0 as i32, size.1 as i32], map::Map::inset(size));
+            let small = (at[2] as u32, at[3] as u32);
+            let [symbols, over, pointer] = map.frame(&mut world, &atlas, size, dt, !paused && !helm.open());
+            map.ground(&r, &world, size)?;
+            r.over(size, &symbols, all);
+            r.port = Some(at);
+            r.draw(small, &eye.camera(&world, small, shake, intent.precise), &scene, Some(&world.terrain), &items, &Layers { fx: &fx, glass: &none, hud: &none })?;
+            r.port = None;
+            for b in [&over, &screen, &pointer] { r.over(size, b, all); }
+        } else {
+            r.draw(size, &cam, &scene, Some(&world.terrain), &items, &Layers { fx: &fx, glass: &glass, hud: &screen })?;
+        }
         frame += 1;
         if let Some(c) = &mut clip {
             use std::io::Write;
@@ -415,7 +485,7 @@ fn tidy(s: &str) -> String { s.replace("<br>", " ").replace("\\n", " ").replace(
 /// Test driver: chases the current target, else the waypoint, else ahead.
 fn autopilot(w: &World) -> Intent {
     let p = w.player();
-    let foe = w.units.iter().find(|u| Some(u.id) == w.target);
+    let foe = w.units.iter().find(|u| Some(u.id) == w.target && w.hostile(u));
     let to = foe.map(|u| u.centre()).or(w.waypoint).map_or(forward(p.yaw, 0.0), |t| t - p.centre());
     let err = to.dot(right(p.yaw)).atan2(to.dot(forward(p.yaw, 0.0)));
     let pitch = (to.y / to.length().max(1.0)).asin() - p.aim();
@@ -425,28 +495,14 @@ fn autopilot(w: &World) -> Intent {
     Intent { weapon_step: if foe.is_some() { slot as i32 - p.slot as i32 } else { 0 }, drive: vec2(side, if far > 260.0 { 1.0 } else if far < 140.0 { -0.5 } else { 0.25 }).clamp_length_max(1.0), aim_rate: vec2((err * 3.0).clamp(-1.0, 1.0), (pitch * 3.0).clamp(-1.0, 1.0)), fire: foe.is_some() && err.abs() < 0.05 && to.length() < 900.0, ..Default::default() }
 }
 
-/// The models of rockets, missiles and mines, by nation.
-const SHOTS: [&str; 13] = ["TR1", "MR1", "UR1", "TH1", "TH2", "MH1", "MH2", "UH1", "UH2", "TM1", "MM1", "UM1", "UM2"];
-
-/// Everything in flight that is drawn as a model.
-fn flying(w: &World) -> Vec<render::Item> {
-    let nation = |id: u32| match w.units.iter().chain(&w.wrecks).find(|u| u.id == id).and_then(|u| u.kind.bytes().next()) { Some(b'T') => "T", Some(b'M') => "M", _ => "U" };
-    let along = |at: Vec3, d: Vec3| { let d = d.normalize_or(Vec3::NEG_Z); Mat4::from_translation(at) * Mat4::from_rotation_y((-d.x).atan2(-d.z)) * Mat4::from_rotation_x(d.y.clamp(-1.0, 1.0).asin()) * AXES };
-    let mut out = vec![];
-    for s in &w.shots {
-        let heavy = match (nation(s.owner), s.weapon) { (n, ROCKETS) => format!("{n}R1"), (n, MISSILE) => format!("{n}H{}", if s.gun.damage > 40.0 { 2 } else { 1 }), _ => continue };
-        out.push((heavy, along(s.pos, s.vel), [0.0; 3]));
-    }
-    for m in &w.mines { let n = nation(m.owner); out.push((format!("{n}M{}", if n == "U" && m.damage > 30.0 { 2 } else { 1 }), Mat4::from_translation(m.pos) * AXES, [0.0; 3])); }
-    out
-}
-
 /// Where the player looks from: the nose of the tank, or behind it. Changing
 /// between the two takes a second.
 #[derive(Default)]
 struct Eye { out: f32, lift: f32 }
 impl Eye {
     fn step(&mut self, w: &World, chase: bool, dt: f32) {
+        // It stays where it was when the tank was lost, or just behind.
+        if !w.player().alive() { return; }
         self.out = (self.out + if chase { dt } else { -dt }).clamp(0.0, 1.0);
         // The eye sits below the gun, so it looks up a little at what is near.
         let p = w.player();
@@ -462,7 +518,8 @@ impl Eye {
         let behind = inside - d * 5.0 * p.radius;
         let flat = vec2(inside.x - behind.x, inside.z - behind.z).length();
         let down = ((inside.y - behind.y) / (flat + 0.078) + 0.3057).atan().clamp(-0.873, 0.873);
-        let (eye, pitch, roll) = (inside.lerp(behind, self.out), (p.pitch + self.lift) * (1.0 - self.out) + down * self.out, p.roll * 0.5 * (1.0 - self.out));
+        let near = if p.alive() { inside } else { p.pos - forward(p.yaw, p.pitch) * p.radius };
+        let (eye, pitch, roll) = (near.lerp(behind, self.out), (p.pitch + self.lift) * (1.0 - self.out) + down * self.out, p.roll * 0.5 * (1.0 - self.out));
         // It is thrown from side to side ten times a second.
         let jolt = shake.to_radians() * if (w.time * 10.0) as i64 % 2 == 0 { 1.0 } else { -1.0 };
         let turn = Mat4::from_rotation_y(p.yaw - jolt) * Mat4::from_rotation_x(pitch + jolt) * Mat4::from_rotation_z(-roll - jolt);
@@ -470,44 +527,4 @@ impl Eye {
         let fov: f32 = if precise { 34.0 } else { 64.4 };
         Camera { eye, view: (Mat4::from_translation(eye) * turn).inverse(), proj: perspective(fov.to_radians(), size.0 as f32 / size.1.max(1) as f32, 1.0, 16000.0) }
     }
-}
-
-/// A dark patch on the ground beneath each tank and truck.
-fn shadows(w: &World, a: &Atlas, own: bool) -> Batch {
-    let mut b = Batch::new(a.white);
-    for u in w.units.iter().skip(!own as usize).filter(|u| u.class == Class::Vehicle) {
-        let high = (u.pos.y - w.terrain.height(u.pos.x, u.pos.z)).max(0.0);
-        let on = |p: Vec3| vec3(p.x, w.terrain.surface(p.x, p.z) + 0.12, p.z);
-        let (long, wide) = u.bounds().map_or((7.0, 5.0), |b| ((b.1.z - b.0.z) / 2.0, (b.1.x - b.0.x) / 2.0));
-        let ring: Vec<Vec3> = (0..20).map(|i| { let (s, c) = (i as f32 / 20.0 * std::f32::consts::TAU).sin_cos(); on(u.pos + forward(u.yaw, 0.0) * c * long + right(u.yaw) * s * wide) }).collect();
-        b.fan(on(u.pos), &ring, vec4(0.0, 0.0, 0.0, 0.55 * (1.0 - high / 60.0).clamp(0.0, 1.0)));
-    }
-    b
-}
-
-fn effects(w: &World, cam: &Camera, a: &Atlas) -> Batch {
-    let mut b = Batch::new(a.white);
-    let (r, u) = (cam.view.row(0).truncate(), cam.view.row(1).truncate());
-    for s in w.shots.iter().filter(|s| !matches!(s.weapon, ROCKETS | MISSILE)) {
-        let (len, wide, c): (f32, f32, Vec4) = match s.weapon { 0 => (14.0, 0.6, vec4(1.0, 0.8, 0.4, 0.9)), 1 => (40.0, 0.35, vec4(0.5, 0.9, 1.0, 0.9)), 2 => (22.0, 0.9, vec4(1.0, 0.55, 0.2, 0.9)), _ => (18.0, 3.0, vec4(0.5, 1.0, 0.4, 0.8)) };
-        let d = s.vel.normalize();
-        // Tracers start clear of the camera, or they would fill the view.
-        let len = len.min(((s.pos - cam.eye).dot(d) - 25.0).max(0.0));
-        if len == 0.0 { continue; }
-        let side = d.cross(cam.eye - s.pos).normalize_or(r) * wide;
-        b.quad([s.pos + side, s.pos - side, s.pos - side * 0.2 - d * len, s.pos + side * 0.2 - d * len], c);
-    }
-    for s in &w.strikes {
-        if s.at != s.from { b.quad([s.at + r * 1.5, s.at + u * 1.5, s.at - r * 1.5, s.at - u * 1.5], vec4(1.0, 0.7, 0.3, 0.9)); }
-        if s.owner == 0 { b.quad([s.pos + r * 0.8, s.pos + r * 0.8 + u * 60.0, s.pos - r * 0.8 + u * 60.0, s.pos - r * 0.8], vec4(1.0, 0.1, 0.1, 0.5)); }
-    }
-    for x in &w.blasts {
-        let f = a.frames(match x.kind { BlastKind::Hit => "RExplosion", BlastKind::Ground => "ground", BlastKind::Wreck => "building_explosion" });
-        let (Some(g), Some(big)) = (f.get((x.age * f.len() as f32) as usize), f.iter().map(|g| g.w.max(g.h)).reduce(f32::max)) else { continue };
-        // Frames are offset from a shared centre, so keep that when scaling.
-        let k = x.size * 2.0 / big;
-        let at = |px: f32, py: f32| x.pos + r * (px * k) - u * (py * k);
-        b.sprite([at(g.x, g.y), at(g.x + g.w, g.y), at(g.x + g.w, g.y + g.h), at(g.x, g.y + g.h)], g.uv, Vec4::ONE);
-    }
-    b
 }

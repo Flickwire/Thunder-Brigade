@@ -5,7 +5,8 @@ use glam::{Mat4, Vec3};
 /// Game units to engine metres. A terrain cell is 256 units, or 4 m.
 pub const SCALE: f32 = 1.0 / 64.0;
 
-pub struct Texture { pub w: usize, pub h: usize, pub rgb: Vec<u8> }
+/// `clear` ones let what is behind show through, and take no light or haze.
+pub struct Texture { pub w: usize, pub h: usize, pub rgba: Vec<u8>, pub clear: bool }
 #[derive(Clone, Copy)]
 pub struct Vertex { pub pos: Vec3, pub normal: Vec3, pub uv: [f32; 2] }
 /// Triangles that share one texture.
@@ -42,12 +43,36 @@ impl Rd<'_> {
 }
 
 /// Up to 256 colours. Entries are doubles whose integer value packs three 16-bit
-/// channels, which let the original shade all three in one FPU operation.
-fn palette(d: &[u8]) -> Vec<[u8; 3]> {
+/// channels, which let the original shade all three in one FPU operation. The
+/// lowest byte says how much shows through, out of 32, where that is wanted.
+fn palette(d: &[u8], clear: bool) -> Vec<[u8; 4]> {
     d[..d.len().min(2048)].chunks_exact(8).map(|b| {
         let v = f64::from_le_bytes(b.try_into().unwrap()) as u64;
-        [16, 32, 0].map(|s| (v >> s & 0xFFFF).min(255) as u8)
+        let [red, green, blue] = [16, 32, 0].map(|s| (v >> s & 0xFFFF).min(255) as u8);
+        [red, green, blue, if clear { ((32 - b[0].min(32) as usize) * 255 / 32) as u8 } else { 255 }]
     }).collect()
+}
+
+/// One frame of a material. Most have only the one.
+fn texture(a: &Archive, r: &Rd, material: usize, frame: usize) -> Result<Texture, String> {
+    let (mats, refs) = (r.u32(20)? + material * 18, r.u32(24)?);
+    let (w, h) = (r.u16(mats)?, r.u16(mats + 2)?);
+    if frame > 0 && frame >= r.u16(mats + 6)? { return Err("texture frame out of range".into()); }
+    let clear = r.u16(mats + 4)? >> 1 == 2;
+    // Eight mip levels of (palette, pixels), each an (entry, offset).
+    let refs = refs + (r.u16(mats + 8)? + frame) * 96;
+    let at = |o: usize| -> Result<&[u8], String> {
+        a.get(r.u16(refs + o)?).and_then(|d| d.get(r.u32(refs + o + 2).ok()?..)).ok_or_else(|| "texture reference out of range".into())
+    };
+    let pal = palette(at(0)?, clear);
+    let px = at(6)?.get(..w * h).ok_or("short texture")?;
+    Ok(Texture { w, h, clear, rgba: px.iter().map(|&p| pal.get(p as usize).copied().ok_or("colour out of range")).collect::<Result<Vec<_>, _>>()?.concat() })
+}
+/// All the frames of a model's material.
+pub fn frames(a: &Archive, name: &str, material: usize) -> Result<Vec<Texture>, String> {
+    let r = Rd(a.named(name)?);
+    let n = r.u16(r.u32(20)? + material * 18 + 6)?;
+    (0..n).map(|f| texture(a, &r, material, f)).collect()
 }
 
 impl Model {
@@ -55,7 +80,7 @@ impl Model {
         let r = Rd(a.named(name)?);
         let h = |i: usize| r.u32(i * 4);
         let (parts, faces, corners, vectors) = (h(0)?, h(3)?, h(4)?, h(7)?);
-        let (mats, refs, nparts, nmats, nvec) = (h(5)?, h(6)?, h(8)?, h(10)?, h(11)?);
+        let (nparts, nmats, nvec) = (h(8)?, h(10)?, h(11)?);
         if nparts > 256 || nmats > 1024 { return Err("implausible model header".into()); }
         let vec3 = |i: usize| -> Result<Vec3, String> {
             if i >= nvec { return Err("vertex index out of range".into()); }
@@ -63,16 +88,7 @@ impl Model {
             Ok(Vec3::new(r.f32(o)?, r.f32(o + 4)?, r.f32(o + 8)?) * SCALE)
         };
         let mut textures = Vec::with_capacity(nmats);
-        for m in 0..nmats {
-            let (w, hh) = (r.u16(mats + m * 18)?, r.u16(mats + m * 18 + 2)?);
-            // Eight mip levels of (palette, pixels), each an (entry, offset).
-            let at = |o: usize| -> Result<&[u8], String> {
-                a.get(r.u16(refs + m * 96 + o)?).and_then(|d| d.get(r.u32(refs + m * 96 + o + 2).ok()?..)).ok_or_else(|| "texture reference out of range".into())
-            };
-            let pal = palette(at(0)?);
-            let px = at(6)?.get(..w * hh).ok_or("short texture")?;
-            textures.push(Texture { w, h: hh, rgb: px.iter().map(|&p| pal.get(p as usize).copied().ok_or("colour out of range")).collect::<Result<Vec<_>, _>>()?.concat() });
-        }
+        for m in 0..nmats { textures.push(texture(a, &r, m, 0)?); }
         let table = h(1)?;
         let key = |k: usize| -> Result<Key, String> {
             let o = table + k * 53 + 1;

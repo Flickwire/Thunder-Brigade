@@ -65,7 +65,23 @@ together, so binding gyro to *mouse* works alongside the sticks.
 
 ### Windows
 
-There's no Windows version yet: it has only been built and tried on Linux.
+Get `thunder-brigade-windows-x86_64.zip` from [Releases](../../releases) and unpack
+it anywhere. Then drag your copy onto `thunder-brigade.exe`: the ZOOM installer, a
+CD image, or the folder the game is installed in, wherever that is. After that, just
+open the program. If it says it's unable to open something, run it in a terminal to see
+why. There, it's the same as on Linux:
+
+    .\thunder-brigade import "C:\Program Files (x86)\Thunder Brigade"
+    .\thunder-brigade
+
+The prompt comes back at once, so wait for the line that starts with *Ready*.
+Settings are kept in `%APPDATA%\thunder-brigade`, and the unpacked game and your
+campaign in `%LOCALAPPDATA%\thunder-brigade`.
+
+**Not yet tried on real Windows.** It has been run under Wine, with software
+rendering: importing, the menu and a mission work there. Real graphics drivers,
+sound, controllers and dragging a file onto the program are untested, so please
+report what you find. The program isn't signed, so Windows may warn about it.
 
 ## What works
 
@@ -79,7 +95,10 @@ against the original or tested widely.
 | Mission scripts, enemy plans, wingmen, all six weapons | Damage, handling and enemy skill are estimates, not the original's numbers |
 | Main menu, voiced briefings and debriefings, difficulty levels | Map view, mission editor, saving in mid-battle |
 | Original sound effects, speech and music | Films |
-| Controllers, rumble, mouse and keyboard | Multiplayer, native Steam Input actions |
+| Controllers, rumble, mouse and keyboard | Multiplayer; native Steam Input actions are [experimental](#steam-input-actions-experimental) |
+
+Any key or button skips a film. To go straight to the menu every time, start with
+`--nointro`, or set `DisableIntro=1` in the copy's `tbrigade.ini`.
 
 Not working on your copy? Please open an issue saying which edition you have, and
 paste the output of `thunder-brigade survey`.
@@ -91,6 +110,30 @@ Needs Rust, CMake, a C compiler, and SDL's Linux headers. On Debian or Ubuntu:
     sudo apt install build-essential cmake pkg-config libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libgl-dev libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev
     cargo build --release
     cargo test
+
+**On Windows:** install Rust, CMake, and Visual Studio's *Desktop development with
+C++*, then run the same two commands.
+
+**For Windows, from Linux:** this is how the version tried under Wine was built.
+
+    sudo apt install mingw-w64 cmake
+    rustup target add x86_64-pc-windows-gnu
+    cargo build --release --target x86_64-pc-windows-gnu
+
+### Steam Input actions (experimental)
+
+Controllers already work through Steam without this. `cargo build --release
+--features steam` adds the game's own list of actions, so that Steam shows *Fire* or
+*Cover Me* to rebind instead of buttons. It needs Valve's library beside the
+program: `libsteam_api.so`, or `steam_api64.dll` on Windows, from the Steamworks SDK
+(1.59 or later). Without the library, or without Steam running, controllers work as
+usual.
+
+**This has never been run with Steam itself**, only with a stand-in for its library.
+The game has no Steam app ID, so it borrows Valve's test app, 480, and Steam will say
+you're playing *Spacewar*; set `SteamAppId` to use another. Valve's library has its own
+licence, for people who have accepted the SDK's terms, so it isn't included here and
+released builds don't have this option on.
 
 ## How it was made
 

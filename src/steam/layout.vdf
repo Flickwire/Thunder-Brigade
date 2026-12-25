@@ -1,0 +1,111 @@
+// The default buttons for the actions in actions.vdf, the same as without Steam.
+// The program writes one copy of this for each kind of controller it lists there.
+"controller_mappings"
+{
+	"version" "3"
+	"revision" "1"
+	"title" "Thunder Brigade"
+	"description" ""
+	"controller_type" "controller_neptune"
+	"major_revision" "0"
+	"minor_revision" "0"
+	// (the actions go here)
+	"group"
+	{
+		"id" "0"
+		"mode" "four_buttons"
+		"inputs"
+		{
+			"button_a" { "activators" { "Full_Press" { "bindings" { "binding" "game_action Battle climb" } } } }
+			"button_b" { "activators" { "Full_Press" { "bindings" { "binding" "game_action Battle descend" } } } }
+			"button_x" { "activators" { "Full_Press" { "bindings" { "binding" "game_action Battle sensors" } } } }
+			"button_y" { "activators" { "Full_Press" { "bindings" { "binding" "game_action Battle next_target" } } } }
+		}
+	}
+	"group"
+	{
+		"id" "1"
+		"mode" "dpad"
+		"inputs"
+		{
+			"dpad_north" { "activators" { "Full_Press" { "bindings" { "binding" "game_action Battle fire_at_will" } } } }
+			"dpad_east" { "activators" { "Full_Press" { "bindings" { "binding" "game_action Battle group_fire" } } } }
+			"dpad_south" { "activators" { "Full_Press" { "bindings" { "binding" "game_action Battle cover_me" } } } }
+			"dpad_west" { "activators" { "Full_Press" { "bindings" { "binding" "game_action Battle cease_fire" } } } }
+		}
+	}
+	"group"
+	{
+		"id" "2"
+		"mode" "joystick_move"
+		"inputs"
+		{
+		}
+		"gameactions" { "Battle" "drive" }
+	}
+	"group"
+	{
+		"id" "3"
+		"mode" "joystick_move"
+		"inputs"
+		{
+			"click" { "activators" { "Full_Press" { "bindings" { "binding" "game_action Battle camera" } } } }
+		}
+		"gameactions" { "Battle" "aim" }
+	}
+	"group"
+	{
+		"id" "4"
+		"mode" "trigger"
+		"inputs"
+		{
+			"edge" { "activators" { "Full_Press" { "bindings" { "binding" "game_action Battle precise_aim" } } } }
+		}
+	}
+	"group"
+	{
+		"id" "5"
+		"mode" "trigger"
+		"inputs"
+		{
+			"edge" { "activators" { "Full_Press" { "bindings" { "binding" "game_action Battle fire" } } } }
+		}
+	}
+	"group"
+	{
+		"id" "6"
+		"mode" "switches"
+		"inputs"
+		{
+			"button_escape" { "activators" { "Full_Press" { "bindings" { "binding" "game_action Battle pause" } } } }
+			"button_menu" { "activators" { "Full_Press" { "bindings" { "binding" "game_action Battle finish" } } } }
+			"left_bumper" { "activators" { "Full_Press" { "bindings" { "binding" "game_action Battle weapon_previous" } } } }
+			"right_bumper" { "activators" { "Full_Press" { "bindings" { "binding" "game_action Battle weapon_next" } } } }
+		}
+	}
+	"group"
+	{
+		"id" "7"
+		"mode" "absolute_mouse"
+		"inputs"
+		{
+		}
+		"gameactions" { "Battle" "mouse" }
+	}
+	"preset"
+	{
+		"id" "0"
+		"name" "Battle"
+		"group_source_bindings"
+		{
+			"0" "button_diamond active"
+			"1" "dpad active"
+			"2" "joystick active"
+			"3" "right_joystick active"
+			"4" "left_trigger active"
+			"5" "right_trigger active"
+			"6" "switch active"
+			"7" "right_trackpad active"
+		}
+	}
+}

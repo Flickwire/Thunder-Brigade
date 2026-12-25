@@ -219,7 +219,7 @@ impl Window {
                 let hot = pointed(&l, cx, o);
                 let cross = [o.x + l.size.x - 20.0, o.y - 32.0, 20.0, 20.0];
                 let (o, r) = window(cx.d, cx.wide, l.size, title, if *report { None } else { near(cross) });
-                l.draw(cx.d, book, page, o, hot, cx.held, false);
+                l.draw(cx.d, book, page, 0..page.elements.len(), o, hot, cx.held, false);
                 if !*report { close(r); if nav.back { *keep = false; } }
                 let link = |to: i32| l.spots.iter().find(|s| s.link == to).map(|s| s.link);
                 let forward = l.spots.iter().find(|s| (0..BACK).contains(&s.link)).map(|s| s.link);
@@ -241,7 +241,7 @@ impl Window {
                 let o = pages::origin(cx.wide, l.size);
                 let hit = [o.x + l.size.x - 20.0, o.y - 32.0, 20.0, 20.0];
                 let (o, r) = window(cx.d, cx.wide, l.size, "Help", near(hit));
-                l.draw(cx.d, book, &page, o, None, false, false);
+                l.draw(cx.d, book, &page, 0..1, o, None, false, false);
                 close(r);
                 if nav.ok || nav.back { *keep = false; }
                 None

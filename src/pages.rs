@@ -139,9 +139,11 @@ impl Laid {
     pub fn spot(&self, p: Vec2) -> Option<usize> { self.spots.iter().position(|s| inside(s.r, p)) }
     pub fn rect(&self, i: usize) -> Option<[f32; 4]> { self.rects.get(i).copied() }
     /// `hot` is the spot under the pointer, `down` whether it's being pressed.
-    pub fn draw(&self, d: &mut Pen, book: &Book, page: &Page, at: Vec2, hot: Option<usize>, down: bool, voice: bool) {
+    /// Only elements in `part` are drawn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&self, d: &mut Pen, book: &Book, page: &Page, part: std::ops::Range<usize>, at: Vec2, hot: Option<usize>, down: bool, voice: bool) {
         let lit = hot.and_then(|h| self.spots.get(h)).map(|s| s.group);
-        for (i, e) in page.elements.iter().enumerate() {
+        for (i, e) in page.elements.iter().enumerate().take(part.end).skip(part.start) {
             let [x, y, w, h] = self.rects[i];
             match &e.what {
                 What::Fill(c) => d.rect(at.x + x, at.y + y, w, h, colour(*c)),
@@ -153,11 +155,15 @@ impl Laid {
                     let frame = frame.min(d.a.frames(n).len().saturating_sub(1));
                     d.frame(n, frame, at + vec2(x, y), Vec4::ONE);
                 }
-                What::Text(_) => for r in &self.runs[i] {
+                What::Text(bits) => {
+                    let first = bits.iter().find_map(|b| if let Bit::Style(s) = b { book.styles.get(*s) } else { None });
+                    if let Some(c) = first.map(|s| colour(s.back)).filter(|c| c.w > 0.0) { d.rect(at.x + x, at.y + y, w, h, c); }
+                    for r in &self.runs[i] {
                     let Some(s) = book.styles.get(r.style) else { continue };
                     let ink = match r.spot { None => 0, Some(k) if Some(self.spots[k].group) == lit => 2, _ => 1 };
                     d.text(&s.font, at.x + r.at.x, at.y + r.at.y, &r.text, colour(s.ink[ink]));
-                },
+                    }
+                }
                 _ => {}
             }
         }

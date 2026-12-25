@@ -120,14 +120,14 @@ impl Layout {
 }
 
 /// The control list for a controller, in the words of the original's own.
-pub const PAD: [(&str, &str); 14] = [
+pub const PAD: [(&str, &str); 15] = [
     ("Right stick", "Turn"), ("Left stick", "Thrust and strafe"), ("A / B", "Strafe up / down"), ("RT", "Fire"), ("LT", "Zoom"), ("LB / RB", "Select weapon"), ("Y", "Lock Target"), ("X", "Toggle Sensor Active/Passive"),
-    ("Up", "Fire at Will"), ("Right", "Group Fire"), ("Down", "Cover Me"), ("Left", "Cease Fire"), ("Right stick click", "Toggle View"), ("View", "Finish Mission"),
+    ("Up", "Fire at Will"), ("Right", "Group Fire"), ("Down", "Cover Me"), ("Left", "Cease Fire"), ("Right stick click", "Toggle View"), ("Left stick click", "Toggle Map"), ("View", "Finish Mission"),
 ];
 /// The same for the keyboard, where it isn't as the original's own list has it.
-pub const WASD_HELP: [(&str, &str); 13] = [
+pub const WASD_HELP: [(&str, &str); 14] = [
     ("Mouse or arrow keys", "Turn"), ("W", "Thrust forwards"), ("S", "Thrust backwards"), ("A / D", "Strafe"), ("Space / Ctrl", "Strafe up / down"), ("Left button", "Fire"), ("Right button", "Zoom"), ("Q / E", "Select weapon"), ("Tab", "Toggle Sensor Active/Passive"),
-    ("T", "Lock Target"), ("I", "Toggle View"), ("", ""), ("Esc", "Menu"),
+    ("T", "Lock Target"), ("I", "Toggle View"), ("M", "Toggle Map"), ("", ""), ("Esc", "Menu"),
 ];
 
 #[cfg(test)]
