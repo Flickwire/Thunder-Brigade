@@ -2,7 +2,7 @@
 //! On wider screens the left and right groups keep to their edges.
 use crate::{options::Access, render::{Batch, Camera}};
 use glam::{Vec2, Vec3, Vec4, vec2, vec3, vec4};
-use thunder_brigade::{assets::ui::{APART, Atlas}, sim::{Class, Gear, REACH, Unit, WEAPONS, World, forward, right}, training::Training};
+use thunder_brigade::{assets::ui::{APART, Atlas}, sim::{Class, DESIGNATOR, Gear, REACH, Unit, WEAPONS, World, forward, right}, training::Training};
 
 const HUD: Vec4 = vec4(0.69, 0.71, 0.73, 1.0);
 const HOSTILE: Vec4 = vec4(1.0, 0.30, 0.12, 0.95);
@@ -139,11 +139,16 @@ pub fn draw(a: &Atlas, v: &View) -> (Batch, Batch, f32) {
     let k = if v.access.large { big(s) } else { 1.0 };
     let project = |at: Vec3| { let c = vp * at.extend(1.0); (c.w > 1.0).then(|| vec2((c.x / c.w * 0.5 + 0.5) * wide, (0.5 - c.y / c.w * 0.5) * 480.0)) };
 
-    // Crosshair along the gun line, so it is right in both views.
+    // Crosshair along the gun line, so it is right in both views. The laser
+    // designator has a mark of its own in its place.
     if let Some(at) = project(p.centre() + forward(p.yaw, p.aim()) * 900.0) {
-        // Red is lost on some eyes, so it's white there, with a dark edge.
-        if apart { for o in [vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0)] { d.frame("crosshair", 0, at + o, vec4(0.0, 0.0, 0.0, 0.8)); } }
-        d.frame("crosshair", 0, at, if apart { Vec4::ONE } else { HOSTILE });
+        if p.gun().is_some_and(|g| g.kind == DESIGNATOR) {
+            designator(&mut d, at, w.awaited(p.id), ink, k);
+        } else {
+            // Red is lost on some eyes, so it's white there, with a dark edge.
+            if apart { for o in [vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0)] { d.frame("crosshair", 0, at + o, vec4(0.0, 0.0, 0.0, 0.8)); } }
+            d.frame("crosshair", 0, at, if apart { Vec4::ONE } else { HOSTILE });
+        }
     }
     if let Some(t) = w.units.iter().find(|u| Some(u.id) == w.target) && let Some(at) = project(t.centre()) {
         let c = if t.team == p.team { friend } else { foe };
@@ -262,6 +267,18 @@ pub fn draw(a: &Atlas, v: &View) -> (Batch, Batch, f32) {
     let own = v.lesson.map(|l| l.controls(v.pad, v.original)).unwrap_or_default();
     let below = messages(&mut d, &Messages { lesson: v.lesson.map(|l| l.panel()).unwrap_or_default(), own: &own, secondary: v.secondary, primary: v.primary, alerts: v.alerts, hint: v.hint, ink: alert, friend, amber }, wide, k, v.access.captions);
     (d.glass, d.b, below)
+}
+
+/// The designator's mark about `at`. Once a missile is asked for it grows a
+/// line to "--", and then to the seconds until it hits.
+fn designator(d: &mut Pen, at: Vec2, awaited: Option<Option<u32>>, ink: Vec4, k: f32) {
+    for i in 0..if awaited.is_some() { 5 } else { 4 } { d.frame("desig_frame", i, at, ink); }
+    let Some(left) = awaited else { return };
+    let text = left.map_or("--".to_string(), |n| n.to_string());
+    let (font, high) = (face("NumHudFont", k), d.a.frames("NumHudFont").get(b'0' as usize).map_or(0.0, |g| g.h));
+    // The bottom right corner stays put when the letters are large.
+    let end = at + vec2(72.0, -28.0);
+    zoomed(d, end, k, |d| d.aligned(font, end.x, end.y - high, 1.0, &text, ink));
 }
 
 /// Where a target's name and its health go when large: kept on the screen and
