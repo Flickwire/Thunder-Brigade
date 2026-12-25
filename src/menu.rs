@@ -158,7 +158,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
     let mut tune = 0;
     sh.sdl.mouse().set_relative_mouse_mode(&sh.window, false);
     let typing = sh.video.text_input();
-    let mut hands = Hands::new(sh.read_pad());
+    let mut hands = Hands::new(sh.read_pad(&mut Default::default()));
     let (mut loaded, mut atlas, mut models) = ((vec![], 0), None::<Atlas>, std::collections::HashMap::<String, (f32, f32)>::new());
     let mut chart = map::Chart::new(&r)?;
     let (mut frame, mut clock, begun) = (0, Instant::now(), Instant::now());
@@ -179,15 +179,14 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
         let mut nav = Nav::default();
         for e in sh.events.poll_iter() {
             hands.event(&mut nav, &e, &sh.window);
+            sh.pads.event(&e);
             match e {
                 Sdl::Quit { .. } => return Ok(Choice::Quit),
-                Sdl::GamepadAdded { which, .. } if sh.pad.is_none() => sh.pad = sh.pads.open(which).ok(),
-                Sdl::GamepadRemoved { which, .. } if sh.pad.as_ref().and_then(|p| p.id().ok()) == Some(which) => sh.pad = None,
                 Sdl::Window { win_event: WindowEvent::FocusLost, .. } => hands.held = false,
                 _ => {}
             }
         }
-        if let Some(p) = sh.read_pad() { hands.pad(&mut nav, p); }
+        if let Some(p) = sh.read_pad(&mut hands.was) { hands.pad(&mut nav, p); }
         // A message has the input to itself until it's put away.
         let (nav, real) = if trouble.is_some() { (Nav::default(), nav) } else { (nav, Nav::default()) };
         let dt = clock.elapsed().as_secs_f32().min(0.1);

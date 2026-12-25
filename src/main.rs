@@ -25,7 +25,8 @@ mod steam;
 use glam::{Mat4, Vec3, vec2, vec3};
 use thunder_brigade::{
     assets::{cach::Archive, cd, inno, jpeg::Tables, page::Book, planet::{self, Planet}, scenario::{Bonus, Scenario}, source::{Later, Source}, survey, ui::Atlas},
-    input::{Intent, PadState, read_pad, steam_handle},
+    input::{Intent, PadState},
+    pads::Pads,
     shape::{AXES, Stock, placed, sections},
     sim::{PLASMA, Class, Command, DT, Event, Outcome, MISSILE, RAIL, Score, Standing, World, forward, right},
     terrain::{CELL, Terrain},
@@ -38,7 +39,7 @@ use options::{Act, Options};
 use saves::Resume;
 use profile::{Facts, Part, Profile};
 use render::{Batch, Camera, Layers, Renderer, Scene, perspective};
-use sdl3::{event::{Event as Sdl, WindowEvent}, gamepad::Gamepad, video::{GLContext, Window}};
+use sdl3::{event::{Event as Sdl, WindowEvent}, video::{GLContext, Window}};
 use std::{fs, path::PathBuf, time::Instant};
 
 const HELP: &str = "thunder-brigade: a native engine that plays from your own copy of the game
@@ -168,8 +169,8 @@ fn missions(s: &Source) -> Vec<String> { s.list().filter(|f| f.0.ends_with(".sce
 
 /// The window, sound output and controller, which outlast any one screen.
 pub struct Shell {
-    pub window: Window, pub video: sdl3::VideoSubsystem, pub pads: sdl3::GamepadSubsystem, pub events: sdl3::EventPump, pub sdl: sdl3::Sdl,
-    pub pad: Option<Gamepad>, _speaker: Option<mixer::Speaker<mixer::Out>>,
+    pub window: Window, pub video: sdl3::VideoSubsystem, pub events: sdl3::EventPump, pub sdl: sdl3::Sdl,
+    pub pads: Pads, _speaker: Option<mixer::Speaker<mixer::Out>>,
     /// For taking a picture of a menu.
     pub shot: Option<String>,
     /// Whether battles are timed.
@@ -202,18 +203,20 @@ impl Shell {
             s.resume()?;
             Ok(mixer::Speaker(s))
         }).map_err(|e| eprintln!("No sound: {e}")).ok() };
-        Ok(Self { window, pads: sdl.gamepad().map_err(err)?, events: sdl.event_pump().map_err(err)?, video, sdl, pad: None, _speaker: speaker, shot: None, profile: false, #[cfg(feature = "steam")] steam })
+        Ok(Self { window, pads: Pads::new(sdl.gamepad().map_err(err)?), events: sdl.event_pump().map_err(err)?, video, sdl, _speaker: speaker, shot: None, profile: false, #[cfg(feature = "steam")] steam })
     }
     /// The controller now, through Steam's own actions if they're in use.
-    fn read_pad(&mut self) -> Option<PadState> {
+    /// `was` is the last state read, and is replaced if another controller has
+    /// taken over.
+    fn read_pad(&mut self, was: &mut PadState) -> Option<PadState> {
         #[cfg(feature = "steam")]
         if let Some(p) = self.steam.as_mut().and_then(|s| s.read()) { return Some(p); }
-        self.pad.as_ref().map(read_pad)
+        self.pads.read(was)
     }
     fn rumble(&mut self, (low, high, ms): (f32, f32, u32)) {
         #[cfg(feature = "steam")]
         if self.steam.as_mut().is_some_and(|s| s.rumble(low, high, ms)) { return; }
-        if let Some(p) = &mut self.pad { let _ = p.set_rumble((low * 65535.0) as u16, (high * 65535.0) as u16, ms); }
+        self.pads.rumble((low * 65535.0) as u16, (high * 65535.0) as u16, ms);
     }
     /// A fresh context for each screen, so dropping it frees all it loaded.
     fn context(&self) -> Res<GLContext> {
@@ -386,16 +389,9 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
             // The map has the mouse to itself.
             let taken = !helm.open() && !offline && map.event(e, &sh.window);
             helm.event(e, &sh.window, taken || map.open);
+            if sh.pads.event(e) { helm.ask(Act::Pause); }
             match e {
                 Sdl::Quit { .. } => return Ok(End::Quit((world.outcome == Outcome::Won).then(|| (helm.score(&world), helm::prizes(&world))))),
-                Sdl::GamepadAdded { which, .. } if sh.pad.is_none() => {
-                    sh.pad = sh.pads.open(*which).ok();
-                    if let Some(p) = &sh.pad { eprintln!("Controller: {}{}", p.name().unwrap_or_default(), if steam_handle(p) != 0 { " (through Steam Input)" } else { "" }); }
-                }
-                Sdl::GamepadRemoved { which, .. } if sh.pad.as_ref().and_then(|p| p.id().ok()) == Some(*which) => {
-                    sh.pad = sh.pads.gamepads().ok().and_then(|l| l.into_iter().find(|i| i != which)).and_then(|i| sh.pads.open(i).ok());
-                    helm.ask(Act::Pause);
-                }
                 // Also covers opening the Steam overlay.
                 Sdl::Window { win_event: WindowEvent::FocusLost, .. } if !offline => helm.ask(Act::Pause),
                 _ => {}

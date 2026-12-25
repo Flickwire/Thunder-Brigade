@@ -73,11 +73,9 @@ fn show(sh: &mut Shell, src: &Source, sound: &Audio, name: &str) -> Result<Left,
     sound.film(film.sound.take());
     let (mut clock, mut shown) = (Clock { start: Instant::now(), heard: 0.0 }, None);
     loop {
-        for e in sh.events.poll_iter() { match e {
+        for e in sh.events.poll_iter() { sh.pads.event(&e); match e {
             Sdl::Quit { .. } => return Ok(Left::Quit),
             Sdl::KeyDown { keycode: Some(Keycode::Escape | Keycode::Return | Keycode::Space), repeat: false, .. } | Sdl::MouseButtonDown { .. } | Sdl::GamepadButtonDown { .. } => return Ok(Left::Skipped),
-            Sdl::GamepadAdded { which, .. } if sh.pad.is_none() => sh.pad = sh.pads.open(which).ok(),
-            Sdl::GamepadRemoved { which, .. } if sh.pad.as_ref().and_then(|p| p.id().ok()) == Some(which) => sh.pad = None,
             _ => {}
         } }
         let t = clock.at(Instant::now(), sound.film_time());
