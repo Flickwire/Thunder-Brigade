@@ -1,13 +1,16 @@
-//! The game's films: AVI files with Cinepak pictures and PCM or IMA ADPCM
-//! sound. The original CD's films use Indeo, which isn't supported.
-use super::audio::Sound;
+//! The game's films: AVI files with Cinepak or Motion JPEG pictures and PCM or
+//! IMA ADPCM sound. The original CD's films use Indeo, which isn't supported, so
+//! importing converts them to Motion JPEG.
+use super::{audio::Sound, jpeg::Tables};
 
 type Res<T> = Result<T, String>;
 fn le16(d: &[u8], o: usize) -> Res<usize> { d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or_else(|| "film ended early".into()) }
 fn le32(d: &[u8], o: usize) -> Res<usize> { Ok(le16(d, o)? | le16(d, o + 2)? << 16) }
 fn be16(d: &[u8], o: usize) -> Res<usize> { d.get(o..o + 2).map(|b| (b[0] as usize) << 8 | b[1] as usize).ok_or_else(|| "film picture ended early".into()) }
 
-pub struct Film { pub w: usize, pub h: usize, pub fps: f32, pub sound: Option<Sound>, data: Vec<u8>, frames: Vec<(usize, usize)>, next: usize, video: Cinepak }
+pub struct Film { pub w: usize, pub h: usize, pub fps: f32, pub sound: Option<Sound>, data: Vec<u8>, frames: Vec<(usize, usize)>, next: usize, video: Codec }
+
+enum Codec { Cinepak(Cinepak), Jpeg(Tables, Vec<u8>) }
 
 impl Film {
     pub fn open(data: Vec<u8>) -> Res<Self> {
@@ -15,7 +18,7 @@ impl Film {
         let all = le32(&data, 4)?.saturating_add(8);
         if all > data.len() { return Err("film is cut short".into()); }
         let (mut frames, mut sound_at) = (vec![], vec![]);
-        let (mut size, mut fps, mut fmt, mut kind) = (None, 15.0, None, [0u8; 4]);
+        let (mut size, mut fps, mut fmt, mut kind, mut jpeg) = (None, 15.0, None, [0u8; 4], false);
         // Lists are walked in place, since what's in them is all that matters.
         let mut o = 12;
         while o + 8 <= all {
@@ -26,7 +29,7 @@ impl Film {
             let d = data.get(at..end).ok_or("film ended early")?;
             match id {
                 b"strh" => { kind.copy_from_slice(d.get(..4).ok_or("film header ended early")?); if &kind == b"vids" { fps = le32(d, 24)? as f32 / le32(d, 20)?.max(1) as f32; } }
-                b"strf" if &kind == b"vids" => { if !d.get(16..20).is_some_and(|c| c.eq_ignore_ascii_case(b"cvid")) { return Err("this film uses a codec I can't play".into()); } size = Some((le32(d, 4)?, le32(d, 8)?)); }
+                b"strf" if &kind == b"vids" => { jpeg = match d.get(16..20).map(|c| c.to_ascii_lowercase()).as_deref() { Some(b"cvid") => false, Some(b"mjpg") => true, _ => return Err("this film uses a codec I can't play".into()) }; size = Some((le32(d, 4)?, le32(d, 8)?)); }
                 b"strf" if &kind == b"auds" => fmt = Some((le16(d, 0)?, le16(d, 2)?, le32(d, 4)?, le16(d, 12)?, le16(d, 14)?)),
                 b"00dc" | b"00db" | b"01dc" => frames.push((at, end)),
                 b"01wb" | b"00wb" => sound_at.push((at, end)),
@@ -43,7 +46,7 @@ impl Film {
             let samples = match (tag, bits) { (1, 16) => raw.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect(), (0x11, 4) => ima(&raw, ch, align), _ => return None };
             Some(Sound { rate: rate as u32, channels: ch, samples, looped: false, range: f32::MAX, level: 0.0 })
         });
-        Ok(Self { w, h, fps, sound, data, frames, next: 0, video: Cinepak::new(w, h) })
+        Ok(Self { w, h, fps, sound, data, frames, next: 0, video: if jpeg { Codec::Jpeg(Tables::default(), vec![0; w * h * 3]) } else { Codec::Cinepak(Cinepak::new(w, h)) } })
     }
     pub fn len(&self) -> usize { self.frames.len() }
     pub fn is_empty(&self) -> bool { self.frames.is_empty() }
@@ -55,10 +58,19 @@ impl Film {
         while self.next <= n && self.next < self.frames.len() {
             let (a, b) = self.frames[self.next];
             self.next += 1;
-            // An empty chunk repeats the last picture.
-            if b > a { self.video.decode(&self.data[a..b])?; }
+            match &mut self.video {
+                // An empty chunk repeats the last picture.
+                _ if a == b => {}
+                Codec::Cinepak(c) => c.decode(&self.data[a..b])?,
+                // Each stands alone, so any that are late can be left out.
+                Codec::Jpeg(..) if self.next <= n && self.frames.get(self.next).is_some_and(|f| f.1 > f.0) => {}
+                Codec::Jpeg(t, rgb) => {
+                    let p = t.decode(&self.data[a..b])?.filter(|p| (p.w, p.h) == (self.w, self.h) && p.planes.len() == 3).ok_or("film picture has the wrong shape")?;
+                    *rgb = p.rgb();
+                }
+            }
         }
-        Ok(&self.video.rgb)
+        Ok(match &self.video { Codec::Cinepak(c) => &c.rgb, Codec::Jpeg(_, rgb) => rgb })
     }
 }
 
@@ -210,6 +222,11 @@ mod tests {
             b[i] = v;
             if let Ok(mut f) = Film::open(b) { f.seconds(); let _ = f.frame(f.len()); }
         } }
+    }
+    #[test]
+    fn converted_films_must_hold_jpegs() {
+        // Cinepak data that claims to be Motion JPEG opens, but doesn't play.
+        assert!(Film::open(film(b"MJPG", 1, 16, &[])).unwrap().frame(0).is_err());
     }
     #[test]
     fn a_picture_of_one_block() {

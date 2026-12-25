@@ -115,12 +115,19 @@ fn unpack(installer: &std::path::Path) -> Res<PathBuf> {
     let mut shown = (String::new(), 0);
     let mut show = |what: &str, f: f32| { let n = (what.to_string(), (f * 100.0) as u32); if n != shown { eprint!("{}\r{what} {}%", if n.0 != shown.0 && !shown.0.is_empty() { "\n" } else { "" }, n.1); shown = n; } };
     let r = if inno::is_installer(installer) { inno::unpack(installer, &new, |f| show("Unpacking", f)).map(|_| None) }
-        else { Source::open(installer).map_err(text).and_then(|s| cd::unpack(&s, &new, &mut show)).map(|n| Some(n.1)) };
+        else { Source::open(installer).map_err(text).and_then(|s| cd::unpack(&s, &new, &mut show).map(|n| Some((n.1, cd::films(&s, &new, "ffmpeg", &mut show))))) };
     eprintln!();
     match r {
         Err(e) => { let _ = fs::remove_dir_all(&new); return Err(e); }
-        Ok(Some(0)) => println!("No music found: it's in the CD's audio tracks, so it needs a raw image (.bin or .img) of the whole disc."),
-        _ => {}
+        Ok(Some((music, films))) => {
+            if music == 0 { println!("No music found: it's in the CD's audio tracks, so it needs a raw image (.bin or .img) of the whole disc."); }
+            match films {
+                cd::Films::NoConverter => println!("Films left out: the CD's need converting. To have them, install FFmpeg and import again."),
+                cd::Films::Failed => println!("Some films were left out: FFmpeg couldn't convert them."),
+                _ => {}
+            }
+        }
+        Ok(None) => {}
     }
     if done.exists() { fs::remove_dir_all(&done).map_err(text)?; }
     // Virus scanners on Windows can hold on to new files for a moment.

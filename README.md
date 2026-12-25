@@ -25,7 +25,9 @@ voices, and adds widescreen, sharp interface art up to 4K, and modern controller
 | Already installed somewhere | The game's folder |
 
 The CD's music is in audio tracks, which a plain `.iso` leaves out, so use a raw
-image of the whole disc if you want it.
+image of the whole disc if you want it. Its films use an old format (Indeo), so they
+are converted as you import, if you have [FFmpeg](https://ffmpeg.org) installed.
+Without it you get everything but the films; install it and import again to add them.
 
 **2. Get this engine.** Download it from [Releases](../../releases), or [build it](#build).
 
@@ -108,7 +110,7 @@ rules and numbers. It hasn't been played widely yet, so expect rough edges.
 | The original's menus, voiced briefings and debriefings, map view, guided training | Detail level and video mode; controller buttons are rebound in Steam |
 | Saving in battle, scenario ratings, volumes, and the original's key layout | Saves from the original can't be loaded |
 | Original sound effects, speech and music | |
-| Company logos, intro and ending films from the ZOOM edition | The original CD's films, which use a codec (Indeo) that isn't supported yet |
+| Company logos, intro and ending films | Those on the original CD need [FFmpeg](https://ffmpeg.org) when you import it |
 | Controllers, rumble, mouse and keyboard | Native Steam Input actions are [experimental](#steam-input-actions-experimental) |
 
 Made on purpose to be different: widescreen and high resolutions, smooth drawing at

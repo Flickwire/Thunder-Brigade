@@ -126,9 +126,11 @@ AVI files, 512×384 at 15 pictures a second. Sound chunks (`01wb`) are PCM in
 | ZOOM | Cinepak (`cvid`) |
 | Original CD | Indeo 3 (`IV32`) for `Imagic`, Indeo 5 (`IV50`) for the rest |
 
+Importing a CD converts its films to Motion JPEG (`MJPG`) with FFmpeg.
+
 - An empty picture chunk repeats the last picture.
-- ZOOM's intro has 44 fewer pictures than the CD's, all missing from the end, so
-  its sound runs on for three seconds over black.
+- The CD's intro ends with 44 empty chunks, which hold its last picture for the three
+  seconds its sound runs on. ZOOM's leaves them out, to the same effect.
 - **Cinepak**, big-endian: u8 flags, u24 size, u16 width, height, strip count. Each
   strip: u16 type, size, top, left, bottom, right, then chunks of u16 type, u16
   size. Types 0x20 to 0x27 fill the two books of 2×2 blocks, and 0x30 to 0x32 pick

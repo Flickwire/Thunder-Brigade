@@ -1,8 +1,8 @@
 //! Reads the original 1998 CD: game files from its InstallShield 5 cabinet,
 //! without running the installer, and music from its audio tracks.
-use super::source::Source;
+use super::{film::Film, source::Source};
 use miniz_oxide::inflate::decompress_to_vec_with_limit;
-use std::{fs::{self, File}, io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write}, path::Path};
+use std::{fs::{self, File}, io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write}, path::Path, process::{Command, Stdio}};
 
 const RAW: usize = 2352;
 const SYNC: [u8; 12] = [0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0];
@@ -112,6 +112,37 @@ pub fn unpack(s: &Source, out: &Path, mut progress: impl FnMut(&str, f32)) -> Re
     Ok((all.len(), found.len()))
 }
 
+/// What became of the disc's films.
+#[derive(Debug, PartialEq)]
+pub enum Films { None, Converted, NoConverter, Failed }
+
+/// Converts the disc's films, which use codecs that I can't play, with the FFmpeg
+/// program if there is one. They aren't essential, so nothing here stops an import.
+pub fn films(s: &Source, out: &Path, ffmpeg: &str, mut progress: impl FnMut(&str, f32)) -> Films {
+    let list: Vec<String> = s.list().map(|f| f.0.to_string()).filter(|f| f.starts_with("movies/") && f.ends_with(".avi")).collect();
+    if list.is_empty() { return Films::None; }
+    let quiet = |c: &mut Command| c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    if !quiet(Command::new(ffmpeg).arg("-version")) { return Films::NoConverter; }
+    let dir = out.join("Movies");
+    let one = |f: &String| -> Option<()> {
+        let (from, to) = (dir.join("converting"), dir.join(f.rsplit('/').next()?));
+        fs::create_dir_all(&dir).ok()?;
+        fs::write(&from, s.read(f).ok()?).ok()?;
+        let mut c = Command::new(ffmpeg);
+        c.args(["-nostdin", "-y", "-f", "avi", "-i"]).arg(&from).args(["-map", "0:v:0", "-map", "0:a:0?", "-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", "yuvj420p", "-c:a", "copy", "-f", "avi"]).arg(&to);
+        let done = quiet(&mut c) && fs::read(&to).ok().and_then(|d| Film::open(d).ok()?.frame(0).ok().map(|_| ())).is_some();
+        let _ = fs::remove_file(&from);
+        if !done { let _ = fs::remove_file(&to); }
+        done.then_some(())
+    };
+    let mut good = true;
+    for (i, f) in list.iter().enumerate() {
+        good &= one(f).is_some();
+        progress("Converting films", (i + 1) as f32 / list.len() as f32);
+    }
+    if good { Films::Converted } else { Films::Failed }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +168,22 @@ mod tests {
         assert_eq!((e.len(), e[0].path.as_str()), (1, "Planets/a.lcs"));
         assert_eq!(extract(&d, &e[0]).unwrap(), b"hello disc");
         for i in 0..d.len() { for v in [0, 0x7f, 0xff] { let mut b = d.clone(); b[i] = v; if let Ok(l) = cabinet(&b) { for e in &l { let _ = extract(&b, e); } } } }
+    }
+    #[test]
+    fn films_are_optional() {
+        let dir = std::env::temp_dir().join(format!("thunder-brigade-films-{}", std::process::id()));
+        let (disc, out) = (dir.join("disc"), dir.join("out"));
+        fs::create_dir_all(&disc).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        let run = |p: &str| films(&Source::open(&disc).unwrap(), &out, p, |_, _| ());
+        assert_eq!(run("no such program"), Films::None);
+        fs::create_dir_all(disc.join("Movies")).unwrap();
+        fs::write(disc.join("Movies/Intro.avi"), b"not a film").unwrap();
+        assert_eq!(run("no such program"), Films::NoConverter);
+        // Whether or not FFmpeg is here, a broken film leaves nothing behind.
+        assert!(matches!(run("ffmpeg"), Films::Failed | Films::NoConverter));
+        assert!(fs::read_dir(out.join("Movies")).map_or(0, |d| d.count()) == 0);
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn music_starts_after_silence() {

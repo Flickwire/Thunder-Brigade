@@ -27,8 +27,8 @@ fn everything_decodes() {
     for n in m.names.keys().filter(|n| !n.starts_with("HyperText") && !n.ends_with("Font") && *n != "LaserDot") { image::frames(m.named(n).unwrap()).unwrap_or_else(|e| panic!("{n}: {e}")); }
 }
 
-/// All four films must play to the end. The CD's use a codec we don't have, and
-/// a copy may have none at all.
+/// All four films must play to the end. The CD's own use a codec we don't have,
+/// until they are converted, and a copy may have none at all.
 #[test]
 fn films_decode() {
     let Some(s) = game() else { return };
