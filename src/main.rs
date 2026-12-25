@@ -364,7 +364,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
         if let Some(i) = command && !paused {
             world.command = [Command::FireAtWill, Command::GroupFire, Command::CoverMe, Command::CeaseFire][i];
             world.orders.clear();
-            secondary = (format!("Wingmen: {}", world.command.label()), 2.5);
+            secondary = (world.command.label().to_string(), 2.5);
             sound.play("WrapperMenuSelect", 0.5);
         }
         while acc >= DT || !happened.is_empty() {

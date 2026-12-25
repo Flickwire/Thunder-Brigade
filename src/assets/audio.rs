@@ -75,12 +75,13 @@ mod tests {
     fn effect_header() {
         let mut d = vec![0, 0, 1];
         for v in [2u32, 22050, 60000, 0, 0] { d.extend(v.to_le_bytes()); }
-        d.truncate(22);
-        d.extend(5000f32.to_le_bytes());
-        d.push(0);
+        d.truncate(15);
+        d.extend((-600i32).to_le_bytes());
+        d.extend(6400f32.to_le_bytes());
+        d.extend([0; 4]);
         d.extend([128, 255]);
         let s = effect(&d).unwrap();
-        assert_eq!((s.rate, s.channels, s.looped, s.range, &s.samples[..]), (22050, 1, true, 5000.0, &[0, 127 << 8][..]));
+        assert_eq!((s.rate, s.channels, s.looped, s.range, s.level, &s.samples[..]), (22050, 1, true, 100.0, -6.0, &[0, 127 << 8][..]));
         assert!(effect(&d[..28]).is_err());
     }
 }

@@ -454,7 +454,7 @@ pub enum Event {
 /// Formation orders, as on the manual's wingman menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Command { #[default] FireAtWill, GroupFire, CoverMe, CeaseFire }
-impl Command { pub fn label(self) -> &'static str { match self { Self::FireAtWill => "Fire at will", Self::GroupFire => "Group fire", Self::CoverMe => "Cover me", Self::CeaseFire => "Cease fire" } } }
+impl Command { pub fn label(self) -> &'static str { match self { Self::FireAtWill => "Formation, Fire at will", Self::GroupFire => "Formation, Group fire", Self::CoverMe => "Formation, Cover leader", Self::CeaseFire => "Formation, Cease fire" } } }
 /// Orders to a single wingman, given from the map.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Order { FlyTo(Vec3), Sentry(Vec3), Attack(u32) }

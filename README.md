@@ -85,20 +85,24 @@ report what you find. The program isn't signed, so Windows may warn about it.
 
 ## What works
 
-This is an early version. The campaign can be played, but it hasn't been tuned
-against the original or tested widely.
+Damage, handling, sensors, scoring and the computer's tanks follow the original's own
+rules and numbers. It hasn't been played widely yet, so expect rough edges.
 
 | Works | Missing or different |
 | --- | --- |
-| All 12 planets, tanks, buildings and wrecks | Water animation, moving parts, some multi-part buildings |
-| 30-mission campaign with ranks and medals, 8 single scenarios, instant action | Guided lessons in the training mission |
-| Mission scripts, enemy plans, wingmen, all six weapons | Damage, handling and enemy skill are estimates, not the original's numbers |
-| Main menu, voiced briefings and debriefings, difficulty levels | Map view, mission editor, saving in mid-battle |
-| Original sound effects, speech and music | Films |
-| Controllers, rumble, mouse and keyboard | Multiplayer; native Steam Input actions are [experimental](#steam-input-actions-experimental) |
+| All 12 planets, tanks, buildings with working doors and turrets | |
+| 30-mission campaign with ranks and medals, 8 single scenarios, instant action | Multiplayer, scenario editor |
+| Mission scripts, enemy commanders, wingmen with orders, all six weapons | |
+| Menus, voiced briefings and debriefings, map view, saving in battle, guided training | |
+| Original sound effects, speech and music | |
+| Company logos, intro and ending films from the ZOOM edition | The original CD's films, which use a codec (Indeo) that isn't supported yet |
+| Controllers, rumble, mouse and keyboard, with the original's key layout or a modern one | Native Steam Input actions are [experimental](#steam-input-actions-experimental) |
 
-Any key or button skips a film. To go straight to the menu every time, start with
-`--nointro`, or set `DisableIntro=1` in the copy's `tbrigade.ini`.
+Made on purpose to be different: widescreen and high resolutions, smooth drawing at
+any frame rate, mouse aiming, controller support, and a zoom for precise aim.
+
+Esc, Enter, Space or a click skips a film. To go straight to the menu every time, start
+with `--nointro`, or set `DisableIntro=1` in the copy's `tbrigade.ini`.
 
 Not working on your copy? Please open an issue saying which edition you have, and
 paste the output of `thunder-brigade survey`.
@@ -137,12 +141,14 @@ released builds don't have this option on.
 
 ## How it was made
 
-By studying the data files and the printed manual. The game's program was not
-disassembled or decompiled. The file formats are written up in
-[FORMATS.md](FORMATS.md).
+From the data files, the printed manual, and the original running side by side with
+this engine. Its program was also disassembled and decompiled, to learn the rules and
+numbers that can't be seen from outside, such as how damage is shared between armour
+plates. No code from it is here: everything in this repository was written for it. The
+file formats are written up in [FORMATS.md](FORMATS.md).
 
 **Contributing:** please don't submit game files, extracts from them, or code
-derived from disassembling the original.
+copied or translated from the original program.
 
 ## Legal
 

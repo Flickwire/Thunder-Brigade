@@ -1,5 +1,6 @@
 //! Checks against a real copy. Skipped unless these point at one:
-//! THUNDER_BRIGADE_GAME (installed folder) and THUNDER_BRIGADE_SETUP (ZOOM installer).
+//! THUNDER_BRIGADE_GAME (installed folder), THUNDER_BRIGADE_SETUP (ZOOM installer),
+//! THUNDER_BRIGADE_CD (image of the CD) and THUNDER_BRIGADE_PROGRAM (its TBrigade.exe).
 use thunder_brigade::assets::{audio, cach::Archive, film::Film, image, inno, model::Model, planet::Planet, scenario::Scenario, source::Source};
 use std::path::Path;
 
@@ -160,4 +161,37 @@ fn ground_matches_the_unpacked_maps() {
     }
     println!("{checked} tiles match; {near} heights a step off");
     assert!(near * 50 < checked * 4096);
+}
+
+/// What we say must be what the original says, letter for letter. Anything the
+/// original has no words for is listed here.
+#[test]
+fn wording_matches_the_original() {
+    // Controllers, widescreen, importing and the like came later.
+    const OURS: &[&str] = &[];
+    // ZOOM's TBrigade.exe is packed, so this needs the one from the CD.
+    let (Some(s), Some(exe)) = (game(), std::env::var_os("THUNDER_BRIGADE_PROGRAM")) else { return };
+    let mut theirs = std::fs::read(exe).unwrap();
+    theirs.extend(s.read("wrapper.dat").unwrap());
+    let known: std::collections::HashSet<&[u8]> = theirs.split(|b| !(32..127).contains(b)).filter(|t| !t.is_empty()).collect();
+    let mut missing = vec![];
+    for file in ["ai", "bar", "helm", "holo", "hud", "kit", "map", "menu", "options", "pages", "report", "saves", "sim", "training"] {
+        let Ok(text) = std::fs::read_to_string(format!("{}/src/{file}.rs", env!("CARGO_MANIFEST_DIR"))) else { continue };
+        let code = text.split("#[cfg(test)]").next().unwrap();
+        for line in code.lines().map(|l| l.split("//").next().unwrap()) {
+            for (i, t) in line.split('"').enumerate().filter(|(i, _)| i % 2 == 1) {
+                // Names of pictures, sounds and files have no spaces; formatted text is
+                // checked piece by piece.
+                let _ = i;
+                for piece in t.split(['{', '}']).step_by(2).map(str::trim) {
+                    let words = piece.split_whitespace().count() > 1 || (piece.len() > 3 && piece.ends_with([':', '.', '!', '?']));
+                    if !words || !piece.contains(|c: char| c.is_ascii_lowercase()) || OURS.contains(&piece) { continue; }
+                    if !known.iter().any(|k| k.windows(piece.len()).any(|w| w == piece.as_bytes())) { missing.push(format!("{file}: {piece}")); }
+                }
+            }
+        }
+    }
+    missing.sort();
+    missing.dedup();
+    assert!(missing.is_empty(), "not in the original:\n{}", missing.join("\n"));
 }
