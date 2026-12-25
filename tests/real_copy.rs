@@ -76,7 +76,7 @@ fn drafts_keep_and_agree() {
 fn films_decode() {
     let Some(s) = game() else { return };
     for f in s.list().map(|f| f.0).filter(|f| f.ends_with(".avi")) {
-        let d = s.read(f).unwrap();
+        let d = s.read(&f).unwrap();
         // Losing the end is noticed, rather than played up to.
         assert!(Film::open(d[..d.len() - 1000].to_vec()).is_err(), "{f}");
         let mut film = match Film::open(d) { Err(e) if e.contains("codec") => continue, r => r.unwrap_or_else(|e| panic!("{f}: {e}")) };
@@ -104,7 +104,7 @@ fn installer_matches_the_installed_folder() {
     let n = inno::unpack(Path::new(&setup), &out, |_| {}).unwrap();
     let t = Source::open(&out).unwrap();
     assert!(n >= 600);
-    for (f, _) in s.list().filter(|f| !f.0.ends_with(".exe")) { assert!(t.read(f).is_ok_and(|d| d == s.read(f).unwrap()), "{f}"); }
+    for (f, _) in s.list().filter(|f| !f.0.ends_with(".exe")) { assert!(t.read(&f).is_ok_and(|d| d == s.read(&f).unwrap()), "{f}"); }
     std::fs::remove_dir_all(out).unwrap();
 }
 
@@ -167,7 +167,7 @@ fn original_disc_matches_the_installed_folder() {
     assert!(cd::is_original(&disc));
     let (files, tracks) = cd::unpack(&disc, None, &out, |_, _| ()).unwrap();
     let got = Source::open(&out).unwrap();
-    let differ: Vec<String> = got.list().filter(|f| !f.0.starts_with("music/")).filter(|f| have.read(f.0).unwrap() != got.read(f.0).unwrap()).map(|f| f.0.to_string()).collect();
+    let differ: Vec<String> = got.list().filter(|f| !f.0.starts_with("music/")).filter(|f| have.read(&f.0).unwrap() != got.read(&f.0).unwrap()).map(|f| f.0.to_string()).collect();
     std::fs::remove_dir_all(&out).unwrap();
     assert_eq!((files, tracks), (570, 9));
     // Two editor maps and one art archive were revised between releases.
@@ -226,7 +226,7 @@ fn wording_matches_the_original() {
         // Only printed in a terminal.
         "Your campaign record (", ") can't be read:", "Invalid training script file training.ini",
         // Files.
-        "instant action", "campaign scenarios/", "single player", "single player scenarios/instant action", "single player scenarios/venetrop domination",
+        "instant action", "scenario templates/", "campaign scenarios/", "single player", "single player scenarios/instant action", "single player scenarios/venetrop domination",
     ];
     // ZOOM's TBrigade.exe is packed, so this needs the one from the CD.
     let (Some(s), Some(exe)) = (game(), std::env::var_os("THUNDER_BRIGADE_PROGRAM")) else { return };
@@ -234,7 +234,7 @@ fn wording_matches_the_original() {
     theirs.extend(s.read("wrapper.dat").unwrap());
     let known: std::collections::HashSet<&[u8]> = theirs.split(|b| !(32..127).contains(b)).filter(|t| !t.is_empty()).collect();
     let mut missing = vec![];
-    for file in ["ai", "bar", "helm", "holo", "hud", "kit", "map", "menu", "options", "pages", "report", "saves", "sim", "training"] {
+    for file in ["editor/mod", "editor/menus", "editor/plan", "editor/pad", "editor/windows", "ai", "bar", "helm", "holo", "hud", "kit", "map", "menu", "options", "pages", "report", "saves", "sim", "training"] {
         let Ok(text) = std::fs::read_to_string(format!("{}/src/{file}.rs", env!("CARGO_MANIFEST_DIR"))) else { continue };
         let code = text.split("#[cfg(test)]").next().unwrap();
         for line in code.lines().map(|l| l.split("//").next().unwrap()) {
