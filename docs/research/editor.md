@@ -56,7 +56,7 @@ what this engine does differently. Everything is laid out on a 640x480 screen; c
 - **New Scenario:** the files in `Scenario Templates`, six rows at a time, with scroll buttons. **Load Scenario:** the
   same for scenarios. **Save Scenario:** the same, with a last row `<new>` that takes a name.
 - **Scenario Options**, one set for all sides: a box for the description, *Regenerate tanks*, *Installation
-  regeneration time* (a slider: *Instant*, then seconds, *1 minute*, minutes, up to *Off*), *Disclose targets*,
+  regeneration time* (a slider: *Instant*, 15, 30 and 45 seconds, 1 to 29 minutes, *Off*), *Disclose targets*,
   *Disclose installations*, *Disclose vehicles*, and *OK*. The cross leaves everything as it was.
 - **Scenario Summary:** the description, and with *More* the table that the battle's summary has.
 - **Object Info:** the information page about the selected kind of object, with its turning model.

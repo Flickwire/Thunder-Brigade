@@ -22,7 +22,13 @@ const ROWS: usize = 6;
 /// The most that can be typed into a description.
 const LONGEST: usize = 1000;
 /// Where the slider can stop, in seconds; the last is never.
-const STEPS: [Option<f32>; 17] = [Some(0.0), Some(10.0), Some(20.0), Some(30.0), Some(40.0), Some(50.0), Some(60.0), Some(120.0), Some(180.0), Some(240.0), Some(300.0), Some(360.0), Some(420.0), Some(480.0), Some(540.0), Some(600.0), None];
+const STEPS: [Option<f32>; 34] = {
+    let mut v = [None; 34];
+    let mut i = 0;
+    // Quarters of a minute up to the first, then whole ones up to 29.
+    while i < 33 { v[i] = Some(if i < 4 { i as f32 * 15.0 } else { (i - 3) as f32 * 60.0 }); i += 1; }
+    v
+};
 
 pub enum Sheet { New, Load, Save, Options, Summary, /// About a kind of object.
     Info(String), /// Save changes? What was asked for comes after.
@@ -659,11 +665,11 @@ mod tests {
         s.ok();
         assert!(form(&s).1.regen_tanks);
         s.y(1);
-        for _ in 0..20 { s.x(1); }
+        for _ in 0..40 { s.x(1); }
         assert_eq!(form(&s).1.regen_buildings, None);
         s.x(-1);
         s.x(-1);
-        assert_eq!(form(&s).1.regen_buildings, Some(540.0));
+        assert_eq!(form(&s).1.regen_buildings, Some(28.0 * 60.0));
         for i in 3..6 { s.y(1); let old = form(&s).1; s.ok(); assert!(form(&s).1 != old && form(&s).0 == i); }
         s.y(1);
         s.y(1);
@@ -706,9 +712,9 @@ mod tests {
     }
     #[test]
     fn the_slider_reads_as_the_original_words_it() {
-        let want = ["Instant", " 10 seconds", " 20 seconds", " 30 seconds", " 40 seconds", " 50 seconds", " 1 minute", " 2 minutes"];
-        assert_eq!(STEPS[..8].iter().map(|&s| time(s)).collect::<Vec<_>>(), want);
-        assert_eq!((time(None), time(Some(600.0)), time(Some(90.0))), ("Off".into(), " 10 minutes".into(), " 90 seconds".into()));
+        let want = ["Instant", " 15 seconds", " 30 seconds", " 45 seconds", " 1 minute", " 2 minutes"];
+        assert_eq!(STEPS[..6].iter().map(|&s| time(s)).collect::<Vec<_>>(), want);
+        assert_eq!((time(None), time(STEPS[32]), time(Some(90.0))), ("Off".into(), " 29 minutes".into(), " 90 seconds".into()));
         // A time between two stops goes to the next one either way.
         let mut f = Form { rules: Rules { regen_buildings: Some(90.0), ..Default::default() }, focus: SLIDER, text: vec![], at: 0, first: 0, grip: false };
         f.nudge(1);
