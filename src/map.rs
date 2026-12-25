@@ -9,7 +9,7 @@ use sdl3::{event::Event as Sdl, keyboard::Keycode, mouse::MouseButton, video::Wi
 use thunder_brigade::{
     assets::{planet::Picture, scenario::{Page, Scenario, coords}, ui::Atlas},
     input::PadState,
-    sim::{Class, Command, Gear, Order, Unit, World, to_engine},
+    sim::{Class, Command, Order, Unit, World, to_engine},
     terrain::CELL,
 };
 use std::{sync::mpsc, thread};
@@ -84,19 +84,8 @@ fn symbol(kind: &str, vehicle: bool) -> usize {
     match rest { "Command" => 0, "Depot" => 1, "Spaceship" => 2, "Sensor" => 3, "Turret" => 4, "Launcher" => 5, _ => 6 }
 }
 
-/// How far a unit uncovers the map, in cells: tables from the original.
-fn sight(u: &Unit) -> f32 {
-    let k = u.kind.as_str();
-    75.0 * match u.class {
-        Class::Vehicle if u.works(Gear::Sensor) == 0.0 => 0.0,
-        Class::Vehicle => match (k, k.get(..3)) {
-            ("TTS+", _) => 1.8 / 1.3, (_, Some("UTS")) => 1.5 / 1.3, (_, Some("MTS" | "MTB" | "MTH" | "MTD")) => 1.2 / 1.3,
-            (_, Some("TTS" | "TTB" | "TTH" | "TTD")) => 1.0 / 1.3, (_, Some("UTB" | "UTH" | "UTD")) => 0.9 / 1.3, _ => 0.3,
-        },
-        _ if k.ends_with("Sensor") => 2.0,
-        _ => 0.0,
-    }
-}
+/// How far a unit uncovers the map, in cells: less than its sensors reach.
+fn sight(u: &Unit) -> f32 { if u.class == Class::Vehicle && u.gear[2] == 0 { 0.0 } else { u.sight * 75.0 } }
 
 /// All there is to show in battle.
 fn marks(w: &World, flags: &[Vec2]) -> Vec<Mark> {
@@ -107,7 +96,7 @@ fn marks(w: &World, flags: &[Vec2]) -> Vec<Mark> {
     out.extend(of(false, false).chain(&w.wrecks).filter(|u| w.known.contains(&u.id)).map(|u| Mark::unit(u, p.team, w.visible.contains(&u.id))));
     out.extend(of(true, false).map(|u| Mark::unit(u, p.team, true)));
     out.extend(of(false, true).filter(|u| w.visible.contains(&u.id)).map(|u| Mark::unit(u, p.team, true)));
-    out.extend(w.strikes.iter().filter(|s| s.team == p.team).map(|s| Mark { look: Look::Own, kind: 12, ..Mark::flag(cell(s.pos.lerp(s.from, s.eta / s.total.max(0.1)))) }));
+    out.extend(w.strikes.iter().filter(|s| s.team == p.team).map(|s| Mark { look: Look::Own, kind: 12, ..Mark::flag(cell(s.at)) }));
     out.extend(of(true, true).map(|u| Mark::unit(u, p.team, true)));
     // Bearings run clockwise from north.
     let dir = (-p.yaw / std::f32::consts::TAU * 16.0).round().rem_euclid(16.0) as usize % 16;
