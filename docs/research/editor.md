@@ -55,7 +55,7 @@ what this engine does differently. Everything is laid out on a 640x480 screen; c
 
 - **New Scenario:** the files in `Scenario Templates`, six rows at a time, with scroll buttons. **Load Scenario:** the
   same for scenarios. **Save Scenario:** the same, with a last row `<new>` that takes a name.
-- **Scenario Options**, for the side being edited: a box for the description, *Regenerate tanks*, *Installation
+- **Scenario Options**, one set for all sides: a box for the description, *Regenerate tanks*, *Installation
   regeneration time* (a slider: *Instant*, then seconds, *1 minute*, minutes, up to *Off*), *Disclose targets*,
   *Disclose installations*, *Disclose vehicles*, and *OK*. The cross leaves everything as it was.
 - **Scenario Summary:** the description, and with *More* the table that the battle's summary has.
@@ -90,7 +90,8 @@ actions, triggers, plans, paths, places, the score to beat, and the names and sk
   else stay as they were, byte for byte.
 - **A moved wingman keeps its place**, as `Location=` naming a `#Location` of its own (`Wingman-1`),
   which the original accepts.
-- **Options are kept for each side**, as the files allow.
+- **Only the options that were changed are set for all sides.** Missions whose sides differ in the others keep
+  that.
 - **The game's own files stay as they are.** Scenarios are saved in a folder of the player's own, and one with the same
   name takes the place of the original's in the lists.
 - **A group of several tanks stays a group**, as orders and triggers may name it. Moving or marking one of its tanks

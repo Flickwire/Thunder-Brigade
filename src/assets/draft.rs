@@ -229,16 +229,15 @@ impl Draft {
         self.scan();
     }
 
-    pub fn rules(&self, team: u8) -> Rules {
+    /// One set for all sides, as in the original, which shows the last side's.
+    pub fn rules(&self) -> Rules {
         let all = self.sections();
         let mut description = String::new();
         if let Some(s) = all.iter().find(|s| s.kind == "Description") {
             for l in self.lines[s.lines.start + 1..s.lines.end].iter().filter_map(Line::content) { description.push_str(quoted(l)); }
         }
         let mut r = Rules { description: unescape(&description), disclose_targets: true, ..Default::default() };
-        // A side that isn't there yet starts with what the others have.
-        let of = |s: &&Section| s.kind == "Federation" && side(&s.name) == team.min(2);
-        if let Some(s) = all.iter().rfind(of).or_else(|| all.iter().rfind(|s| s.kind == "Federation")) {
+        if let Some(s) = all.iter().rfind(|s| s.kind == "Federation") {
             let num = |k: &str| number(self.get(s.lines.clone(), k));
             let yes = |k: &str| num(k).is_some_and(|v| v != 0.0);
             (r.disclose_targets, r.disclose_buildings, r.disclose_vehicles) = (num("DiscloseTargets") != Some(0.0), yes("DiscloseInstallations"), yes("DiscloseVehicles"));
@@ -248,8 +247,10 @@ impl Draft {
         r
     }
 
-    pub fn set_rules(&mut self, team: u8, r: &Rules) {
-        let (team, old) = (team.min(2), self.rules(team));
+    /// What was changed is changed for every side. Where sides differ in the rest,
+    /// they still do.
+    pub fn set_rules(&mut self, r: &Rules) {
+        let old = self.rules();
         if r.description != old.description { self.describe(&r.description); }
         let flag = |v: bool| if v { "1" } else { "0" }.to_string();
         let keys = [
@@ -261,9 +262,9 @@ impl Draft {
         ];
         for (k, differs, v) in keys {
             if !differs { continue; }
-            if !self.sections().iter().any(|s| s.kind == "Federation" && side(&s.name) == team) { self.add_federation(team); }
-            let Some(s) = self.sections().into_iter().rfind(|s| s.kind == "Federation" && side(&s.name) == team) else { continue };
-            self.set_line(s.lines, &[k], Some(format!("{k}={v}")), None);
+            if !self.sections().iter().any(|s| s.kind == "Federation") { self.add_federation(self.pilot().0); }
+            // From the last one, as lines may be added.
+            for s in self.sections().into_iter().rev().filter(|s| s.kind == "Federation") { self.set_line(s.lines, &[k], Some(format!("{k}={v}")), None); }
         }
         self.scan();
     }
@@ -340,7 +341,7 @@ impl Draft {
     }
 
     fn add_federation(&mut self, team: u8) {
-        let r = self.rules(team);
+        let r = self.rules();
         let all = self.sections();
         // Before the next side, or else before what follows the sides.
         let next = all.iter().position(|s| s.kind == "Federation" && side(&s.name) > team).or_else(|| {
@@ -629,16 +630,16 @@ mod tests {
         agrees(&d);
         d.set_pilot(0, "UTB");
         assert!(!d.changed());
-        let old = d.rules(0);
+        let old = d.rules();
         assert_eq!((old.description.as_str(), old.regen_tanks, old.regen_buildings), ("Old words.\nMore.", true, None));
-        d.set_rules(0, &old);
-        d.set_rules(2, &d.rules(2));
+        d.set_rules(&old);
+        d.set_rules(&d.rules());
         assert!(!d.changed());
-        d.set_rules(0, &Rules { disclose_vehicles: true, regen_buildings: Some(60.0), ..old.clone() });
+        d.set_rules(&Rules { disclose_vehicles: true, regen_buildings: Some(60.0), ..old.clone() });
         assert_eq!(text(&d), TEXT.replace("RegenerateTanks=1\r\n", "RegenerateTanks=1\r\nDiscloseVehicles=1\r\nInstallationRegenTime=60\r\n"));
         let long = format!("Say \"go\" \\ \u{2014} \u{e9}\u{4e00}\n{}{}", "word ".repeat(30), "x".repeat(150));
-        d.set_rules(0, &Rules { description: long, ..d.rules(0) });
-        assert_eq!(d.rules(0).description, format!("Say \"go\"  - \u{e9}?\n{}{}", "word ".repeat(30), "x".repeat(150)));
+        d.set_rules(&Rules { description: long, ..d.rules() });
+        assert_eq!(d.rules().description, format!("Say \"go\"  - \u{e9}?\n{}{}", "word ".repeat(30), "x".repeat(150)));
         let t = text(&d);
         assert!(t.starts_with("// kept\r\n#Description\r\n\"Say \\\"go\\\"  - \u{e9}?\\nword "), "{t}");
         assert!(t.split("#Map").next().unwrap().lines().skip(2).all(|l| l.chars().count() <= WIDTH + 2), "{t}");
@@ -659,7 +660,7 @@ mod tests {
                 }
                 d.add("UTB", 2, Vec2::ONE);
                 d.add_wingman("UTB", Vec2::ONE);
-                d.set_rules(1, &Rules::default());
+                d.set_rules(&Rules::default());
                 d.set_pilot(1, "MTB");
                 d.bytes();
             }

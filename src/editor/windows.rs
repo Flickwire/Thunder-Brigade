@@ -113,11 +113,11 @@ impl Windows {
 
     /// One frame of the top window's input, and drawing them all.
     #[allow(clippy::too_many_arguments)]
-    pub fn run(&mut self, d: &mut Pen, book: &Book, nav: &Nav, hands: &Hands, src: &Source, draft: &mut Draft, team: u8, name: &str) -> Option<Said> {
+    pub fn run(&mut self, d: &mut Pen, book: &Book, nav: &Nav, hands: &Hands, src: &Source, draft: &mut Draft, name: &str) -> Option<Said> {
         self.model = None;
         let said = self.queued.take();
         for w in &mut self.open {
-            if let Kind::Wanted(s) = &w.kind { w.kind = fill(s, book, src, draft, team, name); }
+            if let Kind::Wanted(s) = &w.kind { w.kind = fill(s, book, src, draft, name); }
         }
         let at = hands.at / d.s - vec2(d.dx, d.dy);
         let (n, none) = (self.open.len(), Nav::default());
@@ -129,7 +129,7 @@ impl Windows {
             let mut cx = Cx { d, nav, at: if top { at } else { Vec2::splat(-1.0) }, held: top && hands.held, pad: hands.pad };
             let s = match &mut w.kind {
                 Kind::Files(f) => f.run(&mut cx, src, draft),
-                Kind::Options(f) => f.run(&mut cx, draft, team),
+                Kind::Options(f) => f.run(&mut cx, draft),
                 Kind::Summary { fill, table } => summary(&mut cx, book, fill, table),
                 Kind::Info(kind) => {
                     let (s, model) = info(&mut cx, book, kind);
@@ -164,7 +164,7 @@ impl Windows {
 }
 
 /// Makes a window ready to be shown.
-fn fill(s: &Sheet, book: &Book, src: &Source, draft: &Draft, team: u8, name: &str) -> Kind {
+fn fill(s: &Sheet, book: &Book, src: &Source, draft: &Draft, name: &str) -> Kind {
     let files = |list| Kind::Files(Files { list, rows: scenarios(src, list), pick: 0, first: 0, typing: None });
     match s {
         Sheet::New => files(List::New),
@@ -176,7 +176,7 @@ fn fill(s: &Sheet, book: &Book, src: &Source, draft: &Draft, team: u8, name: &st
             Kind::Files(f)
         }
         Sheet::Options => {
-            let rules = draft.rules(team);
+            let rules = draft.rules();
             let text: Vec<char> = rules.description.chars().collect();
             Kind::Options(Box::new(Form { at: text.len(), text, rules, focus: 1, first: 0, grip: false }))
         }
@@ -347,7 +347,7 @@ impl Form {
         if let Some(&s) = next { self.rules.regen_buildings = s; }
     }
 
-    fn run(&mut self, cx: &mut Cx, draft: &mut Draft, team: u8) -> Step {
+    fn run(&mut self, cx: &mut Cx, draft: &mut Draft) -> Step {
         const WIDE: f32 = 242.0;
         const PITCH: f32 = 15.0;
         const SHOWN: usize = 6;
@@ -417,7 +417,7 @@ impl Form {
         let ok = cx.button("OkButton", vec2(o.x + 97.0, o.y + Y[OK] - 16.0), self.focus == OK);
         if ok || (pressed && self.focus == OK) {
             self.rules.description = self.text.iter().collect();
-            draft.set_rules(team, &self.rules);
+            draft.set_rules(&self.rules);
             return Step::Close;
         }
         Step::Stay

@@ -61,11 +61,11 @@ fn drafts_keep_and_agree() {
         d.add("Jeep", 1, Vec2::ONE);
         d.add_wingman("UTB", Vec2::ONE);
         d.set_pilot(1, "MTB");
-        let mut r = d.rules(1);
+        let mut r = d.rules();
         r.regen_tanks = !r.regen_tanks;
         r.description.push_str(" More.");
-        d.set_rules(1, &r);
-        assert_eq!(d.rules(1), r, "{f}");
+        d.set_rules(&r);
+        assert_eq!(d.rules(), r, "{f}");
         agrees(&d, f);
     }
 }
