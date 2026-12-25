@@ -15,6 +15,20 @@ const TOP: f32 = 200.0;
 const LINES: usize = 9;
 const RATED: usize = 8;
 
+/// A message, and whether it was there before this frame's input.
+pub type Trouble = Option<(String, bool)>;
+
+/// Shows a message if there is one; true until it's put away.
+pub fn trouble(t: &mut Trouble, d: &mut Pen, nav: &Nav, hands: &Hands) -> bool {
+    let Some((text, seen)) = t else { return false };
+    // What brought the message up mustn't also put it away.
+    let known = std::mem::replace(seen, true);
+    let at = hands.at / d.s - vec2(d.dx, d.dy);
+    let [r, _] = note(d, 640.0, "Error", text, at, hands.held, false);
+    if known && (nav.ok || nav.back || (nav.click && inside(r, at))) { *t = None; }
+    true
+}
+
 /// What the player asked for that leaves this screen.
 pub enum Go { Main, Decorations, Brief(usize), Play(String), Battle(Option<usize>, Resume) }
 
@@ -28,8 +42,9 @@ enum Over {
     Best { name: String, rating: f32, time: f32 },
 }
 
-pub struct Holo { pub campaign: bool, columns: Vec<Column>, over: Option<Over>, /// A message, and whether it was there before this frame's input.
-    trouble: Option<(String, bool)>, info: Vec<(String, String)>, print: String }
+pub struct Holo { pub campaign: bool, columns: Vec<Column>, over: Option<Over>, trouble: Trouble,
+    /// A way out was refused once because the campaign couldn't be saved.
+    warned: bool, info: Vec<(String, String)>, print: String }
 
 /// What the screens work with.
 pub struct Desk<'a> { pub src: &'a Source, pub career: &'a mut Career, pub options: &'a mut Options, pub missions: &'a [String], pub singles: &'a [String], pub shelf: &'a Shelf, pub ratings: &'a mut Ratings }
@@ -39,15 +54,15 @@ impl Desk<'_> {
 
 impl Holo {
     pub fn campaign(k: &Desk) -> Self {
-        let mut h = Holo { campaign: true, columns: vec![], over: None, trouble: None, info: vec![], print: String::new() };
+        let mut h = Holo { campaign: true, columns: vec![], over: None, trouble: None, warned: false, info: vec![], print: String::new() };
         // Whoever comes here for the first time is asked for a name.
-        if !Career::exists() { h.over = Some(Over::Pilot(String::new())); }
+        if k.career.unsigned() { h.over = Some(Over::Pilot(String::new())); }
         h.refresh(k);
         h
     }
     /// `best` is a result that may be among the best ten.
     pub fn scenario(k: &Desk, best: Option<(f32, f32)>) -> Self {
-        let mut h = Holo { campaign: false, columns: vec![], over: None, trouble: None, info: vec![], print: String::new() };
+        let mut h = Holo { campaign: false, columns: vec![], over: None, trouble: None, warned: false, info: vec![], print: String::new() };
         h.refresh(k);
         if let Some((rating, time)) = best && k.ratings.worthy(&k.options.scenario, &h.print, rating, time) { h.over = Some(Over::Best { name: String::new(), rating, time }); }
         h
@@ -83,6 +98,12 @@ impl Holo {
 
     fn here(&self, k: &Desk) -> Vec<Head> { k.shelf.list(|h| h.battle.as_ref().is_some_and(|b| b.campaign.is_none() && b.mission == k.options.scenario)) }
 
+    /// Saves on leaving the Campaign screen. If that fails it says so once, and
+    /// the next try leaves anyway.
+    fn leave(&mut self, career: &Career) -> Result<(), String> {
+        match career.save() { Err(e) if !self.warned => { self.warned = true; Err(e) } _ => Ok(()) }
+    }
+
     /// Acts on a menu item. `Err` is something to tell the player.
     fn choose(&mut self, i: usize, k: &mut Desk) -> Result<Option<Go>, String> {
         let list = |rows: Vec<Head>, pick: usize| Some(Over::List { saves: false, rows, pick, first: 0, name: None });
@@ -94,7 +115,7 @@ impl Holo {
             (true, 1, 3) => { let rows = k.shelf.list(|h| h.pilot.is_some()); self.over = Some(Over::List { saves: true, pick: rows.len(), rows, first: 0, name: None }); }
             (true, 1, 4) => return Ok(Some(Go::Decorations)),
             (true, 1, 5) => self.over = Some(Over::Ratings { rows: k.missions.iter().map(|m| short(m)).zip(k.career.ratings.iter().copied()).collect(), first: 0 }),
-            (true, 1, _) => { k.career.save()?; return Ok(Some(Go::Main)); }
+            (true, 1, _) => { self.leave(k.career)?; return Ok(Some(Go::Main)); }
             (false, 1, 1) => {
                 let pick = k.singles.iter().position(|m| *m == k.options.scenario).unwrap_or(0);
                 self.over = list(k.singles.iter().map(|m| Head::named(short(m))).collect(), pick);
@@ -129,16 +150,8 @@ impl Holo {
         self.lines(d);
         go
     }
-    /// Shows a message if there is one; true until it's put away.
-    pub fn trouble(&mut self, d: &mut Pen, nav: &Nav, hands: &Hands) -> bool {
-        let Some((t, seen)) = &mut self.trouble else { return false };
-        // What brought the message up mustn't also put it away.
-        let known = std::mem::replace(seen, true);
-        let at = hands.at / d.s - vec2(d.dx, d.dy);
-        let [r, _] = note(d, 640.0, "Error", t, at, hands.held, false);
-        if known && (nav.ok || nav.back || (nav.click && inside(r, at))) { self.trouble = None; }
-        true
-    }
+    /// Shows this screen's message, if it has one.
+    pub fn trouble(&mut self, d: &mut Pen, nav: &Nav, hands: &Hands) -> bool { trouble(&mut self.trouble, d, nav, hands) }
 
     fn lines(&self, d: &mut Pen) {
         const Y: [f32; 4] = [50.0, 79.0, 109.0, 139.0];
@@ -173,7 +186,7 @@ impl Holo {
         if nav.back || nav.erase > 0 || (nav.x < 0 && level > 0) {
             sound("WrapperMenuBack");
             if level > 0 { self.columns.pop(); return Ok(None); }
-            if self.campaign { k.career.save()?; }
+            if self.campaign { self.leave(k.career)?; }
             return Ok(Some(Go::Main));
         }
         if on && (nav.ok || nav.x > 0 && level == 0 && pick == 0 || nav.click && over == Some(pick)) { sound("WrapperMenuSelect"); return self.choose(pick, k); }
@@ -205,11 +218,15 @@ impl Holo {
                 if nav.back {
                     sound("WrapperMenuBack");
                     self.over = None;
-                    if !Career::exists() { return Ok(Some(Go::Main)); }
+                    if k.career.unsigned() { return Ok(Some(Go::Main)); }
                 } else if nav.ok {
                     sound("WrapperMenuSelect");
-                    *k.career = Career::new(name.trim());
+                    let new = Career::new(name.trim());
                     self.over = None;
+                    // The automatic save is overwritten at once, as in the
+                    // original, so what was won is put among the saves first.
+                    k.shelf.keep(k.career)?;
+                    *k.career = new;
                     k.career.save()?;
                 }
             }

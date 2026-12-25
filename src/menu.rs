@@ -1,10 +1,10 @@
 //! The main menu, briefings, debriefings and information pages, and the pilot's
 //! record, drawn with the original's art in the original's places.
-use crate::{Shell, holo::{Desk, Go, Holo}, hud::Pen, map, mixer::Audio, nav::{Hands, Nav}, options::{Options, replace}, pages::{Inserts, inside, lay}, render::{Batch, Camera, Layers, Renderer, Scene, perspective}, report, saves::{Ratings, Resume, Shelf}};
+use crate::{Shell, holo::{self, Desk, Go, Holo, Trouble}, hud::Pen, map, mixer::Audio, nav::{Hands, Nav}, options::{Options, replace}, pages::{Inserts, inside, lay}, render::{Batch, Camera, Layers, Renderer, Scene, perspective}, report, saves::{Ratings, Resume, Shelf}};
 use glam::{Mat4, Vec2, Vec3, Vec4, vec2, vec3, vec4};
 use sdl3::{event::{Event as Sdl, WindowEvent}, keyboard::Keycode};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf, time::{Duration, Instant}};
+use std::{fs, path::{Path, PathBuf}, time::{Duration, Instant}};
 use thunder_brigade::{assets::{cach::Archive, page::{BACK, Book, VOICE, What}, scenario::{Bonus, Page, Scenario}, source::Source, ui::Atlas}, shape::{AXES, Stock, placed, sections}, sim::{Score, Standing}};
 
 const RANKS: [&str; 8] = ["Recruit", "Private", "Corporal", "Sergeant", "Lieutenant", "Captain", "Major", "Colonel"];
@@ -31,11 +31,20 @@ impl Career {
     pub fn new(name: &str) -> Self { Career { name: name.into(), ..Default::default() } }
     fn file() -> PathBuf { crate::data_dir().join("campaign.json") }
     pub fn exists() -> bool { Self::file().exists() }
+    /// Whether nobody has begun a campaign here. One that couldn't be saved is
+    /// still under way.
+    pub fn unsigned(&self) -> bool { !Self::exists() && *self == Self::default() }
     /// A damaged file is reported, not silently replaced with a new career.
-    pub fn load() -> Result<Self, String> {
-        match fs::read(Self::file()) { Ok(d) => serde_json::from_slice(&d).map_err(|e| format!("Your campaign record ({}) can't be read: {e}", Self::file().display())), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()), Err(e) => Err(e.to_string()) }
+    pub fn load() -> Result<Self, String> { Self::load_from(&Self::file()) }
+    fn load_from(file: &Path) -> Result<Self, String> {
+        match fs::read(file) { Ok(d) => serde_json::from_slice(&d).map_err(|e| format!("Your campaign record ({}) can't be read: {e}", file.display())), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()), Err(e) => Err(e.to_string()) }
     }
-    pub fn save(&self) -> Result<(), String> { replace(&Self::file(), &serde_json::to_vec_pretty(self).unwrap()).map_err(|e| { eprintln!("{}: {e}", Self::file().display()); "File write error".into() }) }
+    pub fn save(&self) -> Result<(), String> { self.save_to(&Self::file()) }
+    fn save_to(&self, file: &Path) -> Result<(), String> {
+        // A damaged record is left as it is, for the player to mend.
+        if let Err(e) = Self::load_from(file) { eprintln!("{e}"); return Err("File read error".into()); }
+        replace(file, &serde_json::to_vec_pretty(self).unwrap()).map_err(|e| { eprintln!("{}: {e}", file.display()); "File write error".into() })
+    }
     pub fn standing(&self) -> Standing { Standing { rating: self.ratings.iter().fold(0.0, |a, b| a + b) / self.ratings.len().max(1) as f32, rank: self.rank_name().into() } }
     pub fn rank_name(&self) -> &str { if self.rank.is_empty() { "Recruit" } else { &self.rank } }
     fn grade(&self) -> usize { RANKS.iter().position(|r| r.eq_ignore_ascii_case(self.rank_name())).unwrap_or(0) }
@@ -58,6 +67,8 @@ impl Career {
             if !a.medal.is_empty() && !self.medals.contains(&a.medal) { self.medals.push(a.medal.clone()); }
         }
     }
+    /// Whether anything would be lost by starting over.
+    pub fn begun(&self) -> bool { self.done > 0 || !self.rank.is_empty() || !self.medals.is_empty() }
     /// Goes back to the last mission, as if it had never been won.
     pub fn step_back(&mut self) {
         if self.done == 0 { return; }
@@ -120,7 +131,8 @@ fn brief(src: &Source, mission: &str, kind: Kind) -> Result<At, String> {
 const INSTANT: &str = "single player scenarios/instant action";
 
 #[allow(clippy::too_many_arguments)]
-pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, career: &mut Career, options: &mut Options, start: Start) -> Result<Choice, String> {
+pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, career: &mut Career, options: &mut Options, start: Start, trouble: Option<String>) -> Result<Choice, String> {
+    let mut trouble: Trouble = trouble.map(|t| (t, false));
     let _gl = sh.context()?;
     let mut r = Renderer::new(sh.gl())?;
     let book = Book::parse(wrapper)?;
@@ -173,6 +185,8 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
             }
         }
         if let Some(p) = sh.read_pad() { hands.pad(&mut nav, p); }
+        // A message has the input to itself until it's put away.
+        let (nav, real) = if trouble.is_some() { (Nav::default(), nav) } else { (nav, Nav::default()) };
         let dt = clock.elapsed().as_secs_f32().min(0.1);
         clock = Instant::now();
 
@@ -225,7 +239,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
                     None => {}
                     Some(Go::Main) => go = Some(home(if h.campaign { 2 } else { 3 })),
                     Some(Go::Decorations) => go = Some(At::Read(Box::new(Reader { open: book.find("Decorations").into_iter().collect(), ..Reader::new(None) }))),
-                    Some(Go::Brief(i)) => go = Some(brief(src, &missions[i], Kind::Campaign(i))?),
+                    Some(Go::Brief(i)) => match brief(src, &missions[i], Kind::Campaign(i)) { Ok(b) => go = Some(b), Err(e) => trouble = unreadable(&e) },
                     Some(Go::Play(m)) => play = Some((m, Kind::Single, None)),
                     Some(Go::Battle(c, r)) => play = Some((r.battle.mission.clone(), c.map_or(Kind::Single, Kind::Campaign), Some(r))),
                 }
@@ -244,13 +258,14 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
                             Some((m, k)) => play = Some((m, k, None)),
                             // A debriefing leads to the next mission.
                             None if last => return Ok(Choice::Ended),
-                            None if p.brief.is_some() && desk.career.done < missions.len() => go = Some(brief(src, &missions[desk.career.done], Kind::Campaign(desk.career.done))?),
+                            None if p.brief.is_some() && desk.career.done < missions.len() => match brief(src, &missions[desk.career.done], Kind::Campaign(desk.career.done)) { Ok(b) => go = Some(b), Err(e) => (go, trouble) = (Some(At::Holo(Box::new(Holo::campaign(&desk)))), unreadable(&e)) },
                             None => go = Some(At::Holo(Box::new(Holo::campaign(&desk)))),
                         }
                     }
                 }
             }
         }
+        holo::trouble(&mut trouble, &mut d, &real, &hands);
         if asks != typing.is_active(&sh.window) { if asks { typing.start(&sh.window) } else { typing.stop(&sh.window) } }
 
         // A model turns in front of the page, so the page goes far behind it.
@@ -301,6 +316,9 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
     }
 }
 
+/// For a file that a screen can't do without; what's wrong with it is logged.
+pub fn unreadable(e: &str) -> Trouble { eprintln!("{e}"); Some(("File read error".into(), false)) }
+
 /// Where briefings have their map.
 const MAP: [f32; 4] = [41.0, 57.0, 310.0, 382.0];
 /// Where the dot stands for each line of the main menu, and the one that isn't
@@ -340,10 +358,10 @@ fn backdrop(d: &mut Pen, name: &str, size: (u32, u32)) {
 impl At {
     fn pictures(&self, book: &Book, wrapper: &Archive) -> Vec<String> {
         let mut v: Vec<String> = match self {
-            At::Main { .. } => ["MainScreenBackground", "MainScreenText", "LaserDot"].map(Into::into).into(),
+            At::Main { .. } => ["MainScreenBackground", "MainScreenText", "LaserDot", "GameDoneButton"].map(Into::into).into(),
             At::Holo(_) => ["HoloScreen", "HoloAnim", "HoloSBUpArrow", "HoloSBDownArrow", "HoloSBVerThumb", "HoloExit", "GameDoneButton"].map(Into::into).into(),
             At::Read(p) => {
-                let mut v = vec!["BackButton".to_string(), "MoreButton".into(), "StartButton".into(), "NextButton".into()];
+                let mut v = vec!["BackButton".to_string(), "MoreButton".into(), "StartButton".into(), "NextButton".into(), "GameDoneButton".into()];
                 if let Some(b) = &p.brief { v.extend([b.art.clone(), "MapBitmaps".into()]); }
                 if let Some(p) = p.page(book) { for e in &book.pages[p].elements { match &e.what { What::Picture(n, _) => v.push(n.clone()), What::Medals => v.extend(["Medals", "RankBadge", "LoRankCap", "HiRankCap1", "HiRankCap2", "HiRankCap3"].map(Into::into)), _ => {} } } }
                 v
@@ -528,6 +546,23 @@ mod tests {
         c.step_back();
         c.step_back();
         assert_eq!((c.done, c.rank_name(), c.medals.len()), (0, "Recruit", 0));
+    }
+    #[test]
+    fn records_that_cant_be_saved_or_read_are_reported() {
+        let dir = std::env::temp_dir().join(format!("thunder-brigade-career-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (file, c) = (dir.join("campaign.json"), Career::new("Ann"));
+        fs::write(&file, "half a rec").unwrap();
+        assert!(Career::load_from(&file).is_err());
+        assert_eq!(c.save_to(&file).unwrap_err(), "File read error");
+        assert_eq!(fs::read(&file).unwrap(), b"half a rec");
+        // A file where the folder should be can't be written to.
+        assert!(c.save_to(&file.join("campaign.json")).is_err());
+        fs::remove_file(&file).unwrap();
+        c.save_to(&file).unwrap();
+        assert_eq!(Career::load_from(&file), Ok(c));
+        fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn records_from_older_versions_still_load() {

@@ -76,7 +76,14 @@ impl Shelf {
     /// A name nobody has used yet, for players without a keyboard.
     pub fn fresh(&self, like: &str) -> String {
         let taken = self.list(|_| true);
-        (1..).map(|n| { let end = format!(" {n}"); like.chars().take(NAME - end.len()).collect::<String>() + &end }).find(|n| !taken.iter().any(|t| t.name == *n)).unwrap()
+        (1..).map(|n| { let end = format!(" {n}"); like.chars().take(NAME - end.len()).collect::<String>() + &end }).find(|n| !taken.iter().any(|t| t.name == *n) && !self.file(n).exists()).unwrap()
+    }
+
+    /// Puts a campaign that a new one is about to replace among the saves, under
+    /// a name of its own. One with nothing won yet isn't kept.
+    pub fn keep(&self, pilot: &Career) -> Result<(), String> {
+        if !pilot.begun() { return Ok(()); }
+        self.save(&self.fresh(&pilot.title()), Some(pilot.clone()), None)
     }
 
     /// Saves under a name, over any save that had it. The head is the first line
@@ -177,6 +184,26 @@ mod tests {
         assert_eq!(s.fresh("one"), "one 1");
         assert!(fs::read_dir(&s.0).unwrap().flatten().all(|f| f.path().extension().unwrap() == "save"));
         fs::remove_dir_all(&s.0).unwrap();
+    }
+    #[test]
+    fn a_replaced_campaign_is_kept_among_the_saves() {
+        let s = shelf("keep");
+        s.keep(&Career::new("Ann")).unwrap();
+        assert!(s.list(|_| true).is_empty());
+        let mut old = Career::new("Ann");
+        old.done = 3;
+        // A damaged save that has the name it would take is left alone.
+        fs::create_dir_all(&s.0).unwrap();
+        fs::write(s.file("Rct. Ann 1"), "x").unwrap();
+        s.keep(&old).unwrap();
+        s.keep(&old).unwrap();
+        assert_eq!(fs::read(s.file("Rct. Ann 1")).unwrap(), b"x");
+        for n in ["Rct. Ann 2", "Rct. Ann 3"] { assert_eq!(open(&s, n, "s").unwrap().0, Some(old.clone())); }
+        // A file where the folder should be can't be written to.
+        fs::remove_dir_all(&s.0).unwrap();
+        fs::write(&s.0, "").unwrap();
+        assert_eq!(s.keep(&old).unwrap_err(), "File write error");
+        fs::remove_file(&s.0).unwrap();
     }
     #[test]
     fn bad_files_are_told_apart() {
