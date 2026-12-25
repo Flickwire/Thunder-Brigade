@@ -1,6 +1,6 @@
 //! The HUD, laid out on the original's 640x480 screen from its own sprites.
 //! On wider screens the left and right groups keep to their edges.
-use crate::render::{Batch, Camera};
+use crate::{options::Access, render::{Batch, Camera}};
 use glam::{Vec2, Vec3, Vec4, vec2, vec3, vec4};
 use thunder_brigade::{assets::ui::Atlas, sim::{Class, Gear, REACH, Unit, WEAPONS, World, forward, right}, training::Training};
 
@@ -73,7 +73,8 @@ pub struct View<'a> { pub world: &'a World, pub cam: &'a Camera, pub size: (u32,
     pub alerts: &'a [(String, f32)], pub tint: Option<[u8; 3]>, pub alert_tint: Option<[u8; 3]>,
     pub lesson: Option<&'a Training>,
     /// What was used last: a controller, or keys as the original has them.
-    pub pad: bool, pub original: bool }
+    pub pad: bool, pub original: bool,
+    pub access: Access }
 
 /// Returns the see-through layer and the solid one, and where a line fits below
 /// what is at the top.

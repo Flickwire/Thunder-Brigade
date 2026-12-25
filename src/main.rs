@@ -510,7 +510,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
         items.extend(looks.models(&world));
         let on = |m: &'_ (String, f32)| m.1 > 0.0 && !m.0.is_empty();
         let screen = hud::draw(&atlas, &hud::View {
-            world: &world, cam: &cam, size, map: map.open, alerts: &alerts, tint: sce.hud, alert_tint: sce.alert, lesson: lesson.as_ref(), pad: helm.pad(), original: helm.original(),
+            world: &world, cam: &cam, size, map: map.open, alerts: &alerts, tint: sce.hud, alert_tint: sce.alert, lesson: lesson.as_ref(), pad: helm.pad(), original: helm.original(), access: helm.access(),
             hint: (world.may_finish() && world.outcome == Outcome::Playing).then_some(if helm.pad() { "Press 'View' to finish" } else { "Press 'F' to finish" }),
             primary: on(&primary).then_some(&primary.0), secondary: on(&secondary).then_some(&secondary.0),
         });

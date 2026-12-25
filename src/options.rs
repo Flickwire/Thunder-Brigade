@@ -19,6 +19,24 @@ pub fn modes((w, h): (u32, u32)) -> impl Iterator<Item = (u32, u32)> {
     [1080, 800, 720, 600, 480].into_iter().filter(move |&m| m < h).map(move |m| ((w as f32 * (m as f32 / h as f32)).round() as u32, m))
 }
 
+/// Help for seeing and hearing what goes on, all off as the original has none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Access {
+    /// Friend and foe in colours, and shapes, that don't rest on telling red from green.
+    pub colors: bool,
+    /// Larger letters on the battle's display.
+    pub large: bool,
+    /// Messages stay while they are spoken, on a dark ground, and alarms have words.
+    pub captions: bool,
+}
+/// One of the above, to be switched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Aid { Colors, Large, Captions }
+impl Access {
+    pub fn switch(&mut self, a: Aid) { let v = match a { Aid::Colors => &mut self.colors, Aid::Large => &mut self.large, Aid::Captions => &mut self.captions }; *v = !*v; }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
@@ -28,6 +46,7 @@ pub struct Options {
     pub read_aloud: bool,
     pub layout: Layout,
     pub detail: Detail,
+    pub access: Access,
     /// The height the world is drawn at, or 0 for the window's own.
     pub video: u32,
     /// Speeds of the mouse and the stick, 50 being the usual, and how much to add
@@ -39,7 +58,7 @@ pub struct Options {
 }
 
 impl Default for Options {
-    fn default() -> Self { Options { effects: 100, music: 100, voice: 100, read_aloud: true, layout: Layout::Wasd, detail: Detail::High, video: 0, mouse: 50, stick: 50, dead: 0, invert: false, joystick: true, fullscreen: true, scenario: "single player scenarios/venetrop domination".into(), difficulty: 2 } }
+    fn default() -> Self { Options { effects: 100, music: 100, voice: 100, read_aloud: true, layout: Layout::Wasd, detail: Detail::High, access: Access::default(), video: 0, mouse: 50, stick: 50, dead: 0, invert: false, joystick: true, fullscreen: true, scenario: "single player scenarios/venetrop domination".into(), difficulty: 2 } }
 }
 
 /// Puts a damaged file aside, under a name not yet taken, in case the player can mend it.
@@ -77,7 +96,7 @@ impl Options {
 /// Something the player can ask for with a key or from the menu bar.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Act {
-    Bar, Save, Load, Restart, Pause, Finish, Summary, Exit, View, Map, Volume, Fullscreen, Joystick, Stick, Keys(Layout), Detail(Detail), Video(u32), Mouse, Weapon(usize), Order(usize), Help, Sensors, Target,
+    Bar, Save, Load, Restart, Pause, Finish, Summary, Exit, View, Map, Volume, Fullscreen, Joystick, Stick, Keys(Layout), Detail(Detail), Video(u32), Aid(Aid), Mouse, Weapon(usize), Order(usize), Help, Sensors, Target,
     /// The next or the last weapon, and switching the mouse on and off.
     Step(i32), Aim,
     /// Skipping a mission, first asked and then done.

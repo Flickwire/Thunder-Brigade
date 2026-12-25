@@ -1,5 +1,5 @@
 //! The menu bar over a battle, and the windows that open from it.
-use crate::{hud::Pen, nav::{Hands, Nav, edit}, options::{Act, Detail, Layout, Options, modes}, pages::{self, INK, Inserts, Laid, inside, lay, panel, plain, window}, saves::{Head, NAME}};
+use crate::{hud::Pen, nav::{Hands, Nav, edit}, options::{Act, Aid, Detail, Layout, Options, modes}, pages::{self, INK, Inserts, Laid, inside, lay, panel, plain, window}, saves::{Head, NAME}};
 use glam::{Vec2, Vec4, vec2, vec4};
 use std::borrow::Cow;
 use thunder_brigade::assets::page::{BACK, Bit, Book, EXIT, Element, LOAD, NEXT, Page, REPLAY, SAVE, What};
@@ -31,6 +31,7 @@ pub fn menus(s: &State, o: &Options) -> Vec<(&'static str, Vec<Item>)> {
     if !s.training { game.splice(0..0, [i("Save", Act::Save, true), i("Load", Act::Load, true), i("Restart", Act::Restart, true), i("Pause", Act::Pause, true), i("Finish Mission", Act::Finish, s.done), i("Summary", Act::Summary, true)]); }
     let keys = [("Original", Layout::Original), ("WASD", Layout::Wasd)].map(|(t, l)| marked(i(t, Act::Keys(l), true), DOT, o.layout == l));
     let detail = [("Low", Detail::Low), ("Medium", Detail::Medium), ("High", Detail::High)].map(|(t, v)| marked(i(t, Act::Detail(v), true), DOT, o.detail == v));
+    let aids = [("Distinct Colors", Aid::Colors, o.access.colors), ("Large Text", Aid::Large, o.access.large), ("Captions", Aid::Captions, o.access.captions)].map(|(t, a, on)| marked(i(t, Act::Aid(a), true), TICK, on));
     // The window's own size first, which also stands for any that is no smaller.
     let video = [(s.size, 0)].into_iter().chain(modes(s.size).map(|m| (m, m.1))).map(|((w, h), v)| {
         let text = format!("{w}x{h}").into();
@@ -42,7 +43,7 @@ pub fn menus(s: &State, o: &Options) -> Vec<(&'static str, Vec<Item>)> {
         ("Options", vec![
             i("Volume", Act::Volume, true), more("Detail Level", detail.into()), more("Video Mode", video), marked(i("Fullscreen", Act::Fullscreen, true), TICK, o.fullscreen),
             i("Joystick Options", Act::Joystick, true), marked(i("Use Joystick", Act::Stick, true), TICK, o.joystick),
-            more("Keyboard", keys.into()), i("Mouse Options", Act::Mouse, true),
+            more("Keyboard", keys.into()), i("Mouse Options", Act::Mouse, true), more("Accessibility", aids.into()),
         ]),
         ("Weapon", ["Rockets", "Rail Gun", "Missiles", "Plasma", "Designator", "Mines"].into_iter().enumerate().map(|(n, t)| i(t, Act::Weapon(n), s.guns.contains(&n))).collect()),
     ];
