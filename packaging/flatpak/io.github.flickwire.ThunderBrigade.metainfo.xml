@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.flickwire.ThunderBrigade</id>
+  <name>Thunder Brigade</name>
+  <summary>Unofficial engine for the 1998 hovertank game</summary>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="io.github.flickwire">
+    <name>Flickwire</name>
+  </developer>
+  <description>
+    <p>A fan-made engine for Thunder Brigade, the 1998 hovertank game by Bluemoon Interactive. It is unofficial, and not affiliated with or endorsed by the game's developer or publishers.</p>
+    <p>You need your own copy of the game, as nothing from it is included. Import it once from a terminal before playing:</p>
+    <p><code>flatpak run io.github.flickwire.ThunderBrigade import ~/Downloads/your-copy.exe</code></p>
+    <p>The copy can be the ZOOM Platform installer, a raw image of the original CD, or the folder of an installed game.</p>
+  </description>
+  <launchable type="desktop-id">io.github.flickwire.ThunderBrigade.desktop</launchable>
+  <url type="homepage">https://github.com/Flickwire/Thunder-Brigade</url>
+  <url type="bugtracker">https://github.com/Flickwire/Thunder-Brigade/issues</url>
+  <url type="vcs-browser">https://github.com/Flickwire/Thunder-Brigade</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>The main menu and a mission briefing</caption>
+      <image type="source" width="1280" height="480">https://raw.githubusercontent.com/Flickwire/Thunder-Brigade/main/docs/menus.jpg</image>
+    </screenshot>
+  </screenshots>
+  <categories>
+    <category>Game</category>
+    <category>ActionGame</category>
+  </categories>
+  <provides>
+    <binary>thunder-brigade</binary>
+  </provides>
+  <supports>
+    <control>gamepad</control>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </supports>
+</component>

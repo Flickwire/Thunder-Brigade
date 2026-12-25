@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Thunder Brigade
+Comment=Unofficial native remake of the 1998 hovertank game, played from your own copy
+Keywords=Thunder Brigade;hovertank;remake;tank;1998;
+Exec=thunder-brigade
+Icon=io.github.flickwire.ThunderBrigade
+Terminal=false
+Categories=Game;ActionGame;

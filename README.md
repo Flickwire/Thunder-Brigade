@@ -41,8 +41,29 @@ without being run. An installed folder is read where it is.
 
 ### Steam Deck, ROG Ally and other handhelds
 
-Import your copy in desktop mode, then use *Add a Non-Steam Game* and pick
-`thunder-brigade`. Leave Proton off and use Steam's *Gamepad* template.
+The easiest way is the Flatpak. In desktop mode, download
+`thunder-brigade-linux-x86_64.flatpak` from [Releases](../../releases) into
+*Downloads*, then in Konsole:
+
+    flatpak install --user ~/Downloads/thunder-brigade-linux-x86_64.flatpak
+    flatpak run io.github.flickwire.ThunderBrigade import ~/Downloads/your-copy.exe
+
+Then in Steam use *Add a Non-Steam Game*, pick *Thunder Brigade*, leave Proton off
+and use the *Gamepad* template. Import before you start it: without a copy it closes
+at once.
+
+It can only read your *Downloads* folder. To import from somewhere else, such as an
+SD card, first let it read that folder:
+
+    flatpak override --user --filesystem=/run/media:ro io.github.flickwire.ThunderBrigade
+
+The CD's films are converted as it's imported; the Flatpak has FFmpeg already. The
+unpacked game and your campaign are in
+`~/.var/app/io.github.flickwire.ThunderBrigade/data/thunder-brigade`, and settings
+beside it in `config/thunder-brigade`. To update, install the newer file the same way.
+
+Without Flatpak, import your copy in desktop mode, then use *Add a Non-Steam Game*
+and pick `thunder-brigade`. Leave Proton off and use Steam's *Gamepad* template.
 
 | Control | Action | Control | Action |
 | --- | --- | --- | --- |

@@ -1,0 +1,49 @@
+# The Flatpak that CI builds into a single-file bundle. From the repository's root:
+#   flatpak-builder --user --install --install-deps-from=flathub --force-clean target/flatpak packaging/flatpak/io.github.flickwire.ThunderBrigade.yml
+app-id: io.github.flickwire.ThunderBrigade
+runtime: org.freedesktop.Platform
+# Supported until September 2028. The runtime includes the `ffmpeg` program, with
+# the Indeo decoders, which importing the CD uses for its films.
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: thunder-brigade
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  # The GPU and controllers. --device=input would miss /dev/hidraw, which SDL uses
+  # for some controllers' rumble and sensors, and older Flatpak doesn't know it.
+  - --device=all
+  # To import a copy from where it was downloaded. The README says how to add others.
+  - --filesystem=xdg-download:ro
+  # Matches the window to the .desktop file, for its icon.
+  - --env=SDL_APP_ID=io.github.flickwire.ThunderBrigade
+modules:
+  - name: thunder-brigade
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/thunder-brigade/cargo
+      # Lets cargo download the crates, which is fine for our own bundle. Flathub
+      # doesn't allow it: submitting there needs vendored sources instead, listed
+      # here (flatpak-cargo-generator makes the list from Cargo.lock).
+      build-args:
+        - --share=network
+    build-commands:
+      - cargo build --release --locked
+      - install -Dm755 target/release/thunder-brigade /app/bin/thunder-brigade
+      - install -Dm644 packaging/flatpak/io.github.flickwire.ThunderBrigade.desktop -t /app/share/applications
+      - install -Dm644 packaging/flatpak/io.github.flickwire.ThunderBrigade.metainfo.xml -t /app/share/metainfo
+      - install -Dm644 packaging/thunder-brigade.png /app/share/icons/hicolor/512x512/apps/io.github.flickwire.ThunderBrigade.png
+      - install -Dm644 LICENSE -t /app/share/licenses/io.github.flickwire.ThunderBrigade
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - target
+          - .git
+          - .flatpak-builder
