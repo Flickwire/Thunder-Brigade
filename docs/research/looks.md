@@ -210,7 +210,11 @@ Visible part, as a fraction of the half-size (opacity above 1/4), and colours, m
 - It is worked out at the grid points (every 1024 units) and interpolated.
 - Strength over time for explosions: 1 - 1.5 * age / duration, so dark after two thirds of the picture.
 - Models get it too (0x40ba50): each light within R adds a lamp with strength 0.5 * strength * distance / R (yes, growing with distance), from the direction of the light.
-  Distance and direction are 3D from the light to the model's origin, one value for the whole model. Shadows are left out. The sun and at most 3 lamps count.
+  Distance and direction are 3D from the light to the model's origin, one value for the whole model. Shadows (negative) are left out. This includes the headlights
+  of other tanks: the light sits 7168 ahead with radius 7168, so a tank's own front is lit by it at full strength.
+- **The sun and at most 3 lamps count.** First the player's headlight (7.2), if on and it reaches the model. Then the lights in the order of the list that the ground
+  drawing builds each frame (0x40b3d0): only lights of strength above 0.5/63 whose square touches the view, sorted by the near edge of that square along the
+  camera's heading, floor(depth - ceil(2 R + 3) / 2 + 1) with depth and R in cells; the older light first on a tie. Not the nearest to the camera or to the model.
 
 Light on models (0x40ba50, 0x40b930, 0x402a80, 0x402260), a = A / 63, n = normal, k = direction in which the light travels:
 brightness = 0.4 a + 0.39 a * (1 - n.k) for the sun, plus strength * (1 - n.k) for each lamp, at most 1. Sun travels along (-0.577, -0.577, -0.577) in the
@@ -236,8 +240,8 @@ axes of section 0, that is, it stands north-east at 35 degrees height.
 - Other tanks and trucks with ACTIVE sensors: light with radius 7168, full inside 0.8 of that, centred 7168 units ahead of the vehicle along its nose, height ignored,
   strength 1 - a. Fades with distance to the camera: full to 60 cells, 0 at 80 cells ((6400 - c * c) / 2800). Off when the strength is below 0.1, so in daylight nothing is seen. (0x434480, 0x435d20)
 - The player with active sensors (0x4267d0, 0x40b3d0, 0x40adc0): ground level is raised to 63 in the middle of the view up to 400/32 = 12.5 cells ahead, falling to nothing at 25 cells.
-  Width of the lit band: half the picture near the camera, growing to 0.9 at 12.5 cells, with soft edges of 0.17 of the picture width. Models get a lamp along the view direction of strength
-  (1 - a) with the same fall-off.
+  Width of the lit band: half the picture near the camera, growing to 0.9 at 12.5 cells, with soft edges of 0.17 of the picture width. Models get a lamp along the view direction (with
+  pitch) of strength 0.5 * (1 - a) with the same fall-off, by the depth of the model's origin, with no side limit. There is no other lamp at the eye.
 - No other glow, no dust, no spray.
 
 ## 8. Laser designator

@@ -94,7 +94,7 @@ fn show(sh: &mut Shell, src: &Source, sound: &Audio, name: &str) -> Result<Left,
         let ([x, y, w, h], none, mut b) = (fit(size.0 as f32, size.1 as f32, pic), Batch::new(white), Batch::new(white));
         b.image(x, y, w, h, [0.0, 0.0, 1.0, 1.0], Vec4::ONE);
         let cam = Camera { eye: Vec3::ZERO, view: Mat4::IDENTITY, proj: Mat4::IDENTITY };
-        r.draw(size, &cam, &Scene { fog: Vec3::ZERO, fade: (0.0, 1.0), light: 1.0, time: 0.0, beam: false, lamps: vec![] }, None, &[], &Layers { fx: &none, glass: &none, hud: &b })?;
+        r.draw(size, &cam, &Scene { fog: Vec3::ZERO, fade: (0.0, 1.0), light: 1.0, time: 0.0, beam: false, studio: false, lamps: vec![] }, None, &[], &Layers { fx: &none, glass: &none, hud: &b })?;
         sh.window.gl_swap_window();
     }
 }
