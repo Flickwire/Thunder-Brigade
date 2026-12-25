@@ -206,5 +206,5 @@ copied or translated from the original program.
 
 A noncommercial fan project, not affiliated with or endorsed by the game's
 developer or publishers. *Thunder Brigade* and its art, sound and names belong to
-their owners; the images above show the original art. The engine's own code is
-under the [MIT licence](LICENSE), which doesn't cover anything from the game.
+their owners; the images above show the original art, box and logo. The engine's own
+code is under the [MIT licence](LICENSE), which doesn't cover anything from the game.
