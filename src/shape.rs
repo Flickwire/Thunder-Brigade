@@ -10,6 +10,8 @@ pub const AXES: Mat4 = Mat4::from_cols(vec4(1., 0., 0., 0.), vec4(0., 0., -1., 0
 #[derive(Clone, Debug, Default)]
 pub struct Shape {
     pub boxes: Vec<Solid>, pub radius: f32,
+    /// The origin of each section of a building.
+    pub hubs: Vec<Vec3>,
     /// Where each kind of weapon fires from.
     pub mounts: Vec<Vec3>,
     /// For each doorway its section and number, then points inside and outside.
@@ -50,13 +52,14 @@ impl Stock {
         if set.is_empty() {
             let Some(m) = self.0.get(kind) else { return Shape::default() };
             let mounts = (0..6).map(|i| AXES.transform_point3(m.point(i, [0.0; 3]).unwrap_or(Vec3::ZERO))).collect();
-            return Shape { boxes: solid(m, AXES, 0, 1), radius: m.radius, mounts, doors: vec![] };
+            return Shape { boxes: solid(m, AXES, 0, 1), radius: m.radius, mounts, ..Default::default() };
         }
         let up = Mat4::from_translation(Vec3::Y * self.rise(kind, team));
         let mut out = Shape::default();
         for (i, s) in set.iter().enumerate() {
-            let Some(m) = self.0.get(s.model) else { continue };
             let at = up * placed(s);
+            out.hubs.push(at.w_axis.truncate());
+            let Some(m) = self.0.get(s.model) else { continue };
             out.boxes.extend(solid(m, at, i, 6));
             out.radius = out.radius.max(vec3(s.x, s.y, 0.0).length() * SCALE + m.radius);
             // Halfway up its climb, for turrets and launchers.

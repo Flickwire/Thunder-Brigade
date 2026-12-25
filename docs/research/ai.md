@@ -170,7 +170,7 @@ A speed factor of 0.8 is set for leaders with followers (0x4191c0), but nothing 
 - Straight-line distance <= 40960 gu (640 m), or start and end within one cell of the 128 x 128 grid: no search, a single way point (the goal).
 - Otherwise A* on a 128 x 128 grid with 8 neighbours, 1000 node steps per call (one call per think step), braking while it searches. Way points are fed to the follower up to 4 at a time, arrival radius = the diagonal of one terrain cell (about 1450 gu; a search cell is 2 x 2 terrain cells).
 - Step cost = L x (1 + 3 c) + danger. L = 32 straight, 32 sqrt(2) diagonal. c = clamp((climb angle - 15 deg)/25 deg, 0, 1). Downhill costs L. Heuristic uses 32 per cell.
-- danger (only skill >= -3) comes from the team danger map: each **known enemy bunker** adds up to 160 to cells within 61440 gu (960 m) that it can see, less with distance, capped at 255. The exact fall-off is a GUESS (linear). The map is also re-read every 32 ticks: if it changed, the route is planned again.
+- danger (only skill >= -3) comes from the team danger map: each **known enemy bunker** adds 160 to its own cell and 160 x (1 - 0.7 d/61440) to each cell within d <= 61440 gu (960 m) that it can see (so 48 at the edge), capped at 255 (0x4312a0). The map is also re-read every 32 ticks: if it changed, the route is planned again.
 
 **Follower** (0x42c520, 0x42cc10, 0x42c9d0, 0x42c8a0):
 - Every 8 ticks, look up to 2 way points further ahead. Simulate the drive to the furthest one; accept it if every skipped way point is passed within 0.8 of its radius; else try one nearer.
@@ -178,13 +178,17 @@ A speed factor of 0.8 is set for leaders with followers (0x4191c0), but nothing 
 - If the tank gets further from the way point than when it started plus one radius, the way point list is cleared and refilled from the rest of the route.
 - The only hill avoidance is the slope cost. There is no avoidance of moving tanks except below.
 
+**Arrival** (0x42bc50, 0x41abc0, 0x434460): within the radius of the last way point the autopilot is switched off and all controls are let go. The tank **coasts**; it does not brake.
+
+**Braking** (searching, way point off the nose, parked) is a throttle value of -10, which the handling code turns into velocity x 0.89 that tick in place of thrust; strafing still applies (0x42cc10, 0x437590).
+
 **Collisions**:
 - If it touched another tank less than 10 ticks ago and that tank has the higher id: strafe straight up at full input (0x41abc0).
 - Only inside the **player's** group: if own speed > 100 gu/tick, compare with each member. If relative speed >= 100 gu/tick and they already overlap, or on present courses their closest approach is less than the sum of radii, strafe up and stop turning (0x41abc0). The look-ahead limit is 800 ticks (80 s), so in practice none; 800 ms may have been meant (GUESS).
 
 ### 1.8 Attacking a building (0x418100, 0x418750, 0x417f30)
 
-Aim point: the building's first undamaged part. If all parts are gone, drive to its centre.
+Aim point: the origin of the building's first undamaged section, the point the section's model is placed by (0x4133e0, 0x413890). Weapon range, the sight line and the firing-position rays are all measured to it. If all sections are gone (the side has not seen it fall, 2.3), drive to the building's centre.
 
 Weapon, first that fits: plasma if the point is within 0.8 x plasma range; designator if a friendly launcher can hit the point (range 92160 gu = 1440 m); plasma unless the target is a bunker; missiles (range 92160); plasma. Rockets and rail gun are never used on buildings. Nothing fits: report "no weapon". When every member reports this the group drops the command; a player's wingman announces it and returns to formation.
 
@@ -208,8 +212,8 @@ While parked: brake, aim with tolerance = building radius, no random error. Ever
 | 1 | Land (nearest own base) | LAND. Done when all members are docked |
 | 2 | FlyAlong(path) | FLY_ALONG. Starts at the path point nearest the leader, or the next one if the leader is already past it. Done at the last point |
 | 3 | FlyTo(point) | same as 2 with one point |
-| 4 | DestroyInstallation(list) | done when none is left that is alive or not yet known dead |
-| 5 | ProtectInstallation(list) | done when all are gone |
+| 4 | DestroyInstallation(list) | done when none is left that is alive or not yet known dead (2.3) |
+| 5 | ProtectInstallation(list) | done when all are gone and seen to be (2.3) |
 | 6 | LocateInstallation | stored but never acted on: the group just waits |
 | 7 | DestroyGroup | done when the group is dead |
 | 8 | ProtectGroup | done when the group is dead |
@@ -247,19 +251,27 @@ Two parts: `targets` (from the command) first, then `attackers`, newest first, i
 |---|---|
 | DestroyGroup: every member | 1 |
 | DestroyInstallation: first 7 buildings | 1.5 for bunkers, else 1 |
-| Someone damages the protected object (0x41dcc0) | 1 |
+| A **vehicle** damages the protected object; bunkers are ignored (0x4304f0, 0x41dcc0) | 1 |
 | Protect commands, every 4 s: known enemies within objective radius R + 81920 gu | 1 - (distance - R)/81920. Existing entries lose 0.16 per update, are raised again to this value, and are removed below 0. At most 9 |
 | `attackers` | 0.5 |
 
-An enemy becomes an attacker (0x41de40) when:
+An enemy **tank**, and nothing else (not a bunker), becomes an attacker (0x41de40) when:
 - it damages a member (0x41dca0), or
-- it is an enemy **tank** within **15360 gu (240 m)** of any member at that member's 16-tick check. No sight line needed. Not done under order 3.
+- it is within **15360 gu (240 m)** of any member at that member's 16-tick check. No sight line needed. Not done under order 3.
 
 Attackers are forgotten **15 s** after the last such event. The player is ignored, by all lists, once on the automatic flight home at mission end (player flag set in 0x4263d0).
 
 So a group that is only travelling leaves the player alone unless hit or approached within 240 m.
 
 Groups never split or merge.
+
+### 2.3 What a side knows about buildings
+
+Each building has, for each side, a "believed standing" flag (0x4142a0, 0x413f20). It is set or cleared to match the truth only while that side sees the building, checked every 16 ticks and when a section dies. `Seen=1` sets it from the start for both other sides (0x420670). So a building that falls out of sight stays standing for that side:
+
+- a group keeps it on its DestroyInstallation list; a dead one is dropped once the team sees it or the flag is clear. A ProtectInstallation list drops it only when seen dead (0x41e390);
+- the commander keeps it in its attack task (0x49e4c0, 0x4a1280);
+- a bunker stays on the danger map (0x4312a0).
 
 ## 3. Shooting
 
@@ -416,6 +428,8 @@ When DefaultGroup/FixedGroup's plan ends for good, the reservation is lifted.
 
 Entry in #TOC: Trigger, Plan, Importance (0..10), optional DefaultGroup or FixedGroup.
 
+`IsFinished(plan)` is true when **any** entry running that plan, in any team, has got to the end of it (0x49b940; the name may end in `*`). The mark is set at the end of every pass, repeating plans included, and is not cleared (0x49f3d0).
+
 A plan that has **no group**, trigger `Default` and exactly **one** command DestroyInstallation or DestroyGroup is turned into a normal Attack task with W = Importance (it can then hold several groups). Every other plan is a scripted task for one group.
 
 Active only while its trigger is true. Trigger types: Disposable = true once, stays true, plan runs once. Permanent = stays true, plan repeats. Dynamic = checked each time, repeats. DynamicDisposable = checked each time, dead after it turns false, runs once. DynamicRamp = true only at the moment it turns true.
@@ -457,7 +471,6 @@ During Wait a group does not defend itself (group WAIT), apart from opportunity 
 ## 6. Open points
 
 - Which shield section is front/left/right/rear.
-- Exact danger fall-off with distance.
 - Meaning of object kind 2.
 - How the team decides an enemy is "known" (sensors, stealth, memory time) was only used here, not studied (0x4336f0, 0x433180).
 - Nothing was checked by running the game; all of this comes from reading the program.

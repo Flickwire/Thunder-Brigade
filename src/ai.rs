@@ -3,7 +3,7 @@
 //! does whatever scores best just then. Distances are in metres; the rules count
 //! time in ticks of a tenth of a second.
 use super::*;
-use std::{cmp::Reverse, collections::{BTreeMap, BinaryHeap}};
+use std::{cmp::Reverse, collections::{BTreeMap, BTreeSet, BinaryHeap}};
 
 /// A terrain cell, which scores measure distance in.
 const CELL: f32 = 16.0;
@@ -94,7 +94,10 @@ struct Danger { known: Vec<(u32, Vec3)>, at: BTreeMap<u32, u32>, edition: u32 }
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Ai { groups: Vec<Group>, pilots: BTreeMap<u32, Pilot>, tasks: [Vec<Task>; 3], made: u32, danger: [Danger; 3] }
+pub struct Ai { groups: Vec<Group>, pilots: BTreeMap<u32, Pilot>, tasks: [Vec<Task>; 3], made: u32, danger: [Danger; 3],
+    /// Buildings each side believes to stand, rightly or not.
+    stands: [BTreeSet<u32>; 3],
+}
 
 struct Contact { id: u32, weight: f32, cells: f32, clear: bool, building: bool }
 
@@ -112,14 +115,30 @@ fn ready(u: &Unit) -> bool { u.gun().is_none_or(|g| u.since_shot >= g.reload) }
 fn toughness(u: &Unit) -> f32 { building(&u.kind).1 }
 /// Whether tanks can still land there.
 fn is_base(u: &Unit) -> bool { u.class == Class::Building && building(&u.kind).0.iter().enumerate().any(|(i, s)| s.doors > 0 && u.stands(i)) }
-/// Controls that stop a tank.
-fn brake(u: &Unit) -> Vec2 { (-vec2(u.vel.dot(right(u.yaw)), u.vel.dot(forward(u.yaw, 0.0))) / (0.2 * u.top_speed())).clamp_length_max(1.0) }
 
 impl World {
     /// Whether a side sees a unit right now.
     fn sees_now(&self, team: u8, u: &Unit) -> bool { self.known_to(team, u.id) > 0 }
-    /// Whether a side knows of an enemy building, from having seen it once.
-    fn knows(&self, team: u8, u: &Unit) -> bool { self.seen.contains(&u.name) || self.sees_now(team, u) }
+    /// Whether a side knows of a building and believes it stands.
+    fn knows(&self, team: u8, u: &Unit) -> bool { self.ai.stands[team as usize % 3].contains(&u.id) }
+    /// A unit on the field, or a fallen building that this side hasn't seen fall.
+    fn held(&self, team: u8, id: u32) -> Option<&Unit> { self.unit(id).or_else(|| self.wrecks.iter().find(|u| u.id == id && u.class != Class::Vehicle && self.knows(team, u))) }
+    /// Notes the buildings each side now sees, standing or fallen. Runs with every look.
+    pub(super) fn survey(&mut self) {
+        for side in 0..3u8 {
+            let s = side as usize;
+            let up: Vec<u32> = self.units.iter().filter(|u| u.class != Class::Vehicle && self.known_to(side, u.id) > 0).map(|u| u.id).collect();
+            let down: Vec<u32> = self.wrecks.iter().filter(|u| u.class != Class::Vehicle && self.knows(side, u) && (u.team == side || self.surveys(side, u))).map(|u| u.id).collect();
+            self.ai.stands[s].extend(up);
+            for id in down { self.ai.stands[s].remove(&id); }
+        }
+    }
+    /// Marks the buildings a mission says are known from the start.
+    pub(super) fn informed(&mut self) {
+        for (u, id) in self.mission.units.iter().zip(1..).filter(|(u, _)| u.seen && u.building) {
+            for side in (0..3).filter(|&s| s != u.team) { self.ai.stands[side as usize].insert(id); }
+        }
+    }
     /// Seconds until a missile that follows this unit arrives.
     fn inbound(&self, id: u32) -> Option<f32> { self.shots.iter().filter(|s| s.weapon == MISSILE && s.mark.is_some_and(|m| m.id == id)).map(|s| s.life - s.age).reduce(f32::min) }
     /// Whether a launcher would answer a designator.
@@ -130,17 +149,17 @@ impl World {
     /// Tells the pilots of a hit.
     pub(super) fn felt(&mut self, k: usize, by: u32) {
         let (id, team, now) = (self.units[k].id, self.units[k].team, self.time);
-        let side = self.all().find(|u| u.id == by).map(|u| u.team);
+        let (side, vehicle, tank) = self.all().find(|u| u.id == by).map_or((None, false, false), |u| (Some(u.team), u.class == Class::Vehicle, u.tank()));
         if side == Some(team) { if by != id && let Some(p) = self.ai.pilots.get_mut(&by) { p.sorry = now + 3.5; } return; }
         if let Some(g) = self.group_of(by) { let g = &mut self.ai.groups[g]; (g.hits, g.last_hit) = (g.hits + 1, now); }
         let own = self.group_of(id);
         if let Some(g) = own {
-            self.provoke(g, by);
+            if tank { self.provoke(g, by); }
             let g = &mut self.ai.groups[g];
             if g.lead == id { g.bites.retain(|b| b.0 != by); g.bites.push((by, now)); }
         }
-        // Whoever guards it takes note too.
-        for g in self.ai.groups.iter_mut().filter(|g| g.team == team) {
+        // Whoever guards it takes note too, though not of bunkers.
+        for g in self.ai.groups.iter_mut().filter(|g| g.team == team && vehicle) {
             if match &g.errand { Errand::Keep(v) => v.contains(&id), Errand::Shield(o) => own == Some(*o), _ => false } {
                 g.foes.retain(|f| f.0 != by);
                 g.foes.insert(0, (by, 1.0));
@@ -264,7 +283,7 @@ impl World {
         let g = &self.ai.groups[g];
         let mut v: Vec<(u32, f32)> = vec![];
         for (id, w) in g.foes.iter().copied().chain(g.raiders.iter().map(|r| (r.0, 0.5))) {
-            if v.len() < 10 && !v.iter().any(|m| m.0 == id) && self.unit(id).is_some() { v.push((id, w)); }
+            if v.len() < 10 && !v.iter().any(|m| m.0 == id) && self.held(g.team, id).is_some() { v.push((id, w)); }
         }
         v
     }
@@ -274,7 +293,7 @@ impl World {
         let from = self.all().find(|u| u.id == g.lead)?.pos;
         match &g.errand {
             Errand::Raze(v) | Errand::Keep(v) => {
-                let at: Vec<Vec3> = v.iter().filter_map(|id| self.unit(*id)).map(|u| u.pos).collect();
+                let at: Vec<Vec3> = v.iter().filter_map(|id| self.held(g.team, *id)).map(|u| u.pos).collect();
                 let (lo, hi) = (at.iter().copied().reduce(Vec3::min)?, at.iter().copied().reduce(Vec3::max)?);
                 Some((at.iter().sum::<Vec3>() / at.len() as f32, flat(hi - lo).length() / 2.0))
             }
@@ -311,8 +330,8 @@ impl World {
             Errand::None => false,
             Errand::Land => self.out(g).next().is_none(),
             Errand::Fly(p) => q.leg >= p.len(),
-            Errand::Raze(v) => !v.iter().any(|id| self.unit(*id).is_some()) || !self.parked.iter().chain(self.out(g)).any(|u| q.members.contains(&u.id) && self.can_raze(u)),
-            Errand::Keep(v) => !v.iter().any(|id| self.unit(*id).is_some()),
+            Errand::Raze(v) => !v.iter().any(|id| self.held(q.team, *id).is_some()) || !self.parked.iter().chain(self.out(g)).any(|u| q.members.contains(&u.id) && self.can_raze(u)),
+            Errand::Keep(v) => !v.iter().any(|id| self.held(q.team, *id).is_some()),
             Errand::Hunt(o) | Errand::Shield(o) => !self.lives(*o),
         }
     }
@@ -332,7 +351,7 @@ impl World {
         let mut foes = q.foes.clone();
         match &q.errand {
             Errand::Hunt(o) => foes = self.out(*o).map(|u| (u.id, 1.0)).collect(),
-            Errand::Raze(v) => foes = v.iter().filter_map(|id| self.unit(*id)).take(7).map(|u| (u.id, if u.class == Class::Turret { 1.5 } else { 1.0 })).collect(),
+            Errand::Raze(v) => foes = v.iter().filter_map(|id| self.held(team, *id)).take(7).map(|u| (u.id, if u.class == Class::Turret { 1.5 } else { 1.0 })).collect(),
             Errand::Keep(_) | Errand::Shield(_) if beat && let Some((at, wide)) = goal => {
                 for f in &mut foes { f.1 -= 0.16; }
                 for u in self.units.iter().filter(|u| u.team != team && u.class == Class::Vehicle) {
@@ -347,7 +366,7 @@ impl World {
             _ => {}
         }
         let raider = q.raiders.iter().find_map(|r| self.unit(r.0));
-        let near = foes.iter().filter_map(|f| self.unit(f.0)).map(gap).fold(f32::MAX, f32::min);
+        let near = foes.iter().filter_map(|f| self.held(team, f.0)).map(gap).fold(f32::MAX, f32::min);
         let resist = |calm| if raider.is_none() { calm } else if q.fights { Stance::Fight } else { Stance::Hide };
         let stance = match &q.errand {
             Errand::None => Stance::Wait,
@@ -524,8 +543,8 @@ impl World {
                     t.live |= plan.is_some() || manned;
                 }
                 Job::Raid(v) => {
-                    v.retain(|id| self.unit(*id).is_some());
-                    let at: Vec<&Unit> = v.iter().filter_map(|id| self.unit(*id)).collect();
+                    v.retain(|id| self.held(team, *id).is_some());
+                    let at: Vec<&Unit> = v.iter().filter_map(|id| self.held(team, *id)).collect();
                     let n = at.len() as f32;
                     (t.over, t.siege, t.cap) = (at.is_empty(), true, 1.3 * n);
                     t.need = n / (1.0 + at.iter().map(|u| toughness(u)).sum::<f32>());
@@ -557,7 +576,7 @@ impl World {
             tasks.push(t);
         }
         // Buildings that will be back soon aren't worth it unless they matter.
-        let new: Vec<(u32, Vec2, bool, f32)> = self.units.iter().filter(|u| u.team != team && u.class != Class::Vehicle && !u.decorative && (u.target || self.mission.federations[u.team as usize % 3].regen_buildings.is_none()))
+        let new: Vec<(u32, Vec2, bool, f32)> = self.units.iter().chain(&self.wrecks).filter(|u| u.team != team && u.class != Class::Vehicle && !u.decorative && (u.target || self.mission.federations[u.team as usize % 3].regen_buildings.is_none()))
             .filter(|u| !tasks.iter().any(|t| t.entry.is_none() && matches!(&t.job, Job::Raid(v) if v.contains(&u.id))) && self.knows(team, u)).map(|u| (u.id, flat(u.pos), u.target, toughness(u))).collect();
         for (id, at, target, tough) in new {
             let old = tasks.iter_mut().find(|t| t.entry.is_none() && !t.over && t.at.distance(at) < 1562.0 && matches!(&t.job, Job::Raid(v) if v.len() < 16));
@@ -769,9 +788,11 @@ impl World {
                 *waiting = false;
             }
             let Some(c) = steps.get(*step) else {
-                // Triggers that stay on run a plan once; others start it over.
+                // Triggers that stay on run a plan once; others start it over. Either
+                // way it has now been finished.
                 *step = 0;
-                if self.mission.triggers.iter().find(|t| t.name == entry.trigger).is_none_or(|t| matches!(t.kind, When::Once | When::FollowsOnce)) { t.over = true; self.finished.insert(entry.plan); }
+                t.over |= self.mission.triggers.iter().find(|t| t.name == entry.trigger).is_none_or(|t| matches!(t.kind, When::Once | When::FollowsOnce));
+                self.finished.insert(entry.plan);
                 return;
             };
             *step += 1;
@@ -816,7 +837,7 @@ impl World {
 
     /// Keeps a side's map of enemy bunkers up to date.
     fn chart(&mut self, team: u8) {
-        let known: Vec<(u32, Vec3)> = self.units.iter().filter(|u| u.class == Class::Turret && u.team != team && self.knows(team, u)).map(|u| (u.id, u.centre())).collect();
+        let known: Vec<(u32, Vec3)> = self.units.iter().chain(&self.wrecks).filter(|u| u.class == Class::Turret && u.team != team && self.knows(team, u)).map(|u| (u.id, u.centre())).collect();
         if known == self.ai.danger[team as usize].known { return; }
         let mut d = std::mem::take(&mut self.ai.danger[team as usize]);
         // Starts over when one is gone.
@@ -825,13 +846,13 @@ impl World {
         (d.known, d.edition) = (known, d.edition + 1);
         self.ai.danger[team as usize] = d;
     }
-    /// Adds what one bunker can see, less with distance.
+    /// Adds what one bunker can see: less with distance, to under a third at its reach.
     fn threat(&self, from: Vec3, map: &mut BTreeMap<u32, u32>) {
         let (n, c, r) = (self.grid(), self.cell_at(flat(from)), (960.0 / self.square()).ceil() as i32);
         for y in (c.1 - r).max(0)..=(c.1 + r).min(n.1 - 1) { for x in (c.0 - r).max(0)..=(c.0 + r).min(n.0 - 1) {
             let p = self.cell_pos((x, y));
             let d = p.distance(flat(from)) / 960.0;
-            let bad = if (x, y) == c { 160 } else if d < 1.0 && self.open(vec3(p.x, self.terrain.height(p.x, p.y) + 31.0, p.y), from) { (160.0 * (1.0 - d)) as u32 } else { 0 };
+            let bad = if (x, y) == c { 160 } else if d <= 1.0 && self.open(vec3(p.x, self.terrain.height(p.x, p.y) + 31.0, p.y), from) { (160.0 * (1.0 - 0.7 * d)) as u32 } else { 0 };
             if bad > 0 { *map.entry((y * n.0 + x) as u32).or_default() += bad; }
         } }
     }
@@ -895,7 +916,7 @@ impl World {
     fn steer(&self, me: &Unit, p: &mut Pilot, t: u64) -> Intent {
         let here = flat(me.pos);
         let mut c = Intent::default();
-        if self.tick / TICK < p.ready { c.drive = brake(me); return c; }
+        if self.tick / TICK < p.ready { c.drive.y = BRAKE; return c; }
         if t.is_multiple_of(32) && p.route.len() > 1 && p.chart != self.ai.danger[me.team as usize].edition { let (to, close) = (p.to, p.close); p.route.clear(); self.go(me, p, to, close); }
         let next = |p: &mut Pilot, n: usize| { p.route.drain(..n); p.began = p.route.first().map_or(0.0, |w| w.distance(here)); };
         while let Some(w) = p.route.first() {
@@ -910,7 +931,7 @@ impl World {
         let Some(&w) = p.route.first() else { return c };
         let d = w - here;
         if let Some(turn) = veer(d, flat(me.vel), me.yaw, me.top_speed(), self.pass(p)) { (c.drive.y, c.aim_rate.x) = (1.0, turn); }
-        else { (c.drive, c.aim_rate.x) = (brake(me), d.dot(flat(right(me.yaw))).signum()); }
+        else { (c.drive.y, c.aim_rate.x) = (BRAKE, d.dot(flat(right(me.yaw))).signum()); }
         c
     }
     /// Whether making for the last of these points still takes in the others.
@@ -964,7 +985,7 @@ impl World {
 
     /// What a pilot may pick from, and whether it's time for buildings.
     fn contacts(&self, me: &Unit, p: &Pilot) -> (Vec<Contact>, bool) {
-        let look = |id: u32, weight: f32| self.unit(id).map(|f| Contact { id, weight, cells: flat(f.pos).distance(flat(me.pos)) / CELL, clear: self.clear(me, f), building: f.class != Class::Vehicle });
+        let look = |id: u32, weight: f32| self.held(me.team, id).map(|f| Contact { id, weight, cells: flat(f.pos).distance(flat(me.pos)) / CELL, clear: self.clear(me, f), building: f.class != Class::Vehicle });
         let mut v: Vec<Contact> = if matches!(p.duty, Duty::Wait | Duty::Go(_) | Duty::Land(_)) { vec![] } else { self.marks(p.group).into_iter().filter_map(|m| look(m.0, m.1)).collect() };
         let siege = match p.duty {
             Duty::Fight | Duty::Close => v.iter().any(|c| c.building) && !v.iter().any(|c| !c.building && c.clear && c.cells < 30.0),
@@ -1063,7 +1084,7 @@ impl World {
         if p.state == State::Flee { p.fled += 4; } else { p.stood += 4; }
 
         let s = self.skill(me);
-        let foe = p.foe.and_then(|id| self.unit(id));
+        let foe = p.foe.and_then(|id| self.held(me.team, id));
         let (mut c, mut slot, mut lock, mut arrived) = (Intent::default(), me.slot, None, false);
         // Travels go wrong only when the way runs out short of the goal.
         let lost = |p: &Pilot| p.route.is_empty() && !p.there;
@@ -1076,7 +1097,7 @@ impl World {
                 let place = flat(l.pos) + off;
                 let gap = place.distance(flat(me.pos));
                 let (pace, near) = (l.vel.length() / 15.6, gap.min(l.pos.distance(me.pos)) / 320.0);
-                if pace < 1.0 && pace + near < 1.0 { c.drive = brake(me); p.route.clear(); }
+                if pace < 1.0 && pace + near < 1.0 { c.drive.y = BRAKE; p.route.clear(); }
                 else {
                     if start || t.is_multiple_of(16) || lost(p) { let ahead = (gap / me.top_speed()).clamp(1.5, 30.0); self.go(me, p, place + flat(l.vel) * ahead, 0.11); }
                     c = self.steer(me, p, t);
@@ -1102,7 +1123,8 @@ impl World {
                     let away = !p.there || to.distance(flat(me.pos)) > close;
                     if start || lost(p) || (t.is_multiple_of(every) && away) { self.go(me, p, to, close); }
                     c = self.steer(me, p, t);
-                    if p.route.is_empty() { c.drive = brake(me); }
+                    // At a post the controls are let go and it coasts; a base is stopped at.
+                    if p.route.is_empty() && p.state == State::Land { c.drive.y = BRAKE; }
                 }
             }
             (State::Raze, Some(b)) => (c, slot) = self.besiege(me, b, p, t, start),
@@ -1185,23 +1207,28 @@ impl World {
     /// The weapon for a building, and how near it needs to be.
     fn breach(&self, me: &Unit, b: &Unit) -> Option<(usize, f32)> {
         let plasma = armed(me, PLASMA).map(|s| (s, 0.8 * me.guns[s].range));
-        plasma.filter(|p| b.centre().distance(me.centre()) < p.1).or(armed(me, DESIGNATOR).filter(|_| self.launcher(me.team)).map(|s| (s, 1440.0)))
+        plasma.filter(|p| b.bullseye().unwrap_or(b.pos).distance(me.centre()) < p.1).or(armed(me, DESIGNATOR).filter(|_| self.launcher(me.team)).map(|s| (s, 1440.0)))
             .or(plasma.filter(|_| b.class != Class::Turret)).or(armed(me, MISSILE).map(|s| (s, 1440.0))).or(plasma)
     }
     /// Finds a spot to shoot at a building from, and does so.
     fn besiege(&self, me: &Unit, b: &Unit, p: &mut Pilot, t: u64, start: bool) -> (Intent, usize) {
         let mut c = Intent::default();
         let Some((slot, reach)) = self.breach(me, b) else { return (c, me.slot) };
-        let (at, laser) = (b.centre(), me.guns[slot].kind == DESIGNATOR);
+        // With nothing left standing, it makes for the spot to see for itself.
+        let Some(at) = b.bullseye() else {
+            if start || (p.route.is_empty() && !p.there) { self.go(me, p, flat(b.pos), 96.0); }
+            return (self.steer(me, p, t), slot);
+        };
+        let laser = me.guns[slot].kind == DESIGNATOR;
         let good = at.distance(me.centre()) <= reach && self.open(at, me.centre());
         // A missile that has been called for needs watching until it lands.
         let called = laser && self.strikes.iter().any(|s| s.owner == me.id);
         if !called && (start || (p.route.is_empty() && (p.wasted >= 3 || !p.there || t.is_multiple_of(32)))) {
             if good && p.wasted < 3 { p.route.clear(); p.there = true; }
-            else { let to = self.stand(me, b, reach, laser).unwrap_or(flat(b.pos)); self.go(me, p, to, 96.0); p.wasted = 0; }
+            else { let to = self.stand(me, b, at, reach, laser).unwrap_or(flat(b.pos)); self.go(me, p, to, 96.0); p.wasted = 0; }
         }
         if !p.route.is_empty() { return (self.steer(me, p, t), slot); }
-        c.drive = brake(me);
+        c.drive.y = BRAKE;
         c.aim_rate = point(me, at);
         let on = me.centre() + forward(me.yaw, me.aim()) * at.distance(me.centre());
         c.fire = good && !called && on.distance(at) < b.radius && self.time >= p.sorry;
@@ -1209,8 +1236,8 @@ impl World {
     }
     /// The best place to shoot at a building from: out of other bunkers' reach
     /// first, then near.
-    fn stand(&self, me: &Unit, b: &Unit, reach: f32, laser: bool) -> Option<Vec2> {
-        let (c, at) = (flat(b.pos), b.centre());
+    fn stand(&self, me: &Unit, b: &Unit, at: Vec3, reach: f32, laser: bool) -> Option<Vec2> {
+        let c = flat(at);
         let to = flat(me.pos) - c;
         let far = to.length().max(1.0);
         let bunker = b.class == Class::Turret;
@@ -1454,6 +1481,55 @@ mod tests {
         for _ in 0..100 { run(&mut w, 1.0); if let Some(g) = w.units.iter().find(|u| u.name == "G") { least = least.min(flat(g.pos - w.units[first(&w, "T")].pos).length()); } }
         assert!(least > 960.0 && w.units.iter().all(|u| u.name != "G"), "{least}");
         assert_eq!(w.units[first(&w, "T")].armour, full);
+    }
+    #[test]
+    fn a_fallen_building_is_believed_in_until_seen() {
+        let mut w = world(&side(0, "Trigger=Default\nPlan=P\nImportance=10\nFixedGroup=T\n", "#VehicleGroup T\nCoords=0,0\nTankType=UTB\nNumber=1\n#Plan P\nDestroyInstallation(G)\n#Federation 1\n#Installation G\nCoords=0,600000\nType=MCommand\nSeen=1\n"));
+        w.step(&Intent::default());
+        let (g, k) = (group(&w, "T"), first(&w, "G"));
+        // It falls 9 km off.
+        w.units[k].dead = true;
+        for p in &mut w.units[k].sections { p.down = true; }
+        run(&mut w, 8.0);
+        assert!(w.unit(w.wrecks[0].id).is_none() && w.ai.groups[g].errand == Errand::Raze(vec![w.wrecks[0].id]) && w.ai.groups[g].stance == Stance::Near);
+        let t = first(&w, "T");
+        // Brought close and held there, it sees.
+        for _ in 0..960 { w.units[t].pos = w.wrecks[0].pos + vec3(0.0, 8.0, 300.0); w.step(&Intent::default()); }
+        assert!(!matches!(w.ai.groups[g].errand, Errand::Raze(_)) && w.ai.stands[0].is_empty());
+    }
+    #[test]
+    fn guards_pay_no_heed_to_bunkers() {
+        let mut w = world(&side(0, "Trigger=Default\nPlan=P\nImportance=10\nFixedGroup=T\n", "#Installation D\nCoords=0,0\nType=UDepot\n#VehicleGroup T\nCoords=0,9000\nTankType=UTB\nNumber=1\n#Plan P\nProtectInstallation(D)\n#Federation 1\n#Installation G\nCoords=0,600000\nType=MTurret\n#VehicleGroup F\nCoords=0,600000\nTankType=MTB\nNumber=1\n"));
+        w.step(&Intent::default());
+        let (g, d) = (group(&w, "T"), first(&w, "D"));
+        let (gun, tank) = (w.units[first(&w, "G")].id, w.units[first(&w, "F")].id);
+        w.felt(d, gun);
+        assert!(w.ai.groups[g].foes.is_empty());
+        w.felt(d, tank);
+        assert_eq!(w.ai.groups[g].foes, [(tank, 1.0)]);
+        let t = first(&w, "T");
+        w.felt(t, gun);
+        assert!(w.ai.groups[g].raiders.is_empty());
+    }
+    #[test]
+    fn a_plan_that_repeats_is_finished_each_time_round() {
+        let mut w = world(&side(0, "Trigger=Again\nPlan=Rest\nImportance=10\nFixedGroup=T\n", "#VehicleGroup T\nCoords=0,0\nTankType=UTB\nNumber=1\n#Plan Rest\nWait(5)\n#Trigger Again\nType=Permanent\nIsPassed(0)\n"));
+        run(&mut w, 30.0);
+        assert!(w.finished.contains("Rest") && w.executing("Rest"));
+    }
+    #[test]
+    fn buildings_are_aimed_at_by_their_first_standing_section() {
+        let mut w = world("#Federation 1\n#Installation D\nCoords=0,120000\nType=UDepot\n");
+        let hubs = [vec3(0.0, 1.0, 0.0), vec3(20.0, 1.0, 0.0), vec3(-20.0, 1.0, 0.0), vec3(0.0, 1.0, 30.0)];
+        w.shape(|k, _| if k == "UDepot" { Shape { boxes: hubs.iter().enumerate().map(|(i, h)| Solid { section: i, low: *h - 5.0, high: *h + 5.0 }).collect(), hubs: hubs.to_vec(), ..Default::default() } } else { Default::default() });
+        let k = first(&w, "D");
+        let at = |w: &World| w.units[k].bullseye().map(|p| p - w.units[k].pos);
+        assert_eq!(at(&w), Some(hubs[0]));
+        w.units[k].sections[0].down = true;
+        assert_eq!(at(&w), Some(hubs[1]));
+        for p in &mut w.units[k].sections { p.down = true; }
+        w.units[k].dead = true;
+        assert_eq!(at(&w), None);
     }
     #[test]
     fn a_saved_battle_goes_on_the_same() {

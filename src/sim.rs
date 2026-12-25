@@ -14,6 +14,8 @@ mod ai;
 pub const DT: f32 = 1.0 / 120.0;
 /// Steps in one of the original's ticks.
 const TICK: u64 = 12;
+/// A throttle that brakes instead, as the original marks it.
+pub(crate) const BRAKE: f32 = -10.0;
 const DRAG: f32 = 0.2225;
 /// Thrust each second, as a share of top speed.
 const THRUST: f32 = 0.5;
@@ -87,6 +89,8 @@ pub struct Unit {
     /// Where a turret points: turned from the building, and raised.
     pub barrel: Vec2,
     pub boxes: Vec<Solid>,
+    /// The origin of each section of a building.
+    hubs: Vec<Vec3>,
     /// Where each kind of weapon fires from, and which side is next.
     mounts: Vec<Vec3>, shots: u32,
     /// Counts down while running out of a base, when nothing can be steered.
@@ -103,7 +107,7 @@ impl Default for Unit {
             pos: Vec3::ZERO, home: Vec3::ZERO, vel: Vec3::ZERO, yaw: 0.0, pitch: 0.0, roll: 0.0, radius: 9.0,
             armour: [0.0; 4], plate: 0.0, renew: 0.0, rest: [0.0; 4], gear: [0; 4], fitted: [0; 4], inner: 0.0, limit: 0.0, dead: false, sections: vec![],
             speed: 40.0, guns: vec![], slot: 0, since_shot: 60.0, ammo: [0; 4], energy: 0.0, battery: 0.0, net: 0.0, sight: 0.0, stealth: 1.0, active: true,
-            pressed: Vec2::ZERO, spin: Vec2::ZERO, level: 60.0, stall: 0.0, felt: Vec3::ZERO, barrel: Vec2::ZERO, boxes: vec![], mounts: vec![], shots: 0, leaving: 0.0, hurt_by: None,
+            pressed: Vec2::ZERO, spin: Vec2::ZERO, level: 60.0, stall: 0.0, felt: Vec3::ZERO, barrel: Vec2::ZERO, boxes: vec![], hubs: vec![], mounts: vec![], shots: 0, leaving: 0.0, hurt_by: None,
         }
     }
 }
@@ -147,6 +151,12 @@ impl Unit {
     pub fn centre(&self) -> Vec3 {
         if let Some((lo, hi)) = self.bounds() { return self.to_world((lo + hi) / 2.0); }
         self.pos + Vec3::Y * match self.class { Class::Vehicle => 1.0, Class::Turret => 14.0, Class::Building => 16.0 }
+    }
+    /// Where pilots aim at a building: the origin of its first standing section.
+    /// None once all are down.
+    pub fn bullseye(&self) -> Option<Vec3> {
+        if self.dead { return None; }
+        Some(self.hubs.iter().enumerate().find(|h| self.stands(h.0)).map_or_else(|| self.centre(), |h| self.to_world(*h.1)))
     }
     /// Corners around everything that still stands.
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> { self.boxes.iter().filter(|b| self.stands(b.section)).map(|b| (b.low, b.high)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) }
@@ -323,7 +333,9 @@ impl Unit {
         let pace = self.vel.length();
         let nose = forward(self.yaw, self.pitch);
         self.vel *= 1.0 - DRAG * DT;
-        if self.stall <= 0.0 { self.vel += (nose * i.drive.y + right(self.yaw) * i.drive.x) * top * THRUST * DT; }
+        // Braking takes a ninth of the speed every tenth of a second.
+        let (push, hold) = if i.drive.y == BRAKE { (0.0, 0.89f32.powf(DT * 10.0)) } else { (i.drive.y, 1.0) };
+        if self.stall <= 0.0 { self.vel = self.vel * hold + (nose * push + right(self.yaw) * i.drive.x) * top * THRUST * DT; }
         if i.lift != 0.0 { self.vel.y += i.lift * top * THRUST * DT; }
         let now = self.vel.length();
         // Too fast, it slows to its top speed over a few moments.
@@ -618,6 +630,7 @@ impl World {
         };
         w.enter_bases();
         w.muster();
+        w.informed();
         w.look();
         w
     }
@@ -641,7 +654,7 @@ impl World {
             let s = of(&u.kind, u.team);
             for (section, number, inside, outside) in s.doors { self.doors.push(Door { base: u.id, section, number, open: 0.0, user: None, closing: false, inside, outside }); }
             if s.boxes.is_empty() { continue; }
-            (u.boxes, u.radius, u.mounts) = (s.boxes, s.radius, s.mounts);
+            (u.boxes, u.radius, u.mounts, u.hubs) = (s.boxes, s.radius, s.mounts, s.hubs);
         }
         for (id, y) in self.level_ground() {
             for u in self.units.iter_mut().chain(&mut self.ruins).chain(&mut self.reserve).filter(|u| u.id == id) { u.pos.y = y; u.home.y = y; }
@@ -737,11 +750,16 @@ impl World {
         let told = self.mission.federations[mine as usize % 3].disclose_vehicles;
         self.tracked = !told && (0..3).any(|s| s != mine as usize && sight[&0][s] > 0);
         self.sight = sight;
-        let mine_sees = |x: &Unit| { let f = &self.mission.federations[x.team as usize % 3]; f.disclose_buildings || (f.disclose_targets && x.target) || self.units.iter().any(|b| b.team == mine && self.detects(b, x)) };
         // One lost out of sight stays on the map until someone looks.
-        let gone: Vec<u32> = self.wrecks.iter().filter(|x| self.known.contains(&x.id) && mine_sees(x)).map(|x| x.id).collect();
+        let gone: Vec<u32> = self.wrecks.iter().filter(|x| self.known.contains(&x.id) && self.surveys(mine, x)).map(|x| x.id).collect();
         self.known.extend(self.units.iter().filter(|u| u.team != mine && u.class != Class::Vehicle && self.visible.contains(&u.id)).map(|u| u.id));
         for id in gone { self.known.remove(&id); }
+        self.survey();
+    }
+    /// Whether a side can make out a building, standing or not.
+    fn surveys(&self, side: u8, x: &Unit) -> bool {
+        let f = &self.mission.federations[x.team as usize % 3];
+        f.disclose_buildings || (f.disclose_targets && x.target) || self.units.iter().any(|b| b.team == side && self.detects(b, x))
     }
 
     // ---- Mission logic ---------------------------------------------------
@@ -776,7 +794,7 @@ impl World {
             "IsPassed" => self.time >= n(0)?,
             "NotPassed" => self.time < n(0)?,
             "Wait" => match n(0) { Some(t) => self.time - since >= t, None => self.on(a(0)?) },
-            "IsFinished" => self.finished.contains(a(0)?),
+            "IsFinished" => { let p = a(0)?; self.finished.iter().any(|f| matches(p, f)) }
             "IsExecuting" => self.executing(a(0)?),
             "IsMissionScore" => self.accomplished && self.score().total >= n(0)?,
             "IsCampaignScore" => self.standing.rating >= n(0)?,
