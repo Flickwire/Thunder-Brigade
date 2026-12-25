@@ -167,9 +167,39 @@ impl sdl3::audio::AudioCallback<f32> for Out {
     }
 }
 
+/// The open sound output. The sdl3 crate frees the callback before it closes the
+/// stream, while SDL's thread may still be mixing; halting it first waits for that.
+pub struct Speaker<C: sdl3::audio::AudioCallback<f32>>(pub sdl3::audio::AudioStreamWithCallback<C>);
+impl<C: sdl3::audio::AudioCallback<f32>> Drop for Speaker<C> { fn drop(&mut self) { let _ = self.0.pause(); } }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn closing_the_sound_waits_for_the_mixing() {
+        use std::{sync::atomic::{AtomicBool, Ordering::SeqCst}, thread::sleep, time::Duration};
+        #[derive(Default)]
+        struct Seen { busy: AtomicBool, cut_off: AtomicBool }
+        struct Slow(Arc<Seen>);
+        impl sdl3::audio::AudioCallback<f32> for Slow {
+            fn callback(&mut self, _: &mut sdl3::audio::AudioStream, _: i32) {
+                let seen = self.0.clone();
+                seen.busy.store(true, SeqCst);
+                sleep(Duration::from_millis(100));
+                seen.busy.store(false, SeqCst);
+            }
+        }
+        impl Drop for Slow { fn drop(&mut self) { self.0.cut_off.store(self.0.busy.load(SeqCst), SeqCst); } }
+        sdl3::hint::set("SDL_AUDIO_DRIVER", "dummy");
+        let sdl = sdl3::init().unwrap();
+        let spec = sdl3::audio::AudioSpec { freq: Some(RATE as i32), channels: Some(2), format: Some(sdl3::audio::AudioFormat::f32_sys()) };
+        let seen = Arc::new(Seen::default());
+        let s = Speaker(sdl.audio().unwrap().open_playback_stream(&spec, Slow(seen.clone())).unwrap());
+        s.0.resume().unwrap();
+        while !seen.busy.load(SeqCst) { sleep(Duration::from_millis(1)); }
+        drop(s);
+        assert!(!seen.cut_off.load(SeqCst));
+    }
     #[test]
     fn voices_pan_play_once_and_end() {
         let s = Arc::new(Sound { rate: RATE, channels: 1, samples: vec![16384; 11], ..Default::default() });
