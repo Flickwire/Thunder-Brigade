@@ -41,9 +41,12 @@ impl Editor {
     /// Opens a scenario, by its path without the ending.
     pub fn open(src: &Source, mission: &str) -> Result<Self, String> {
         let draft = Draft::parse(&src.read(&format!("{mission}.sce")).map_err(|e| e.to_string())?)?;
-        let mut e = Self { draft: Draft::default(), name: String::new(), team: 0, windows: Windows::default(), menu: None, plan: Plan::new(Vec2::ZERO, None), disclosed: false, down: false, terrain: String::new(), wait: None, picture: None, layers: None };
+        let mut e = Self::blank();
         e.begin(src, draft, crate::menu::short(mission));
         Ok(e)
+    }
+    fn blank() -> Self {
+        Self { draft: Draft::default(), name: String::new(), team: 0, windows: Windows::default(), menu: None, plan: Plan::new(Vec2::ZERO, None), disclosed: false, down: false, terrain: String::new(), wait: None, picture: None, layers: None }
     }
     /// Starts on a scenario: its pilot is selected, in the middle and of the side to edit.
     fn begin(&mut self, src: &Source, draft: Draft, name: String) {
@@ -126,8 +129,10 @@ impl Editor {
         match nav.key {
             Some(Keycode::Plus | Keycode::Equals | Keycode::KpPlus) => self.plan.zoom(1),
             Some(Keycode::Minus | Keycode::KpMinus) => self.plan.zoom(-1),
+            Some(Keycode::Period) => self.plan.centre(&self.draft.things()),
             Some(Keycode::F10) => self.menu = Some(Open { item: Some(0), ..Default::default() }),
-            Some(Keycode::R) => if let Some(t) = self.chosen().filter(|t| matches!(t.what, What::Pilot | What::Building)) { self.draft.turn(t.key, (t.dir + if nav.shift { -22.5 } else { 22.5 }).rem_euclid(360.0)); },
+            // In sixteenths, as the pilot's arrow has them.
+            Some(Keycode::R) => if let Some(t) = self.chosen().filter(|t| matches!(t.what, What::Pilot | What::Building)) { self.draft.turn(t.key, (((t.dir / 22.5).round() + if nav.shift { -1.0 } else { 1.0 }) * 22.5).rem_euclid(360.0)); },
             _ => if let Some(a) = menus::shortcut(&self.state(), nav) { return self.act(a); },
         }
         false
@@ -227,3 +232,69 @@ fn pen<'a>(d: &Pen<'a>) -> Pen<'a> { Pen { b: Batch::new(d.a.white), glass: Batc
 
 /// From cells to the file's own units.
 fn file(at: Vec2) -> Vec2 { (at * 1024.0).round() }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn editor() -> Editor {
+        let draft = Draft::parse(b"#Map\r\nTerrain=\"a.dat\"\r\nSky=\"a.sky\"\r\n#Player\r\nCoords=0,0\r\nTank=UTB\r\nFederation=0\r\n#Federation 0\r\n#Federation 1\r\n").unwrap();
+        let mut e = Editor { draft, ..Editor::blank() };
+        e.deselect();
+        e
+    }
+    fn press(e: &mut Editor, nav: Nav) -> bool { e.keys(&nav) }
+    fn key(k: Keycode) -> Nav { Nav { key: Some(k), ..Default::default() } }
+    fn back() -> Nav { Nav { back: true, ..Default::default() } }
+
+    #[test]
+    fn escape_undoes_one_thing_at_a_time() {
+        let mut e = editor();
+        let pilot = e.plan.chosen;
+        press(&mut e, key(Keycode::_3));
+        e.put(vec2(10.0, -5.0));
+        assert!(e.chosen().is_some_and(|t| t.kind == "UTS2" && t.team == 0 && t.at == vec2(10240.0, -5120.0)));
+        press(&mut e, Nav { alt: true, ..key(Keycode::_5) });
+        assert_eq!(e.plan.carry, Some(Carry { kind: "UDepot", what: What::Building }));
+        assert!(!press(&mut e, back()) && e.plan.carry.is_none() && e.plan.chosen != pilot);
+        assert!(!press(&mut e, back()) && e.plan.chosen == pilot && !e.windows.open());
+        // There are changes to ask about.
+        assert!(!press(&mut e, back()) && e.windows.open());
+        assert!(press(&mut editor(), back()));
+    }
+    #[test]
+    fn only_foes_of_the_pilot_can_be_targets() {
+        let mut e = editor();
+        e.act(Act::Tank("UTB"));
+        e.put(Vec2::ZERO);
+        assert!(e.state().target.is_none() && e.state().info && e.state().delete);
+        e.act(Act::Edit(1));
+        // What belongs to a side that isn't edited can't stay selected.
+        assert_eq!(e.chosen().map(|t| t.what), Some(What::Pilot));
+        e.act(Act::Tank("MTB"));
+        e.put(Vec2::ZERO);
+        press(&mut e, key(Keycode::T));
+        assert_eq!(e.state().target, Some(true));
+        press(&mut e, key(Keycode::Delete));
+        assert!(e.chosen().is_some_and(|t| t.what == What::Pilot) && !e.state().delete);
+        e.act(Act::Side(1));
+        assert_eq!(e.draft.pilot(), (1, "MTB".into()));
+    }
+    #[test]
+    fn wingmen_and_turning() {
+        let mut e = editor();
+        for i in 0..WINGMEN { e.act(Act::Wingman("UTB")); e.put(vec2(i as f32, 0.0)); }
+        assert!(e.chosen().is_some_and(|t| t.what == What::Wingman) && !e.windows.open());
+        // Tanks other than the pilot's have no heading.
+        let was = e.draft.bytes();
+        press(&mut e, key(Keycode::R));
+        assert_eq!(e.draft.bytes(), was);
+        e.act(Act::Wingman("UTB"));
+        assert!(e.windows.open() && e.plan.carry.is_none());
+        e.deselect();
+        press(&mut e, Nav { shift: true, ..key(Keycode::R) });
+        // Files hold whole degrees; that doesn't add up over many turns.
+        assert!((e.chosen().unwrap().dir - 337.5).abs() <= 0.5);
+        press(&mut e, key(Keycode::R));
+        assert_eq!(e.chosen().unwrap().dir, 0.0);
+    }
+}

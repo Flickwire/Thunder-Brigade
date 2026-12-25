@@ -112,6 +112,8 @@ impl Plan {
     pub fn zoom(&mut self, by: i32) { self.zoom = (self.zoom + by).clamp(self.least(), CLOSEST); }
     /// Looks somewhere, as far as the planet's edge.
     pub fn look(&mut self, at: Vec2) { self.mid = self.land.map_or(at, |[a, b]| at.clamp(a, b)); }
+    /// Looks at what is selected.
+    pub fn centre(&mut self, things: &[Thing]) { if let Some(t) = things.iter().find(|t| Some(t.key) == self.chosen) { self.look(cells(t.at)); } }
     /// Moves the view by parts of what it shows.
     pub fn scroll(&mut self, way: Vec2, steps: f32) { self.look(self.mid + way * steps * STEP * vec2(MAP[2], MAP[3]) / (self.zoom as f32).exp2()); }
 
@@ -146,7 +148,7 @@ impl Plan {
                 self.grip = Grip::Button(i);
                 match i {
                     0..4 => { self.scroll(WAYS[i], 1.0); self.wait = AGAIN; }
-                    CENTRE => if let Some(t) = self.chosen.and_then(find) { self.look(cells(t.at)); },
+                    CENTRE => self.centre(things),
                     INFO => deed = Some(Deed::Info),
                     _ => self.zoom(if i == CLOSER { 1 } else { -1 }),
                 }
@@ -178,21 +180,23 @@ impl Plan {
 
     /// The buttons and thumbs around the map.
     pub fn controls(&self, d: &mut Pen, at: Vec2, down: bool, info: bool) {
-        let cut = |d: &mut Pen, name: &str, i: usize, p: Vec2| {
+        let cut = |d: &mut Pen, name: &str, i: usize, p: Vec2, foot: f32| {
             let Some(f) = d.a.frames(name).get(i).copied() else { return };
-            let h = f.h.min(EDGE - p.y);
-            let uv = [f.uv[0], f.uv[1], f.uv[2], f.uv[1] + (f.uv[3] - f.uv[1]) * h / f.h];
+            let h = f.h.min(foot - p.y);
+            // Blended sizes would mix in what surrounds the picture, so its rim is left out.
+            let rim = if d.s.fract() == 0.0 { 0.0 } else { 0.5 / d.a.size as f32 };
+            let uv = [f.uv[0] + rim, f.uv[1] + rim, f.uv[2] - rim, f.uv[1] + (f.uv[3] - f.uv[1]) * h / f.h - rim];
             d.b.image((p.x + d.dx) * d.s, (p.y + d.dy) * d.s, f.w * d.s, h * d.s, uv, Vec4::ONE);
         };
         if self.land.is_some() {
-            cut(d, "SBHorThumb", 0, vec2(self.thumb(0).round(), 80.0));
-            d.frame("SBVerThumb", 0, vec2(531.0, self.thumb(1).round()), Vec4::ONE);
+            cut(d, "SBHorThumb", 0, vec2(self.thumb(0).round(), 80.0), EDGE);
+            cut(d, "SBVerThumb", 0, vec2(531.0, self.thumb(1).round()), 480.0);
         }
         let hot = self.button(at, info);
         for (i, (name, p)) in BUTTONS.iter().enumerate() {
             let held = down && self.grip == Grip::Button(i);
             let look = if !self.works(i, info) { 3 } else if hot != Some(i) || (down && !held) { 0 } else { 1 + held as usize };
-            if i < 2 { cut(d, name, look, *p); } else { d.frame(name, look, *p, Vec4::ONE); }
+            if i < 2 { cut(d, name, look, *p, EDGE); } else { d.frame(name, look, *p, Vec4::ONE); }
         }
     }
 
