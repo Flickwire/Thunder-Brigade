@@ -466,6 +466,8 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
         let (glass, screen) = (pen.glass, pen.b);
         scene.lamps = looks.lamps(&world, &cam, scene.light);
         scene.beam = world.active_sensors && world.player().alive() && scene.light < 1.0;
+        let (detail, video) = helm.looks();
+        (r.detail, r.scale) = (detail, if video > 0 && video < size.1 { video as f32 / size.1 as f32 } else { 1.0 });
         let (fx, none) = (looks.draw(&world, &cam, &atlas), Batch::new(atlas.white));
         if map.open {
             let (all, at) = ([0, 0, size.0 as i32, size.1 as i32], map::Map::inset(size));

@@ -1,4 +1,5 @@
 //! OpenGL 3.3 renderer.
+use crate::options::Detail;
 use glam::{Mat4, Vec3, Vec4, vec3, vec4};
 use glow::HasContext;
 use thunder_brigade::{assets::{jpeg::Image, model::{Joint, Model, Pose, pose_parts}}, terrain::{CELL, LEVELS, Point, SIDE, Terrain}};
@@ -63,6 +64,11 @@ struct Ground { vao: glow::VertexArray, buffer: glow::Buffer, low: f32, high: f3
 type Key = (u8, i32, i32);
 /// How far each level reaches, in metres.
 fn reach(level: u8) -> f32 { 2880.0 / (1 << level) as f32 }
+/// The finest level drawn, how much of each level's reach is used, and from how
+/// far into it points melt. A shorter reach has to melt later, or gaps open.
+fn coarseness(d: Detail) -> (u8, f32, f32) {
+    match d { Detail::High => (LEVELS, 1.0, 0.75), Detail::Medium => (LEVELS - 1, 0.85, 0.8), Detail::Low => (LEVELS - 2, 0.75, 0.84) }
+}
 
 /// Coloured, optionally textured triangles, rebuilt each frame.
 pub struct Batch { v: Vec<f32>, white: [f32; 2] }
@@ -102,6 +108,12 @@ pub struct Renderer {
     /// The part of the window to draw the world in, if not all: left, bottom,
     /// width and height.
     pub port: Option<[i32; 4]>,
+    /// How finely the ground is drawn.
+    pub detail: Detail,
+    /// The size the world is drawn at, as a part of the window's; then stretched.
+    pub scale: f32,
+    /// Where it is drawn when smaller: the frame, its colour and depth.
+    small: Option<(glow::Framebuffer, [glow::Renderbuffer; 2])>,
     terrain: Program, model: Program, sky: Program, flat: Program, glass: Program,
     ground: HashMap<Key, Ground>, squares: glow::Buffer, frame: u32,
     sky_tex: Option<glow::Texture>, water: Option<glow::Texture>, atlas: Option<glow::Texture>, empty: glow::VertexArray,
@@ -148,7 +160,7 @@ impl Renderer {
                 sky: prog(SKY_VS, SKY_FS, &["inv", "fog"])?,
                 flat: prog(FLAT_VS, FLAT_FS, &["vp"])?, glass: prog(FLAT_VS, GLASS_FS, &["vp"])?,
                 ground: HashMap::new(), squares, frame: 0, sky_tex: None, water: None, atlas: None,
-                empty: gl.create_vertex_array()?, batch, models: HashMap::new(), port: None, gl,
+                empty: gl.create_vertex_array()?, batch, models: HashMap::new(), port: None, detail: Detail::default(), scale: 1.0, small: None, gl,
             })
         }
     }
@@ -190,17 +202,19 @@ impl Renderer {
 
     /// Picks the patches to draw: fine ones near the eye, coarser ones beyond.
     /// The number is a quarter, for when nearer quarters are drawn finer.
-    fn pick(t: &Terrain, eye: Vec3, key: Key, out: &mut Vec<(Key, Option<i32>)>) {
+    fn pick(t: &Terrain, eye: Vec3, detail: Detail, key: Key, out: &mut Vec<(Key, Option<i32>)>) {
         let (level, x, y) = key;
         let away = |level: u8, x: i32, y: i32| {
             let s = SIDE as f32 * CELL / (1 << level) as f32;
             let (dx, dz) = ((x as f32 * s - eye.x).max(eye.x - (x + 1) as f32 * s).max(0.0), (-(y + 1) as f32 * s - eye.z).max(eye.z + y as f32 * s).max(0.0));
             dx.hypot(dz)
         };
-        if level == LEVELS || away(level, x, y) > reach(level + 1) { out.push((key, None)); return; }
+        let (fine, part, _) = coarseness(detail);
+        let near = reach(level + 1) * part;
+        if level == fine || away(level, x, y) > near { out.push((key, None)); return; }
         for q in 0..4 {
             let (cx, cy) = (x * 2 + q % 2, y * 2 + q / 2);
-            if away(level + 1, cx, cy) > reach(level + 1) { out.push((key, Some(q))); } else { Self::pick(t, eye, (level + 1, cx, cy), out); }
+            if away(level + 1, cx, cy) > near { out.push((key, Some(q))); } else { Self::pick(t, eye, detail, (level + 1, cx, cy), out); }
         }
     }
 
@@ -237,7 +251,7 @@ impl Renderer {
         let (x0, y0) = ((t.x0 / size).round() as i32, (-(t.z0 + t.h as f32 * CELL) / size).round() as i32);
         for y in y0..y0 + t.h as i32 / SIDE { for x in x0..x0 + t.w as i32 / SIDE {
             let near = Vec3::new(eye.x.clamp(x as f32 * size, (x + 1) as f32 * size), eye.y, eye.z.clamp(-(y + 1) as f32 * size, -y as f32 * size));
-            if near.distance(eye) < far { Self::pick(t, eye, (0, x, y), &mut list); }
+            if near.distance(eye) < far { Self::pick(t, eye, self.detail, (0, x, y), &mut list); }
         } }
         for (k, _) in &list { self.upload(t, *k)?; }
         Ok(list)
@@ -264,16 +278,45 @@ impl Renderer {
 
     pub fn draw(&mut self, size: (u32, u32), cam: &Camera, s: &Scene, ground: Option<&Terrain>, items: &[Item], l: &Layers) -> Result<(), String> {
         let patches = match ground { Some(t) => self.prepare(t, cam.eye, s.fade.1)?, None => vec![] };
-        unsafe { self.paint(size, cam, s, &patches, items, l); }
+        let small = match self.scale < 1.0 { true => Some(self.shrunk(size)?), false => None };
+        unsafe { self.paint(size, cam, s, &patches, items, l, small); }
         Ok(())
     }
 
-    unsafe fn paint(&self, size: (u32, u32), cam: &Camera, s: &Scene, patches: &[(Key, Option<i32>)], items: &[Item], l: &Layers) { unsafe {
+    /// The part of the window being drawn to: left, bottom, width and height.
+    fn target(&self, size: (u32, u32)) -> [i32; 4] { self.port.unwrap_or([0, 0, size.0 as i32, size.1 as i32]) }
+
+    /// Gets the smaller frame ready, and gives its size.
+    fn shrunk(&mut self, size: (u32, u32)) -> Result<(glow::Framebuffer, i32, i32), String> {
+        let [_, _, w, h] = self.target(size);
+        let (w, h) = (((w as f32 * self.scale).round() as i32).max(1), ((h as f32 * self.scale).round() as i32).max(1));
+        let gl = &self.gl;
+        unsafe {
+            let (frame, buffers) = match self.small {
+                Some(s) => s,
+                None => (gl.create_framebuffer()?, [gl.create_renderbuffer()?, gl.create_renderbuffer()?]),
+            };
+            // The map's view is another size than the rest, so size it each time.
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(frame));
+            for (b, kind, at) in [(buffers[0], glow::RGB8, glow::COLOR_ATTACHMENT0), (buffers[1], glow::DEPTH_COMPONENT24, glow::DEPTH_ATTACHMENT)] {
+                gl.bind_renderbuffer(glow::RENDERBUFFER, Some(b));
+                gl.renderbuffer_storage(glow::RENDERBUFFER, kind, w, h);
+                gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, at, glow::RENDERBUFFER, Some(b));
+            }
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            self.small = Some((frame, buffers));
+            Ok((frame, w, h))
+        }
+    }
+
+    unsafe fn paint(&self, size: (u32, u32), cam: &Camera, s: &Scene, patches: &[(Key, Option<i32>)], items: &[Item], l: &Layers, small: Option<(glow::Framebuffer, i32, i32)>) { unsafe {
         let gl = &self.gl;
         let vp = cam.proj * cam.view;
         let mat = |p: &Program, n: &'static str, m: Mat4| gl.uniform_matrix_4_f32_slice(p.at[n].as_ref(), false, &m.to_cols_array());
         let v3 = |p: &Program, n: &'static str, v: Vec3| gl.uniform_3_f32(p.at[n].as_ref(), v.x, v.y, v.z);
-        let [x, y, w, h] = self.port.unwrap_or([0, 0, size.0 as i32, size.1 as i32]);
+        let whole = self.target(size);
+        let [x, y, w, h] = small.map_or(whole, |s| [0, 0, s.1, s.2]);
+        if let Some(s) = small { gl.bind_framebuffer(glow::FRAMEBUFFER, Some(s.0)); }
         gl.viewport(x, y, w, h);
         gl.scissor(x, y, w, h);
         gl.enable(glow::SCISSOR_TEST);
@@ -292,7 +335,7 @@ impl Renderer {
             gl.uniform_1_f32(p.at["time"].as_ref(), s.time);
             gl.uniform_1_f32(p.at["light"].as_ref(), s.light);
             // The beam is as wide as the original's narrower screen.
-            gl.uniform_4_f32(p.at["beam"].as_ref(), s.beam as u8 as f32, size.0 as f32, size.0 as f32 / size.1.max(1) as f32 * 0.75, self.port.map_or(0.0, |p| p[0] as f32));
+            gl.uniform_4_f32(p.at["beam"].as_ref(), s.beam as u8 as f32, w as f32, size.0 as f32 / size.1.max(1) as f32 * 0.75, x as f32);
             let mut near: Vec<&Lamp> = s.lamps.iter().collect();
             near.sort_by(|a, b| a.at.distance_squared(cam.eye).total_cmp(&b.at.distance_squared(cam.eye)));
             near.truncate(48);
@@ -312,8 +355,9 @@ impl Renderer {
                 if !planes.iter().all(|p| { let n = p.truncate(); n.dot(Vec3::select(n.cmpge(Vec3::ZERO), hi, lo)) + p.w >= 0.0 }) { continue; }
                 gl.uniform_3_f32(p.at["at"].as_ref(), x, z, step);
                 // The coarsest level has nothing to melt into.
-                let r = if key.0 == 0 { 1e9 } else { reach(key.0) };
-                gl.uniform_2_f32(p.at["melt"].as_ref(), r * 0.75, r);
+                let (_, part, from) = coarseness(self.detail);
+                let r = if key.0 == 0 { 1e9 } else { reach(key.0) * part };
+                gl.uniform_2_f32(p.at["melt"].as_ref(), r * from, r);
                 gl.bind_vertex_array(Some(g.vao));
                 let n = 32 * 32 * 6;
                 match quarter { Some(q) => gl.draw_elements(glow::TRIANGLES, n, glow::UNSIGNED_SHORT, q * n * 2), None => gl.draw_elements(glow::TRIANGLES, n * 4, glow::UNSIGNED_SHORT, 0) }
@@ -349,8 +393,21 @@ impl Renderer {
         gl.uniform_1_f32(self.model.at["clear"].as_ref(), 1.0);
         paint(true);
         let flat = screen(size.0 as f32, size.1 as f32);
-        for (b, m, from, to) in [(l.fx, vp, glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA), (l.glass, flat, glow::DST_COLOR, glow::ONE), (l.hud, flat, glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA)] {
-            if m == flat { gl.disable(glow::DEPTH_TEST); }
+        self.triangles(l.fx, &self.flat, vp, (glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA));
+        // The world is done. The display goes over it at the window's own size.
+        if let Some((frame, w, h)) = small {
+            let [x, y, to_w, to_h] = whole;
+            gl.disable(glow::SCISSOR_TEST);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(frame));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+            gl.blit_framebuffer(0, 0, w, h, x, y, x + to_w, y + to_h, glow::COLOR_BUFFER_BIT, glow::LINEAR);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.viewport(x, y, to_w, to_h);
+            gl.scissor(x, y, to_w, to_h);
+            gl.enable(glow::SCISSOR_TEST);
+        }
+        gl.disable(glow::DEPTH_TEST);
+        for (b, m, from, to) in [(l.glass, flat, glow::DST_COLOR, glow::ONE), (l.hud, flat, glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA)] {
             self.triangles(b, if from == glow::DST_COLOR { &self.glass } else { &self.flat }, m, (from, to));
         }
         gl.depth_mask(true);
@@ -392,5 +449,49 @@ impl Renderer {
         let mut o = format!("P6 {w} {h} 255\n").into_bytes();
         px.chunks_exact((w * 3) as usize).rev().for_each(|r| o.extend(r));
         o
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::vec2;
+    #[test]
+    fn every_detail_meets_without_gaps_and_lower_draws_less() {
+        let t = Terrain::flat(256);
+        let mut count = [0; 3];
+        for (n, detail) in [Detail::Low, Detail::Medium, Detail::High].into_iter().enumerate() {
+            let (_, part, from) = coarseness(detail);
+            for step in 0..40 {
+                let eye = vec3(step as f32 * 37.3 - 700.0, 0.0, step as f32 * 17.9 - 300.0);
+                let mut list = vec![];
+                for y in -2..2 { for x in -2..2 { Renderer::pick(&t, eye, detail, (0, x, y), &mut list); } }
+                // What each square of the finest size is drawn with.
+                let cell = SIDE as f32 * CELL / 64.0;
+                let mut at = HashMap::new();
+                for &((level, x, y), q) in &list {
+                    let wide = 64 >> level;
+                    let (mut x0, mut y0, mut side) = (x * wide, y * wide, wide);
+                    if let Some(q) = q { side /= 2; (x0, y0) = (x0 + q % 2 * side, y0 + q / 2 * side); }
+                    for r in y0..y0 + side { for c in x0..x0 + side { assert!(at.insert((c, r), level).is_none()); } }
+                    count[n] += if q.is_some() { 2048 } else { 8192 };
+                }
+                for (&(c, r), &fine) in &at {
+                    for (next, ends) in [((c - 1, r), [(c, r), (c, r + 1)]), ((c + 1, r), [(c + 1, r), (c + 1, r + 1)]), ((c, r - 1), [(c, r), (c + 1, r)]), ((c, r + 1), [(c, r + 1), (c + 1, r + 1)])] {
+                        let Some(&coarse) = at.get(&next).filter(|&&l| l < fine) else { continue };
+                        assert_eq!(coarse + 1, fine);
+                        // Along the edge, the fine side has melted into the coarse
+                        // one, which hasn't begun to melt further.
+                        for (x, y) in ends {
+                            let far = vec2(x as f32 * cell - eye.x, -(y as f32) * cell - eye.z).length();
+                            assert!(far >= reach(fine) * part - 0.01, "{detail:?} {far}");
+                            assert!(coarse == 0 || far <= reach(coarse) * part * from + 0.5, "{detail:?} level {coarse}: {far}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(count[0] * 3 < count[2] * 2 && count[1] < count[2], "{count:?}");
+        println!("{:?}", count.map(|c| c / 40));
     }
 }
