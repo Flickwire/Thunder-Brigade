@@ -1,6 +1,7 @@
 //! A read-only view of an install folder or a disc image (ISO 9660).
 //! Input is untrusted: every offset and length is bounds-checked.
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashSet},
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
@@ -9,6 +10,8 @@ use std::{
 
 const MAX_FILE: u64 = 256 << 20;
 const MAX_ENTRIES: usize = 100_000;
+/// Where scenarios are, among them the player's own.
+pub const SINGLES: &str = "single player scenarios/";
 
 #[derive(Clone)]
 enum Loc { Path(PathBuf), Extent { lba: u64 } }
@@ -19,6 +22,35 @@ pub struct Source {
     entries: BTreeMap<String, Entry>,
     /// (bytes per raw sector, offset of the 2048 data bytes in it)
     sector: (u64, u64),
+    /// A folder of the player's own scenarios, which stand in front of the copy's.
+    /// It is looked at each time, and nothing is ever written to the copy.
+    pub own: Option<PathBuf>,
+}
+
+/// What no file name may have on Windows; a `%` spells them out.
+const BARRED: &str = "<>:\"/\\|?*%";
+
+/// The file for a scenario of this name, in the player's folder.
+pub fn file_name(name: &str) -> String {
+    let spell = |c: char| format!("%{:02X}", c as u32);
+    let mut s: String = name.trim().chars().map(|c| if c.is_control() || BARRED.contains(c) { spell(c) } else { c.into() }).collect();
+    // Windows keeps some names for its devices, whatever follows a dot.
+    let stem = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let numbered = stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.ends_with(|c: char| c.is_ascii_digit());
+    if numbered || ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str()) { s = spell(s.remove(0) as char) + &s; }
+    s + ".sce"
+}
+
+/// The name that a file name stands for, without its ending.
+fn spelled(stem: &str) -> String {
+    let (mut out, mut rest) = (String::new(), stem);
+    while let Some(c) = rest.chars().next() {
+        let code = rest.strip_prefix('%').and_then(|r| r.get(..2)).and_then(|h| u8::from_str_radix(h, 16).ok()).map(char::from)
+            .filter(|&c| c.is_ascii_control() || BARRED.contains(c) || (out.is_empty() && c.is_ascii_alphabetic()));
+        out.push(code.unwrap_or(c));
+        rest = &rest[if code.is_some() { 3 } else { c.len_utf8() }..];
+    }
+    out
 }
 
 /// A file of the copy to be read later, perhaps on another thread.
@@ -73,7 +105,7 @@ impl Source {
                 }
             }
         }
-        Ok(Self { root: root.into(), entries, sector: (2048, 0) })
+        Ok(Self { root: root.into(), entries, sector: (2048, 0), own: None })
     }
 
     fn open_iso(root: &Path) -> io::Result<Self> {
@@ -85,7 +117,7 @@ impl Source {
                 f.seek(SeekFrom::Start(16 * size + off)).is_ok() && f.read_exact(&mut id).is_ok() && &id == b"\x01CD001"
             })
             .ok_or_else(|| bad("not a folder or an ISO 9660 disc image"))?;
-        let mut s = Self { root: root.into(), entries: BTreeMap::new(), sector };
+        let mut s = Self { root: root.into(), entries: BTreeMap::new(), sector, own: None };
         let pvd = read_extent(&mut f, s.sector, 16, 2048)?;
         let le = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as u64;
         let mut stack = vec![(String::new(), le(&pvd, 158), le(&pvd, 166))];
@@ -123,11 +155,39 @@ impl Source {
             .and_then(|(_, e)| match &e.loc { Loc::Path(p) => p.parent().map(Path::to_path_buf), Loc::Extent { .. } => None })
     }
 
-    pub fn list(&self) -> impl Iterator<Item = (&str, u64)> { self.entries.iter().map(|(k, e)| (k.as_str(), e.size)) }
+    /// The player's own scenarios: what each is called here, and its file.
+    fn own_files(&self) -> impl Iterator<Item = (String, PathBuf)> {
+        self.own.iter().filter_map(|d| fs::read_dir(d).ok()).flatten().flatten().map(|f| f.path()).filter(|p| p.is_file())
+            .filter_map(|p| { let n = key(&format!("{SINGLES}{}", p.file_name()?.to_str()?)); n.ends_with(".sce").then_some((n, p)) })
+    }
+    /// The player's file of a scenario, if there is one.
+    pub fn own_file(&self, path: &str) -> Option<PathBuf> {
+        let want = key(path);
+        if !want.starts_with(SINGLES) || !want.ends_with(".sce") { return None; }
+        self.own_files().find(|f| f.0 == want).map(|f| f.1)
+    }
+
+    /// A scenario's name as its file has it, capitals and all. None if that isn't
+    /// known, or is all in one case in the game copy.
+    pub fn title(&self, path: &str) -> Option<String> {
+        let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().into_owned());
+        if let Some(p) = self.own_file(path) { return stem(&p).map(|s| spelled(&s)); }
+        match &self.entries.get(&key(path))?.loc {
+            Loc::Path(p) => stem(p).filter(|s| s.chars().any(char::is_uppercase) && s.chars().any(char::is_lowercase)),
+            Loc::Extent { .. } => None,
+        }
+    }
+
+    pub fn list(&self) -> impl Iterator<Item = (Cow<'_, str>, u64)> {
+        let mut all: BTreeMap<Cow<str>, u64> = self.entries.iter().map(|(k, e)| (k.as_str().into(), e.size)).collect();
+        for (name, path) in self.own_files() { all.insert(name.into(), fs::metadata(path).map_or(0, |m| m.len())); }
+        all.into_iter()
+    }
 
     pub fn read(&self, path: &str) -> io::Result<Vec<u8>> { self.later(path)?.read() }
     /// Finds a file, but leaves reading it for when it's wanted.
     pub fn later(&self, path: &str) -> io::Result<Later> {
+        if let Some(p) = self.own_file(path) { return Ok(Later { root: self.root.clone(), sector: self.sector, size: fs::metadata(&p)?.len(), loc: Loc::Path(p) }); }
         let e = self.entries.get(&key(path)).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{path} is not in your copy")))?;
         Ok(Later { root: self.root.clone(), sector: self.sector, size: e.size, loc: e.loc.clone() })
     }
@@ -175,7 +235,7 @@ pub mod tests {
         for raw in [false, true] {
             let p = temp(&format!("a{raw}.iso"), &iso(&payload, raw));
             let s = Source::open(&p).unwrap();
-            assert_eq!(s.list().collect::<Vec<_>>(), [("data/level.raw", 5000)]);
+            assert_eq!(s.list().map(|f| (f.0.into_owned(), f.1)).collect::<Vec<_>>(), [("data/level.raw".into(), 5000)]);
             assert_eq!(s.read("DATA\\Level.raw").unwrap(), payload);
             fs::remove_file(p).unwrap();
         }
@@ -190,6 +250,39 @@ pub mod tests {
         assert_eq!(Source::open(&top).unwrap().game_folder(), Some(game.clone()));
         assert_eq!(Source::open(&game).unwrap().read("planets\\a.LCS").unwrap(), b"y");
         fs::remove_dir_all(top).unwrap();
+    }
+    #[test]
+    fn the_players_scenarios_stand_in_front() {
+        let top = std::env::temp_dir().join(format!("thunder-brigade-{}-own", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        let (game, own) = (top.join("game"), top.join("own"));
+        fs::create_dir_all(game.join("Single Player Scenarios")).unwrap();
+        fs::write(game.join("Single Player Scenarios").join("Yazz Offense.sce"), b"theirs").unwrap();
+        let mut s = Source::open(&game).unwrap();
+        s.own = Some(own.clone());
+        let names = |s: &Source| s.list().map(|f| (f.0.into_owned(), f.1)).collect::<Vec<_>>();
+        let yazz = "single player scenarios/yazz offense.sce";
+        // No folder yet, then one made while the game runs.
+        assert_eq!((names(&s), s.title(yazz).as_deref()), (vec![(yazz.into(), 6)], Some("Yazz Offense")));
+        fs::create_dir_all(own.join("a folder.sce")).unwrap();
+        fs::write(own.join("notes.txt"), b"x").unwrap();
+        fs::write(own.join("YAZZ offense.SCE"), b"mine!").unwrap();
+        fs::write(own.join("aaa.sce"), b"new").unwrap();
+        assert_eq!(names(&s), [("single player scenarios/aaa.sce".into(), 3), (yazz.to_string(), 5)]);
+        assert_eq!(s.read("Single Player Scenarios\\Yazz Offense.sce").unwrap(), b"mine!");
+        assert_eq!((s.later(yazz).unwrap().read().unwrap(), s.title(yazz).as_deref()), (b"mine!".to_vec(), Some("YAZZ offense")));
+        assert!(s.read("single player scenarios/../own/aaa.sce").is_err() && s.read("aaa.sce").is_err());
+        assert_eq!(fs::read(game.join("Single Player Scenarios").join("Yazz Offense.sce")).unwrap(), b"theirs");
+        fs::remove_dir_all(top).unwrap();
+    }
+    #[test]
+    fn names_make_safe_files() {
+        for (name, file) in [("My Map", "My Map.sce"), (" a/b\\c:?* ", "a%2Fb%5Cc%3A%3F%2A.sce"), ("con", "%63on.sce"), ("Lpt1.x", "%4Cpt1.x.sce"), ("Conway", "Conway.sce"), ("100%", "100%25.sce"), ("..", "...sce"), ("Été", "Été.sce")] {
+            assert_eq!(file_name(name), file);
+            assert_eq!(spelled(file.strip_suffix(".sce").unwrap()), name.trim());
+        }
+        // Files named by hand keep what stands for nothing.
+        for s in ["50%", "a%41b", "%zz", "%é"] { assert_eq!(spelled(s), s); }
     }
     #[test]
     fn corrupt_images_error_instead_of_panicking() {

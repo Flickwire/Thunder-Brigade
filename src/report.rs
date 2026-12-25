@@ -11,10 +11,9 @@ fn of(n: (u32, u32)) -> String { format!("{} of {}", n.0, n.1) }
 /// Which sides have anything in a mission.
 pub fn sides(s: &Scenario) -> Vec<usize> { (0..3).filter(|&t| std::iter::once(&s.player).chain(&s.units).any(|u| u.team as usize == t)).collect() }
 
-/// The summary's pages: the mission's text, for single scenarios what each side
-/// has, and how it goes so far.
-pub fn summary(book: &Book, w: &World, campaign: bool) -> Inserts {
-    let s = &w.mission;
+/// What a summary says of a mission as it begins: its text, what each side has
+/// and the rules.
+pub fn figures(book: &Book, s: &Scenario) -> Inserts {
     let here = sides(s);
     let units = || std::iter::once(&s.player).chain(&s.units).filter(|u| !u.destroyed && !u.decorative);
     let tank = |k: &str| matches!(k.get(1..3), Some("TS" | "TB" | "TH" | "TD")) && !k.starts_with("Tr") && k.len() <= 5;
@@ -34,6 +33,14 @@ pub fn summary(book: &Book, w: &World, campaign: bool) -> Inserts {
     put(30, here.iter().map(|&t| SIDES[t]).collect::<Vec<_>>().join("\t"));
     for (n, t) in [(2, targets), (3, count(&|k, b| !b && tank(k))), (4, class("TS")), (5, class("TB")), (6, class("TH")), (7, class("TD")), (8, count(&|_, b| b)), (9, built(&["Depot", "Spaceship"])), (10, built(&["Sensor"])), (11, built(&["Turret"])), (12, built(&["Launcher"]))] { put(n, t); }
     for (n, t) in [(13, on(u.disclose_targets || !here.contains(&0))), (14, on(u.disclose_buildings)), (15, on(u.disclose_vehicles)), (16, regen), (17, on(u.regen_tanks))] { put(n, t); }
+    all
+}
+
+/// The summary's pages: the mission's text, for single scenarios what each side
+/// has, and how it goes so far.
+pub fn summary(book: &Book, w: &World, campaign: bool) -> Inserts {
+    let mut all = figures(book, &w.mission);
+    let mut put = |n: i32, t: String| { all.insert(n, plain(&t)); };
     let r = w.score();
     put(18, clock(w.time));
     let other = |t: Tally| if t.destroyed.1 + t.lost.1 == 0 { String::new() } else { format!("Other Vehicles\t\r{}\t\r{}\n", of(t.destroyed), of(t.lost)) };

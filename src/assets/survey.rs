@@ -40,7 +40,7 @@ fn grids(size: u64) -> String {
 }
 
 pub fn run(s: &Source) -> Vec<Finding> {
-    s.list().map(|(path, size)| match s.read(path) {
+    s.list().map(|(path, size)| match s.read(&path) {
         Ok(d) => {
             let (kind, known) = identify(&d);
             let head: String = d.iter().take(16).map(|b| format!("{b:02x}")).collect();
