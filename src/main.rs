@@ -378,10 +378,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
         if finish && !paused { happened = world.finish(); }
         if sensors && !paused { world.active_sensors = !world.active_sensors; secondary = (format!("Sensors {}", if world.active_sensors { "active" } else { "passive" }), 2.5); }
         if let Some(i) = command && !paused {
-            world.command = [Command::FireAtWill, Command::GroupFire, Command::CoverMe, Command::CeaseFire][i];
-            world.orders.clear();
-            secondary = (format!("Wingmen: {}", world.command.label()), 2.5);
-            sound.play("WrapperMenuSelect", 0.5);
+            happened.push(world.order_wing([Command::FireAtWill, Command::GroupFire, Command::CoverMe, Command::CeaseFire][i]));
         }
         while acc >= DT || !happened.is_empty() {
             if happened.is_empty() { acc -= DT; happened = world.step(&intent); }

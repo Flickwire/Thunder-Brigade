@@ -1,0 +1,1546 @@
+//! The computer pilots, by the original's rules. Each side's commander shares out
+//! tasks among its groups, a group gives orders to its members, and each pilot
+//! does whatever scores best just then. Distances are in metres; the rules count
+//! time in ticks of a tenth of a second.
+use super::*;
+use std::{cmp::Reverse, collections::{BTreeMap, BinaryHeap}};
+
+/// Steps of the simulation in one tick.
+const TICK: u64 = 12;
+/// A terrain cell, which scores measure distance in.
+const CELL: f32 = 16.0;
+/// How long an attacker is remembered.
+const GRUDGE: f32 = 15.0;
+/// Room between neighbours in a formation, back and to the side.
+const SPACING: f32 = 46.9;
+
+/// What a group has been told to do. Buildings go by id, groups by index.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+enum Errand { #[default] None, Land, Fly(Vec<Vec2>), Raze(Vec<u32>), Keep(Vec<u32>), Hunt(usize), Shield(usize) }
+/// How a group is going about it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+enum Stance { #[default] Wait, Fight, Close, Fly, Near, Hide, Land }
+/// What a pilot has been told to do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+enum Duty { #[default] Wait, Go(Vec2), Fight, Close, Land(u32), Attack(u32), There(Vec2), Sentry(Vec2), Wing(Command) }
+/// What a pilot is doing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+enum State { #[default] Wait, Follow, Move, Stay, There, Approach, Raze, Charge, BackOff, Flee, Land }
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Group {
+    team: u8, name: String, members: Vec<u32>, lead: u32,
+    task: u32, errand: Errand, stance: Stance,
+    /// Whether it turns on whoever attacks it, or takes cover.
+    fights: bool,
+    /// The next point of its path, and where it was last sent.
+    leg: usize, way: Option<Vec2>,
+    /// Its leader has got there; and since when it has had nothing to do.
+    arrived: bool, free: f32,
+    /// Enemies that come with the errand, by weight.
+    foes: Vec<(u32, f32)>,
+    /// Enemies that hit or came close to a member, newest first, and those that
+    /// hit the leader, each with the time.
+    raiders: Vec<(u32, f32)>, bites: Vec<(u32, f32)>,
+    /// Hits it has scored, and the last one.
+    hits: u32, last_hit: f32,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Pilot {
+    group: usize, duty: Duty, wing: Command,
+    /// The orders have changed since it last chose what to do.
+    fresh: bool,
+    state: State, foe: Option<u32>,
+    /// When it took up its state, in ticks, and ticks spent fleeing and not.
+    since: u64, fled: u32, stood: u32,
+    active: bool,
+    /// How far off it is aiming, of the most it could be: sideways and up.
+    error: Vec2,
+    /// Way to the goal, how close is close enough, how far the next point was at
+    /// first, and when a route that takes thinking about is ready.
+    route: Vec<Vec2>, to: Vec2, close: f32, began: f32, ready: u64, there: bool,
+    /// Which edition of the danger map the route is from.
+    chart: u32,
+    /// Shots at a building that hit nothing.
+    wasted: u32,
+    /// Holding fire after hitting a friend, and weaving after hitting a mine.
+    sorry: f32, weave: f32,
+    /// Controls stay as they are between decisions.
+    drive: Vec2, turn: Vec2, lift: f32, slot: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+enum Job { Idle, Roam, Patrol(Vec<u32>), Search(usize), Attack(usize), Raid(Vec<u32>), Plan { step: usize, since: f32, waiting: bool, lit: bool } }
+/// Something a commander wants done.
+#[derive(Clone, Serialize, Deserialize)]
+struct Task {
+    id: u32, job: Job, weight: f32, at: Vec2,
+    /// One over the strength it takes, the most strength worth sending, and how
+    /// much distance matters.
+    need: f32, cap: f32, far: f32,
+    /// Needs strength against buildings, not tanks.
+    siege: bool,
+    /// Can be done now, or never again.
+    live: bool, over: bool,
+    /// Its entry in the mission's list of plans.
+    entry: Option<usize>,
+}
+
+/// Where a side knows enemy bunkers reach, by square of the search grid.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Danger { known: Vec<(u32, Vec3)>, at: BTreeMap<u32, u32>, edition: u32 }
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Ai { groups: Vec<Group>, pilots: BTreeMap<u32, Pilot>, tasks: [Vec<Task>; 3], made: u32, danger: [Danger; 3], /// Tanks inside a base, and which.
+    docked: BTreeMap<u32, u32> }
+
+struct Contact { id: u32, weight: f32, cells: f32, clear: bool, building: bool }
+
+fn flat(v: Vec3) -> Vec2 { vec2(v.x, v.z) }
+fn nose(yaw: f32) -> Vec2 { flat(forward(yaw, 0.0)) }
+fn blocks(v: Vec2) -> f32 { v.x.abs() + v.y.abs() }
+/// How far apart two units are, the way most rules measure it.
+fn apart(a: &Unit, b: &Unit) -> f32 { (a.pos - b.pos).abs().element_sum() - a.radius - b.radius }
+
+// ---- Where the pilots meet the rest of the game ------------------------------
+// Everything they take from weapons, sensors, bases and handling is here.
+
+fn armed(u: &Unit, kind: usize) -> Option<usize> { (0..u.guns.len()).find(|&s| u.guns[s].kind == kind && u.works(Gear::Gun(s)) > 0.0 && (u.guns[s].rounds == 0 || u.ammo[s] > 0)) }
+fn ready(u: &Unit) -> bool { u.cooldown <= 0.0 }
+fn damage(g: &Gun) -> f32 { g.power }
+fn energy(g: &Gun) -> f32 { g.cycle().1 / g.barrels.max(1) as f32 }
+fn plasma_range(g: &Gun) -> f32 { if g.power <= 160.0 { 400.0 } else { 240.0 } }
+/// Seconds a shot takes to cover a distance.
+fn flight(g: &Gun, d: f32) -> f32 {
+    let w = &WEAPONS[g.kind];
+    if w.gain <= 0.0 { return d / w.speed.max(1.0); }
+    let run = (w.top * w.top - w.speed * w.speed) / (2.0 * w.gain);
+    if d < run { ((w.speed * w.speed + 2.0 * w.gain * d).sqrt() - w.speed) / w.gain } else { (w.top - w.speed) / w.gain + (d - run) / w.top }
+}
+/// How much harder a working stealth device makes a tank to see.
+fn stealth(u: &Unit) -> f32 { if !u.stealthy() { 1.0 } else { match u.kind.as_bytes().first() { Some(b'T') => 2.6, Some(b'M') => 2.0, _ => 2.3 } } }
+/// How much a building can take, for judging what it needs.
+fn toughness(u: &Unit) -> f32 { u.parts.iter().map(|p| p.full).sum() }
+fn is_base(u: &Unit) -> bool { u.arriving <= 0.0 && (u.kind.ends_with("Depot") || u.kind.ends_with("Spaceship")) }
+/// Controls that stop a tank.
+fn brake(u: &Unit) -> Vec2 { (-vec2(u.vel.dot(right(u.yaw)), u.vel.dot(forward(u.yaw, 0.0))) / (0.2 * u.top_speed)).clamp_length_max(1.0) }
+
+impl World {
+    /// Whether a side sees a unit right now.
+    fn sees_now(&self, team: u8, u: &Unit) -> bool {
+        let f = &self.mission.federations[u.team as usize % 3];
+        let told = (f.disclose_targets && u.target) || (f.disclose_buildings && u.class != Class::Vehicle) || (f.disclose_vehicles && u.class == Class::Vehicle);
+        u.team == team || told || self.units.iter().any(|b| b.team == team && self.detects(b, u))
+    }
+    /// Whether a side knows of an enemy building, from having seen it once.
+    fn knows(&self, team: u8, u: &Unit) -> bool { self.seen.contains(&u.name) || self.sees_now(team, u) }
+    /// Whether the ground leaves a clear line between two points.
+    fn open(&self, a: Vec3, b: Vec3) -> bool {
+        let far = a.distance(b);
+        (1..=(far / 46.9).ceil() as usize).all(|k| { let p = a.lerp(b, (k as f32 * 46.9 / far).min(1.0)); p.y > self.terrain.height(p.x, p.z) })
+    }
+    fn clear(&self, a: &Unit, b: &Unit) -> bool { self.open(b.pos + Vec3::Y * b.radius * 0.5, a.pos + Vec3::Y * a.radius * 0.5) }
+    /// Damage between the player's side and others, which also sets how well they aim.
+    fn favour(&self, by: &Unit, at: &Unit) -> f32 {
+        let mine = self.units[0].team;
+        if by.team == at.team || (by.team != mine && at.team != mine) { return 1.0; }
+        let ours = if by.team == mine { by } else { at };
+        let k = if ours.id == 0 || ours.wingman { [0.2, 0.6, 0.9, 1.0, 1.5] } else { [0.8, 1.0, 1.0, 1.0, 1.2] }[self.difficulty];
+        if by.team == mine { 1.0 / k } else { k }
+    }
+    /// Seconds until a missile that follows this unit arrives.
+    fn inbound(&self, id: u32) -> Option<f32> {
+        let u = self.unit(id)?;
+        self.shots.iter().filter(|s| s.weapon == MISSILE && s.target == Some(id)).map(|s| s.pos.distance(u.pos) / s.vel.length().max(1.0)).reduce(f32::min)
+    }
+    /// Whether a launcher would answer a designator at this point.
+    fn launcher(&self, team: u8) -> bool { self.units.iter().any(|u| u.team == team && u.kind.ends_with("Launcher")) }
+    /// Climbs over a building in the way, until handling does so by itself.
+    fn hop(&self, u: &Unit) -> bool {
+        let ahead = u.pos + vec3(u.vel.x, 0.0, u.vel.z) * 0.9;
+        self.units.iter().any(|b| b.class != Class::Vehicle && b.arriving <= 0.0 && b.gap(ahead) < 9.0 && !(b.team == u.team && is_base(b)))
+    }
+    /// Everything alive, wherever it is.
+    fn all(&self) -> impl Iterator<Item = &Unit> { self.units.iter().chain(&self.away).chain(&self.reserve) }
+
+    /// Tells the pilots of a hit.
+    pub(super) fn felt(&mut self, k: usize, by: u32, weapon: usize) {
+        let (id, team, now) = (self.units[k].id, self.units[k].team, self.time);
+        let side = self.all().find(|u| u.id == by).map(|u| u.team);
+        if weapon == MINE && let Some(p) = self.ai.pilots.get_mut(&id) { p.weave = now + 4.0; }
+        if side == Some(team) { if by != id && let Some(p) = self.ai.pilots.get_mut(&by) { p.sorry = now + 3.5; } return; }
+        if let Some(g) = self.group_of(by) { let g = &mut self.ai.groups[g]; (g.hits, g.last_hit) = (g.hits + 1, now); }
+        let own = self.group_of(id);
+        if let Some(g) = own {
+            self.provoke(g, by);
+            let g = &mut self.ai.groups[g];
+            if g.lead == id { g.bites.retain(|b| b.0 != by); g.bites.push((by, now)); }
+        }
+        // Whoever guards it takes note too.
+        for g in self.ai.groups.iter_mut().filter(|g| g.team == team) {
+            if match &g.errand { Errand::Keep(v) => v.contains(&id), Errand::Shield(o) => own == Some(*o), _ => false } {
+                g.foes.retain(|f| f.0 != by);
+                g.foes.insert(0, (by, 1.0));
+            }
+        }
+    }
+    /// Tells a pilot that a shot of theirs hit nothing.
+    pub(super) fn missed(&mut self, by: u32) { if let Some(p) = self.ai.pilots.get_mut(&by) { p.wasted += 1; } }
+    /// Whether a plan is under way, for the mission's triggers.
+    pub(super) fn executing(&self, plan: &str) -> bool {
+        self.ai.tasks.iter().flatten().any(|t| t.entry.is_some_and(|e| self.mission.orders[e].plan == plan) && self.ai.groups.iter().enumerate().any(|(i, g)| g.task == t.id && self.lives(i)))
+    }
+    /// Whether a pilot has its sensors on active.
+    #[allow(dead_code)] // for the sensors, once they tell the two apart
+    pub(super) fn searching(&self, u: &Unit) -> bool { u.skill <= -7 || self.ai.pilots.get(&u.id).is_some_and(|p| p.active) }
+    /// Whether a tank has reached the base it was to land at.
+    fn landed(&self, u: &Unit) -> Option<u32> {
+        let Duty::Land(b) = self.ai.pilots.get(&u.id)?.duty else { return None };
+        (u.tank() && self.unit(b)?.gap(u.pos) < 25.0).then_some(b)
+    }
+    /// Whether a tank inside a base has been sent for.
+    fn leaves(&self, id: u32) -> bool { self.group_of(id).is_some_and(|g| !matches!(self.ai.groups[g].errand, Errand::None | Errand::Land)) }
+
+    /// Takes in tanks that land, and lets them out again repaired when they are
+    /// needed. Doors will do this once bases have them.
+    pub(super) fn use_bases(&mut self) {
+        for i in (1..self.units.len()).rev() {
+            if let Some(b) = self.landed(&self.units[i]) { let u = self.units.remove(i); self.ai.docked.insert(u.id, b); self.away.push(u); }
+        }
+        let calm = !(self.tick / TICK).is_multiple_of(25) || self.tick % TICK != 1;
+        let mut busy = vec![];
+        for (id, b) in self.ai.docked.clone() {
+            let Some(i) = self.away.iter().position(|u| u.id == id) else { self.ai.docked.remove(&id); continue };
+            let base = self.unit(b).cloned();
+            if base.is_some() && (calm || busy.contains(&b) || !self.leaves(id)) { continue; }
+            let mut u = self.away.remove(i);
+            self.ai.docked.remove(&id);
+            if let Some(base) = base {
+                busy.push(b);
+                u.mend();
+                (u.yaw, u.vel) = (base.yaw, forward(base.yaw, 0.0) * 12.0);
+                let mut out = base.pos;
+                while base.gap(out) < 30.0 { out += forward(base.yaw, 0.0) * 8.0; }
+                u.pos = vec3(out.x, self.terrain.height(out.x, out.z) + RIDE, out.z);
+            } else {
+                // Lost with the base.
+                for p in &mut u.parts { p.left = 0.0; }
+            }
+            self.units.push(u);
+            if let Some(g) = self.group_of(id) { self.elect(g); self.direct(g, false); }
+        }
+    }
+
+    // ---- Wingmen ---------------------------------------------------------------
+
+    /// Gives an order to the wingmen in formation, and what the player hears back.
+    pub fn order_wing(&mut self, c: Command) -> Event {
+        self.command = c;
+        let v: Vec<u32> = self.units.iter().filter(|u| u.wingman && !self.orders.contains_key(&u.id)).map(|u| u.id).collect();
+        for id in &v { self.ai.pilots.entry(*id).or_default().wing = c; }
+        if v.is_empty() { return Event::Message("There are no wingmen in formation".into(), "IngameNoWingmen.wav".into()); }
+        Event::Message(c.label().into(), match c { Command::FireAtWill => "IngameFireAtWill.wav", Command::GroupFire => "IngameGroupFire.wav", Command::CoverMe => "IngameCoverMe.wav", Command::CeaseFire => "IngameCeaseFire.wav" }.into())
+    }
+    /// A wingman's orders, as the map lists them.
+    pub fn doing(&self, id: u32) -> &'static str {
+        match self.orders.get(&id) {
+            Some(Order::FlyTo(_)) => "Fly To", Some(Order::Sentry(_)) => "Sentry",
+            Some(Order::Attack(t)) => match self.unit(*t) { Some(t) if t.class != Class::Vehicle => "Attack building", Some(t) if !t.tank() => "Attack vehicle", _ => "Attack tank" },
+            None => match self.ai.pilots.get(&id).map_or(Command::FireAtWill, |p| p.wing) {
+                Command::FireAtWill => "Formation, Fire at will", Command::GroupFire => "Formation, Group fire", Command::CoverMe => "Formation, Cover leader", Command::CeaseFire => "Formation, Cease fire",
+            },
+        }
+    }
+
+    /// Ends map orders that are done, or can't be.
+    fn hear_wingmen(&mut self, ev: &mut Vec<Event>) {
+        let now = self.tick / TICK;
+        for i in 1..self.units.len() {
+            let u = &self.units[i];
+            if !u.wingman || !(now + u.id as u64).is_multiple_of(16) { continue; }
+            let (id, name) = (u.id, u.callsign.clone());
+            // What they have to say; all but the first go with a return to formation.
+            let news = match self.orders.get(&id) {
+                Some(&Order::FlyTo(p)) if (now + id as u64).is_multiple_of(64) && flat(p - u.pos).length() < 1120.0 => { self.orders.insert(id, Order::Sentry(p)); ("Destination reached", "IngameDestination.wav") }
+                Some(&Order::Attack(t)) => {
+                    let news = match self.unit(t) {
+                        None => ("Target destroyed", "IngameTargetDestroyedReturn.wav"),
+                        Some(b) if b.class != Class::Vehicle => { if self.breach(u, b).is_some() { continue; } ("No weapons to attack building", "IngameNoWeapBuilding.wav") }
+                        Some(_) if (ROCKETS..=PLASMA).any(|k| armed(u, k).is_some()) => continue,
+                        Some(f) => if f.tank() { ("No weapons to attack tank", "IngameNoWeapTank.wav") } else { ("No weapons to attack vehicle", "IngameNoWeapVehicle.wav") },
+                    };
+                    self.orders.remove(&id);
+                    news
+                }
+                _ => continue,
+            };
+            if name.is_empty() { continue; }
+            ev.push(Event::Message(format!("{name}: {}", news.0), news.1.into()));
+            if !self.orders.contains_key(&id) { ev.push(Event::Message("Returning to formation".into(), String::new())); }
+        }
+    }
+
+    // ---- Groups ----------------------------------------------------------------
+
+    /// Sorts vehicles into groups by name. The player leads the first.
+    pub(super) fn muster(&mut self) {
+        let v: Vec<(u32, u8, String, bool)> = self.units.iter().chain(&self.reserve).filter(|u| u.class == Class::Vehicle).map(|u| (u.id, u.team, u.name.clone(), u.tank())).collect();
+        for (id, team, name, tank) in v {
+            let g = self.ai.groups.iter().position(|g| g.team == team && g.name == name).unwrap_or_else(|| { self.ai.groups.push(Group { team, name, ..Default::default() }); self.ai.groups.len() - 1 });
+            self.ai.groups[g].fights |= tank;
+            if !self.ai.groups[g].members.contains(&id) { self.ai.groups[g].members.push(id); }
+        }
+        for g in 0..self.ai.groups.len() { self.elect(g); }
+    }
+    fn group_of(&self, id: u32) -> Option<usize> { self.ai.groups.iter().position(|g| g.members.contains(&id)) }
+    fn lives(&self, g: usize) -> bool { let m = &self.ai.groups[g].members; self.all().any(|u| m.contains(&u.id)) }
+    /// Members on the field.
+    fn out(&self, g: usize) -> impl Iterator<Item = &Unit> { let m = &self.ai.groups[g].members; self.units.iter().filter(move |u| m.contains(&u.id)) }
+    fn leader(&self, g: usize) -> Option<&Unit> { let l = self.ai.groups[g].lead; self.all().find(|u| u.id == l) }
+    /// The slowest leads, so that nobody is left behind.
+    fn elect(&mut self, g: usize) {
+        let l = self.ai.groups[g].lead;
+        if self.ai.groups[g].members.contains(&l) && self.unit(l).is_some() { return; }
+        let m = &self.ai.groups[g].members;
+        let slowest = |v: &mut dyn Iterator<Item = &Unit>| v.filter(|u| m.contains(&u.id)).min_by(|a, b| a.top_speed.total_cmp(&b.top_speed)).map(|u| u.id);
+        if let Some(id) = slowest(&mut self.units.iter()).or_else(|| slowest(&mut self.away.iter())) { self.ai.groups[g].lead = id; }
+    }
+
+    /// Notes an enemy that hit or closed in on a group.
+    fn provoke(&mut self, g: usize, by: u32) {
+        let now = self.time;
+        let g = &mut self.ai.groups[g];
+        g.raiders.retain(|r| r.0 != by);
+        g.raiders.insert(0, (by, now));
+    }
+    /// What a group has to deal with, ten at most: first what its errand is
+    /// about, then whoever attacked it last.
+    fn marks(&self, g: usize) -> Vec<(u32, f32)> {
+        let g = &self.ai.groups[g];
+        let mut v: Vec<(u32, f32)> = vec![];
+        for (id, w) in g.foes.iter().copied().chain(g.raiders.iter().map(|r| (r.0, 0.5))) {
+            if v.len() < 10 && !v.iter().any(|m| m.0 == id) && self.unit(id).is_some() { v.push((id, w)); }
+        }
+        v
+    }
+    /// The middle of what a group's errand is about, and how far it spreads.
+    fn objective(&self, g: usize) -> Option<(Vec3, f32)> {
+        let g = &self.ai.groups[g];
+        let from = self.all().find(|u| u.id == g.lead)?.pos;
+        match &g.errand {
+            Errand::Raze(v) | Errand::Keep(v) => {
+                let at: Vec<Vec3> = v.iter().filter_map(|id| self.unit(*id)).map(|u| u.pos).collect();
+                let (lo, hi) = (at.iter().copied().reduce(Vec3::min)?, at.iter().copied().reduce(Vec3::max)?);
+                Some((at.iter().sum::<Vec3>() / at.len() as f32, flat(hi - lo).length() / 2.0))
+            }
+            // Members in sight count as ten times nearer.
+            Errand::Hunt(o) | Errand::Shield(o) => self.all().filter(|u| self.ai.groups[*o].members.contains(&u.id))
+                .min_by(|a, b| { let d = |u: &Unit| u.pos.distance(from) * if self.sees_now(g.team, u) { 0.1 } else { 1.0 }; d(a).total_cmp(&d(b)) }).map(|u| (u.pos, 0.0)),
+            _ => None,
+        }
+    }
+    fn send(&mut self, g: usize, e: Errand) {
+        if self.ai.groups[g].errand == e { return; }
+        let here = self.leader(g).map(|l| flat(l.pos)).unwrap_or_default();
+        // A path is joined at its nearest point, or the next if that is behind.
+        let leg = if let Errand::Fly(p) = &e {
+            let near = (0..p.len()).min_by(|&a, &b| p[a].distance(here).total_cmp(&p[b].distance(here))).unwrap_or(0);
+            if near + 1 < p.len() && (here - p[near]).dot(p[near + 1] - p[near]) > 0.0 { near + 1 } else { near }
+        } else { 0 };
+        let now = self.time;
+        let q = &mut self.ai.groups[g];
+        (q.errand, q.stance, q.leg, q.way, q.arrived, q.free) = (e, Stance::Wait, leg, None, false, now);
+        q.foes.clear();
+        self.direct(g, true);
+    }
+    fn tell(&mut self, g: usize, d: Duty) {
+        for id in self.out(g).map(|u| u.id).collect::<Vec<_>>() { self.instruct(id, d); }
+    }
+    fn instruct(&mut self, id: u32, d: Duty) {
+        let p = self.ai.pilots.entry(id).or_default();
+        if p.duty != d { (p.duty, p.fresh) = (d, true); }
+    }
+    fn done(&self, g: usize) -> bool {
+        let q = &self.ai.groups[g];
+        match &q.errand {
+            Errand::None => false,
+            Errand::Land => self.out(g).next().is_none(),
+            Errand::Fly(p) => q.leg >= p.len(),
+            Errand::Raze(v) => !v.iter().any(|id| self.unit(*id).is_some()) || !self.away.iter().chain(self.out(g)).any(|u| q.members.contains(&u.id) && self.can_raze(u)),
+            Errand::Keep(v) => !v.iter().any(|id| self.unit(*id).is_some()),
+            Errand::Hunt(o) | Errand::Shield(o) => !self.lives(*o),
+        }
+    }
+    fn can_raze(&self, u: &Unit) -> bool { armed(u, PLASMA).or(armed(u, MISSILE)).is_some() || (armed(u, DESIGNATOR).is_some() && self.launcher(u.team)) }
+
+    /// Decides how a group goes about its errand. `beat` marks the regular call,
+    /// every four seconds.
+    fn direct(&mut self, g: usize, beat: bool) {
+        // The player leads the first group without help.
+        if g == 0 { return; }
+        if self.done(g) { let now = self.time; let q = &mut self.ai.groups[g]; (q.errand, q.stance, q.free) = (Errand::None, Stance::Wait, now); q.foes.clear(); }
+        let q = &self.ai.groups[g];
+        let Some(lead) = self.unit(q.lead) else { return };
+        let (here, team) = (flat(lead.pos), q.team);
+        let gap = |u: &Unit| flat(u.pos).distance(here);
+        let goal = self.objective(g);
+        let mut foes = q.foes.clone();
+        match &q.errand {
+            Errand::Hunt(o) => foes = self.out(*o).map(|u| (u.id, 1.0)).collect(),
+            Errand::Raze(v) => foes = v.iter().filter_map(|id| self.unit(*id)).take(7).map(|u| (u.id, if u.class == Class::Turret { 1.5 } else { 1.0 })).collect(),
+            Errand::Keep(_) | Errand::Shield(_) if beat && let Some((at, wide)) = goal => {
+                for f in &mut foes { f.1 -= 0.16; }
+                for u in self.units.iter().filter(|u| u.team != team && u.class == Class::Vehicle) {
+                    let w = 1.0 - (flat(u.pos).distance(flat(at)) - wide) / 1280.0;
+                    if w <= 0.0 || !self.sees_now(team, u) { continue; }
+                    match foes.iter_mut().find(|f| f.0 == u.id) { Some(f) => f.1 = f.1.max(w), None => foes.push((u.id, w)) }
+                }
+                foes.retain(|f| f.1 > 0.0 && self.unit(f.0).is_some());
+                foes.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                foes.truncate(9);
+            }
+            _ => {}
+        }
+        let raider = q.raiders.iter().find_map(|r| self.unit(r.0));
+        let near = foes.iter().filter_map(|f| self.unit(f.0)).map(gap).fold(f32::MAX, f32::min);
+        let resist = |calm| if raider.is_none() { calm } else if q.fights { Stance::Fight } else { Stance::Hide };
+        let stance = match &q.errand {
+            Errand::None => Stance::Wait,
+            Errand::Land => resist(Stance::Land),
+            Errand::Fly(_) => resist(Stance::Fly),
+            Errand::Hunt(_) => if near < 1280.0 { Stance::Fight } else { resist(Stance::Near) },
+            Errand::Raze(_) => if near < if q.stance == Stance::Fight { 2880.0 } else { 1920.0 } { Stance::Fight } else { resist(Stance::Near) },
+            Errand::Keep(_) | Errand::Shield(_) => if q.stance == Stance::Close || !foes.is_empty() || raider.is_some() || goal.is_some_and(|(at, wide)| flat(at).distance(here) < wide + 1280.0) { Stance::Close } else { Stance::Near },
+        };
+        // Following a group that moves takes fresh directions while it's in sight.
+        let tracks = match q.errand { Errand::Hunt(o) | Errand::Shield(o) => self.out(o).any(|u| self.sees_now(team, u)), _ => false };
+        let way = match stance {
+            Stance::Fly => if let Errand::Fly(p) = &q.errand { p.get(q.leg).copied() } else { None },
+            Stance::Near if q.stance == Stance::Near && q.way.is_some() && !q.arrived && !(beat && tracks) => q.way,
+            Stance::Near => goal.and_then(|(at, _)| self.vantage(lead, at)),
+            Stance::Hide => raider.map(|r| self.shelter(lead, r)),
+            _ => None,
+        };
+        let base = if stance == Stance::Land { self.nearest_base(team, lead.pos).map(|b| (b.id, b.pos)) } else { None };
+        let q = &mut self.ai.groups[g];
+        (q.foes, q.stance, q.way, q.arrived) = (foes, stance, way, false);
+        match stance {
+            Stance::Wait => self.tell(g, Duty::Wait),
+            Stance::Fight => self.tell(g, Duty::Fight),
+            Stance::Close => self.tell(g, Duty::Close),
+            Stance::Fly | Stance::Near | Stance::Hide => self.tell(g, way.map_or(Duty::Wait, Duty::Go)),
+            Stance::Land => {
+                let Some((id, at)) = base else { self.ai.groups[g].errand = Errand::None; return self.tell(g, Duty::Wait) };
+                // Only tanks go inside.
+                let v: Vec<(u32, bool)> = self.out(g).map(|u| (u.id, u.tank() && flat(u.pos).distance(flat(at)) < 320.0)).collect();
+                for (u, inside) in v { self.instruct(u, if inside { Duty::Land(id) } else { Duty::Go(flat(at)) }); }
+            }
+        }
+    }
+    fn nearest_base(&self, team: u8, from: Vec3) -> Option<&Unit> { self.units.iter().filter(|b| b.team == team && is_base(b)).min_by(|a, b| a.pos.distance(from).total_cmp(&b.pos.distance(from))) }
+    fn eye(&self, p: Vec2) -> Vec3 { vec3(p.x, self.terrain.height(p.x, p.y) + RIDE, p.y) }
+
+    /// Where to go to see a goal from; none if this will do.
+    fn vantage(&self, lead: &Unit, goal: Vec3) -> Option<Vec2> {
+        let (here, at) = (flat(lead.pos), flat(goal));
+        let (goal, far) = (goal + Vec3::Y * 8.0, here.distance(at));
+        if far < 30.0 * CELL && self.open(lead.centre(), goal) { return None; }
+        let mut best = at;
+        for back in [5.0 * CELL, 15.0 * CELL] {
+            let p = at + (here - at).normalize_or_zero() * back;
+            if back > far || !self.open(self.eye(p), goal) { break; }
+            best = p;
+        }
+        Some(best)
+    }
+    /// The nearest spot that hills hide from an enemy.
+    fn shelter(&self, lead: &Unit, foe: &Unit) -> Vec2 {
+        let (here, at) = (flat(lead.pos), flat(foe.pos));
+        let far = here.distance(at);
+        let away = (here - at).normalize_or(Vec2::X);
+        let mut best: Option<(f32, Vec2)> = None;
+        for k in -5..=5 {
+            let dir = Vec2::from_angle((k as f32 * 18.0).to_radians()).rotate(away);
+            let mut r = 112.0;
+            while r < far + 480.0 {
+                let p = at + dir * r;
+                let d = p.distance(here);
+                if best.is_none_or(|b| d < b.0) && !self.open(foe.centre(), self.eye(p)) { best = Some((d, p)); }
+                r += 62.5;
+            }
+        }
+        best.map_or_else(|| here + Vec2::from_angle(45f32.to_radians()).rotate(away) * 640.0, |b| b.1)
+    }
+
+    // ---- Commanders ------------------------------------------------------------
+
+    /// Everything decided above the level of a single pilot; runs each tick.
+    pub(super) fn lead(&mut self, ev: &mut Vec<Event>) {
+        if self.tick % TICK != 1 { return; }
+        let (t, now) = (self.tick / TICK, self.time);
+        if self.ai.groups.is_empty() { self.muster(); }
+        for g in 0..self.ai.groups.len() {
+            self.elect(g);
+            let q = &mut self.ai.groups[g];
+            q.raiders.retain(|r| now - r.1 < GRUDGE);
+            if std::mem::take(&mut q.arrived) { q.arrived = true; if q.stance == Stance::Fly { q.leg += 1; } self.direct(g, false); }
+            if (t + g as u64).is_multiple_of(40) {
+                self.direct(g, true);
+                if !self.lives(g) { let q = &mut self.ai.groups[g]; (q.task, q.errand) = (0, Errand::None); }
+            }
+        }
+        if t.is_multiple_of(16) { for id in self.close_to(&self.units[0]) { self.provoke(0, id); } }
+        self.hear_wingmen(ev);
+        if t.is_multiple_of(40) {
+            let keep: HashSet<u32> = self.all().map(|u| u.id).collect();
+            self.ai.pilots.retain(|id, _| keep.contains(id));
+        }
+        if t.is_multiple_of(20) {
+            for team in 0..3 { self.chart(team); }
+            for team in 0..3 { if t == 0 || t / 20 % 3 == team as u64 { self.command_side(team); } }
+        }
+    }
+    /// Enemy tanks close enough to a unit to worry its group.
+    fn close_to(&self, u: &Unit) -> Vec<u32> { self.units.iter().filter(|f| f.team != u.team && f.tank() && f.pos.distance(u.pos) < 240.0).map(|f| f.id).collect() }
+
+    fn command_side(&mut self, team: u8) {
+        if !self.mission.federations[team as usize].commander { return; }
+        let mut tasks = std::mem::take(&mut self.ai.tasks[team as usize]);
+        if tasks.is_empty() { self.begin(team, &mut tasks); }
+        self.review(team, &mut tasks);
+        tasks.retain(|t| !t.over);
+        self.assign(team, &mut tasks);
+        for t in &mut tasks {
+            let v: Vec<usize> = (0..self.ai.groups.len()).filter(|&g| self.ai.groups[g].task == t.id).collect();
+            if !v.is_empty() { self.brief(team, t, &v); }
+        }
+        self.ai.tasks[team as usize] = tasks;
+    }
+    fn task(&mut self, job: Job, weight: f32) -> Task {
+        self.ai.made += 1;
+        Task { id: self.ai.made, job, weight, at: Vec2::ZERO, need: 1.0, cap: 1.0, far: 1.0, siege: false, live: true, over: false, entry: None }
+    }
+
+    /// Tasks that are there from the start: resting, patrols and plans.
+    fn begin(&mut self, team: u8, tasks: &mut Vec<Task>) {
+        let toc = self.mission.federations[team as usize].tendencies;
+        for job in [Job::Idle, Job::Roam] { tasks.push(self.task(job, toc.idle as f32)); }
+        // Buildings near each other are patrolled together.
+        let own: Vec<(u32, Vec2)> = self.units.iter().filter(|u| u.team == team && u.class != Class::Vehicle).map(|u| (u.id, flat(u.pos))).collect();
+        for v in cluster(&own, 2344.0) { tasks.push(self.task(Job::Patrol(v), toc.patrol as f32)); }
+        for e in 0..self.mission.orders.len() {
+            let o = &self.mission.orders[e];
+            if o.team != team { continue; }
+            let steps = self.mission.plans.get(&o.plan).cloned().unwrap_or_default();
+            // A bare order to destroy something is open to any number of groups.
+            let job = match (&o.group, o.trigger.as_str(), &steps[..]) {
+                (None, "Default", [c]) => match self.errand(c) { Some(Errand::Raze(v)) => Some(Job::Raid(v)), Some(Errand::Hunt(o)) => Some(Job::Attack(o)), _ => None },
+                _ => None,
+            };
+            let mut t = self.task(job.unwrap_or(Job::Plan { step: 0, since: 0.0, waiting: false, lit: false }), self.mission.orders[e].importance as f32);
+            t.entry = Some(e);
+            if matches!(t.job, Job::Plan { .. }) { (t.need, t.cap, t.far, t.live) = (0.0025, 2.0, 0.0, false); }
+            tasks.push(t);
+        }
+    }
+
+    /// Brings the list up to date with what the side can see.
+    fn review(&mut self, team: u8, tasks: &mut Vec<Task>) {
+        let toc = self.mission.federations[team as usize].tendencies;
+        let mut lost = vec![];
+        for t in tasks.iter_mut() {
+            let plan = t.entry.map(|e| self.mission.orders[e].clone());
+            let manned = self.ai.groups.iter().any(|g| g.task == t.id);
+            let mean = |v: &[Vec2]| v.iter().sum::<Vec2>() / v.len().max(1) as f32;
+            match &mut t.job {
+                Job::Idle | Job::Roam => {}
+                Job::Patrol(v) => {
+                    let at: Vec<&Unit> = v.iter().filter_map(|id| self.unit(*id)).collect();
+                    t.over = at.is_empty() || (at.len() < 4 && !at.iter().any(|u| u.target));
+                    let p: Vec<Vec2> = at.iter().map(|u| flat(u.pos)).collect();
+                    let wide = p.iter().copied().reduce(Vec2::max).unwrap_or_default().distance(p.iter().copied().reduce(Vec2::min).unwrap_or_default());
+                    (t.at, t.cap, t.far) = (mean(&p), 2.0, 0.9);
+                    t.need = 1.0 / (1.0 + 600.0 * (p.len() as f32 / 3.0 + 3.2e-4 * wide));
+                    *v = at.iter().map(|u| u.id).collect();
+                }
+                Job::Search(o) => t.over |= !self.lives(*o) || self.out(*o).any(|u| self.sees_now(team, u)),
+                Job::Attack(o) => {
+                    let o = *o;
+                    t.live = self.out(o).any(|u| self.sees_now(team, u));
+                    // Groups already sent keep up the chase, unless it has gone inside.
+                    t.over = !self.lives(o) || (plan.is_none() && !t.live && (!manned || self.out(o).next().is_none()));
+                    if t.live || plan.is_some() {
+                        t.at = self.leader(o).map_or(t.at, |l| flat(l.pos));
+                        t.need = 1.0 / (1.0 + self.strength(o).0);
+                        t.cap = if o == 0 { toc.over_player } else { toc.over_others } as f32 / 100.0;
+                        if plan.is_none() { t.weight = self.worth(team, o); }
+                    } else if t.over && self.lives(o) && toc.recon > 0 { lost.push((o, t.at)); }
+                    t.live |= plan.is_some() || manned;
+                }
+                Job::Raid(v) => {
+                    v.retain(|id| self.unit(*id).is_some());
+                    let at: Vec<&Unit> = v.iter().filter_map(|id| self.unit(*id)).collect();
+                    let n = at.len() as f32;
+                    (t.over, t.siege, t.cap) = (at.is_empty(), true, 1.3 * n);
+                    t.need = n / (1.0 + at.iter().map(|u| toughness(u)).sum::<f32>());
+                    t.at = mean(&at.iter().map(|u| flat(u.pos)).collect::<Vec<_>>());
+                    if plan.is_none() { t.weight = toc.buildings as f32 + 0.5 * toc.target as f32 * at.iter().filter(|u| u.target).count() as f32; }
+                }
+                Job::Plan { lit, .. } => {
+                    let plan = plan.as_ref().unwrap();
+                    t.live = self.on(&plan.trigger);
+                    // Some triggers are spent once they go off again.
+                    t.over |= *lit && !t.live && self.mission.triggers.iter().any(|g| g.name == plan.trigger && g.once);
+                    *lit |= t.live;
+                }
+            }
+            if t.over && let (Some(p), Job::Attack(_) | Job::Raid(_)) = (plan, &t.job) { self.finished.insert(p.plan); }
+        }
+        for (o, at) in lost {
+            let mut t = self.task(Job::Search(o), toc.recon as f32);
+            (t.at, t.need) = (at, 1.0 / (1.0 + self.strength(o).0));
+            tasks.push(t);
+        }
+        // New enemies in sight.
+        for o in 0..self.ai.groups.len() {
+            if self.ai.groups[o].team == team || tasks.iter().any(|t| t.entry.is_none() && t.job == Job::Attack(o)) || !self.out(o).any(|u| self.sees_now(team, u)) { continue; }
+            let mut t = self.task(Job::Attack(o), self.worth(team, o));
+            t.at = self.leader(o).map_or(Vec2::ZERO, |l| flat(l.pos));
+            t.need = 1.0 / (1.0 + self.strength(o).0);
+            t.cap = if o == 0 { toc.over_player } else { toc.over_others } as f32 / 100.0;
+            tasks.push(t);
+        }
+        // Buildings that will be back soon aren't worth it unless they matter.
+        let new: Vec<(u32, Vec2, bool, f32)> = self.units.iter().filter(|u| u.team != team && u.class != Class::Vehicle && !u.decorative && (u.target || self.mission.federations[u.team as usize % 3].regen_buildings.is_none()))
+            .filter(|u| !tasks.iter().any(|t| t.entry.is_none() && matches!(&t.job, Job::Raid(v) if v.contains(&u.id))) && self.knows(team, u)).map(|u| (u.id, flat(u.pos), u.target, toughness(u))).collect();
+        for (id, at, target, tough) in new {
+            let old = tasks.iter_mut().find(|t| t.entry.is_none() && !t.over && t.at.distance(at) < 1562.0 && matches!(&t.job, Job::Raid(v) if v.len() < 16));
+            if let Some(t) = old && let Job::Raid(v) = &mut t.job {
+                v.push(id);
+                let n = v.len() as f32;
+                t.at += (at - t.at) / n;
+                (t.need, t.cap) = (n / ((n - 1.0) / t.need + tough), 1.3 * n);
+                if target { t.weight += 0.5 * toc.target as f32; }
+                continue;
+            }
+            let mut t = self.task(Job::Raid(vec![id]), toc.buildings as f32 + if target { 0.5 * toc.target as f32 } else { 0.0 });
+            (t.at, t.need, t.cap, t.siege) = (at, 1.0 / (1.0 + tough), 1.3, true);
+            tasks.push(t);
+        }
+    }
+
+    /// How much a side wants an enemy group gone.
+    fn worth(&self, team: u8, o: usize) -> f32 {
+        let toc = self.mission.federations[team as usize].tendencies;
+        let foe = &self.ai.groups[o];
+        if !self.all().any(|u| u.tank() && foe.members.contains(&u.id)) { return toc.vehicles as f32; }
+        let at = self.leader(o).map_or(Vec2::ZERO, |l| flat(l.pos));
+        let near = |marked: bool| self.units.iter().filter(|b| b.team == team && b.class != Class::Vehicle && (b.target || !marked)).map(|b| { let d = (flat(b.pos) - at).abs(); d.max_element() + d.min_element() / 3.0 }).fold(f32::MAX, f32::min);
+        let f = (near(false) / 1562.5).min(1.0);
+        let mut w = toc.defend as f32 * (1.0 - f) + toc.attack as f32 * f + toc.target as f32 * (1.0 - near(true) / 1562.5).max(0.0);
+        // Grows for two minutes after a hit and then stops, as in the original.
+        let since = (self.time - foe.last_hit) / 120.0;
+        w += toc.vengeance as f32 * (((foe.hits as f32 + 1.0).ln() + if foe.hits > 0 && since <= 1.0 { 2.0 * since } else { 0.0 }) / 7.0).min(1.0);
+        if self.all().any(|u| u.target && foe.members.contains(&u.id)) { w += 0.5 * toc.target as f32; }
+        w
+    }
+
+    /// A group's strength against tanks, and against buildings.
+    fn strength(&self, g: usize) -> (f32, f32) {
+        let q = &self.ai.groups[g];
+        let (mut tanks, mut walls, mut any, mut heavy) = (0.0, 0.0, false, false);
+        for u in self.all().filter(|u| u.tank() && q.members.contains(&u.id)) {
+            let shield = u.plate * u.armour.iter().filter(|a| **a > 0.0).count() as f32;
+            (tanks, walls) = (tanks + 500.0 + 0.6 * shield, walls + 0.3 * shield);
+            for k in ROCKETS..=MINE {
+                let Some(s) = armed(u, k) else { continue };
+                let (g, n) = (&u.guns[s], u.ammo[s] as f32);
+                let hurt = damage(g);
+                any |= k <= PLASMA;
+                heavy |= k == MISSILE || k == PLASMA;
+                match k {
+                    ROCKETS => tanks += hurt * n.min(40.0),
+                    RAIL => tanks += hurt * g.barrels as f32 * u.capacity() / energy(g),
+                    MISSILE => { tanks += 0.5 * hurt * n.min(10.0); walls += hurt * n; }
+                    PLASMA => walls += 10.0 * hurt,
+                    DESIGNATOR => if self.launcher(u.team) { walls += 1000.0; heavy = true; },
+                    _ => tanks += 0.125 * hurt * n.min(10.0),
+                }
+            }
+        }
+        (if any { tanks } else { 0.0 }, if heavy { walls } else { 0.0 })
+    }
+
+    /// Moves groups between tasks for as long as it adds enough to the total score.
+    fn assign(&mut self, team: u8, tasks: &mut [Task]) {
+        let own: Vec<usize> = (1..self.ai.groups.len()).filter(|&g| self.ai.groups[g].team == team && self.lives(g)).collect();
+        let idle = tasks[0].weight;
+        let named = |t: &Task| t.entry.and_then(|e| { let o = &self.mission.orders[e]; o.group.as_ref().map(|n| (self.ai.groups.iter().position(|g| g.team == team && g.name == *n), o.fixed)) });
+        let owners: Vec<_> = tasks.iter().map(named).collect();
+        let tanks = |g: usize| self.all().filter(|u| u.tank() && self.ai.groups[g].members.contains(&u.id)).count() as f32;
+        // How soon and how well a group could do each task.
+        let fit = |g: usize, t: &Task, power: (f32, f32), share: f32| {
+            let Some(l) = self.leader(g) else { return (15.0, 0.15) };
+            let time = (t.far * blocks(flat(l.pos) - t.at) / l.top_speed.max(1.0)).floor().max(15.0);
+            (time, (share * if t.siege { power.1 } else { power.0 } * t.need * (0.75 + (125.0 - time).max(0.0) / 480.0)).max(0.15))
+        };
+        let power: Vec<(f32, f32)> = own.iter().map(|&g| self.strength(g)).collect();
+        let odds: Vec<Vec<(f32, f32)>> = tasks.iter().map(|t| own.iter().zip(&power).map(|(&g, &p)| fit(g, t, p, 1.0)).collect()).collect();
+        let size: Vec<f32> = own.iter().map(|&g| tanks(g)).collect();
+        // The player goes where the player likes, so others leave what is near
+        // the player's group to it.
+        let scored = |t: &Task| t.live && !matches!(t.job, Job::Idle | Job::Roam);
+        let player: Vec<Option<((f32, f32), f32)>> = if self.ai.groups[0].team != team { vec![None; tasks.len()] } else {
+            let here = flat(self.units[0].pos);
+            let mut share: Vec<f32> = tasks.iter().map(|t| if scored(t) { ((1562.5 - (t.far * blocks(here - t.at)).max(78.0)) / 1484.0).max(0.0) } else { 0.0 }).collect();
+            let sum: f32 = share.iter().sum();
+            if sum > 1.0 { for s in &mut share { *s /= sum; } }
+            let (p, n) = (self.strength(0), tanks(0));
+            tasks.iter().zip(&share).map(|(t, &s)| Some((fit(0, t, p, s), n * s))).collect()
+        };
+        let foes: Vec<f32> = tasks.iter().map(|t| if let Job::Attack(o) = t.job { tanks(o) } else { 0.0 }).collect();
+        // Plans whose own group is gone may take another, if they allow it.
+        let taken = |k: usize| owners[k].filter(|(g, fixed)| *fixed || g.is_none_or(|g| self.lives(g)));
+        let score = |k: usize, on: &[usize], but: Option<usize>, and: Option<usize>| -> f32 {
+            let t = &tasks[k];
+            let v = || on.iter().copied().filter(|&g| Some(g) != but).chain(and);
+            let n = v().count() as f32;
+            match t.job { Job::Idle => return 0.1 * t.weight * n, Job::Roam => return 0.2 * t.weight * n, _ => {} }
+            if let Some((g, _)) = taken(k) { return if v().any(|i| Some(own[i]) == g) { 3.0 } else { 0.0 }; }
+            let (mut n, mut sum, mut time, mut least, mut mine) = (n, 0.0, 0.0, f32::MAX, 0.0);
+            for (o, tanks) in v().map(|i| (odds[k][i], size[i])).chain(player[k]) { sum += o.1; time += o.0; least = least.min(o.0); mine += tanks; }
+            n += player[k].is_some() as i32 as f32;
+            if n == 0.0 { return 0.0; }
+            if let Job::Attack(_) = t.job { sum = 0.25 * sum + 0.75 * if foes[k] > 0.0 { mine / foes[k] } else if mine > 0.0 { t.cap / 0.75 } else { 0.0 }; }
+            t.weight * (sum.min(t.cap) - 0.1 * (n - 1.0) + 2.0 * n / time + 10.0 / least).max(0.0)
+        };
+        let bound: Vec<Option<f32>> = own.iter().map(|&g| (0..tasks.len()).filter(|&k| matches!(owners[k], Some((Some(o), _)) if o == g)).map(|k| tasks[k].weight).reduce(f32::max)).collect();
+        let allowed = |i: usize, k: usize, on: &[usize]| {
+            let t = &tasks[k];
+            if !t.live { return false; }
+            if k > 1 && size[i] > 0.0 && (if t.siege { power[i].1 } else { power[i].0 }) == 0.0 { return false; }
+            if let Some((g, _)) = taken(k) { return g == Some(own[i]); }
+            if t.weight < idle || (size[i] == 0.0) != (t.job == Job::Roam) { return false; }
+            if matches!(t.job, Job::Plan { .. }) && on.iter().any(|&o| o != i) { return false; }
+            bound[i].is_none_or(|w| t.weight > w)
+        };
+        // Everyone is somewhere: resting, if not on a task that still stands.
+        let mut at: Vec<usize> = own.iter().map(|&g| tasks.iter().position(|t| t.id == self.ai.groups[g].task).unwrap_or(0)).collect();
+        for i in 0..own.len() { if at[i] != 0 && !allowed(i, at[i], &[]) { at[i] = 0; } }
+        let sorted = |at: &[usize]| { let mut v = vec![vec![]; tasks.len()]; for (i, &k) in at.iter().enumerate() { v[k].push(i); } v };
+        for _ in 0..20 {
+            let (mut trial, mut moved, mut gain, mut hole) = (at.clone(), vec![false; own.len()], 0.0, None);
+            // A move that doesn't pay by itself may do so once others fill the gap.
+            let pays = loop {
+                let on = sorted(&trial);
+                let now: Vec<f32> = (0..tasks.len()).map(|k| score(k, &on[k], None, None)).collect();
+                let mut best: Option<(f32, usize, usize)> = None;
+                for i in (0..own.len()).filter(|&i| !moved[i]) {
+                    let from = trial[i];
+                    let leave = score(from, &on[from], Some(i), None) - now[from];
+                    for k in 0..tasks.len() {
+                        if k == from || hole.is_some_and(|h| h != k) || !allowed(i, k, &on[k]) { continue; }
+                        let d = leave + score(k, &on[k], None, Some(i)) - now[k];
+                        if best.is_none_or(|b| d > b.0) { best = Some((d, i, k)); }
+                    }
+                }
+                let Some((d, i, k)) = best else { break false };
+                hole = Some(trial[i]);
+                (trial[i], moved[i]) = (k, true);
+                gain += d;
+                if gain > 0.05 { break true; }
+            };
+            if !pays { break; }
+            at = trial;
+        }
+        let now = self.time;
+        let new: Vec<(usize, u32, usize)> = own.iter().zip(&at).map(|(&g, &k)| (g, tasks[k].id, k)).filter(|n| self.ai.groups[n.0].task != n.1).collect();
+        for (g, id, k) in new {
+            if let Job::Plan { step, since, waiting, .. } = &mut tasks[k].job { (*step, *since, *waiting) = (0, now, false); }
+            let armed = self.all().any(|u| u.tank() && self.ai.groups[g].members.contains(&u.id));
+            let q = &mut self.ai.groups[g];
+            (q.task, q.fights, q.errand, q.free) = (id, armed, Errand::None, now);
+        }
+    }
+
+    /// Has a task tell its groups what to do next.
+    fn brief(&mut self, team: u8, t: &mut Task, groups: &[usize]) {
+        let resting = |w: &Self, g: usize| w.ai.groups[g].errand == Errand::None;
+        match &t.job {
+            // Resting means going home.
+            Job::Idle => for &g in groups { if resting(self, g) && self.out(g).next().is_some() && self.nearest_base(team, Vec3::ZERO).is_some() { self.send(g, Errand::Land); } },
+            Job::Roam => {
+                let v: Vec<(u32, Vec2)> = self.units.iter().filter(|u| u.team == team && u.class != Class::Vehicle).map(|u| (u.id, flat(u.pos) + Vec2::X * u.radius)).collect();
+                for &g in groups {
+                    if v.len() < 2 || !resting(self, g) || self.time - self.ai.groups[g].free < 10.0 { continue; }
+                    let here = self.leader(g).map_or(Vec2::ZERO, |l| flat(l.pos));
+                    let others: Vec<Vec2> = v.iter().map(|b| b.1).filter(|p| p.distance(here) > 150.0).collect();
+                    if !others.is_empty() { let k = (self.random() * others.len() as f32) as usize; self.send(g, Errand::Fly(vec![others[k]])); }
+                }
+            }
+            Job::Patrol(v) => {
+                let (v, at) = (v.clone(), t.at);
+                let tanks = |w: &Self, g: usize| w.out(g).filter(|u| u.tank()).count() as f32;
+                // Sees off whatever comes near, shared out evenly.
+                let near: Vec<(usize, Vec2, f32)> = (0..self.ai.groups.len()).filter(|&o| self.ai.groups[o].team != team && self.out(o).any(|u| self.sees_now(team, u)))
+                    .filter_map(|o| self.leader(o).map(|l| (o, flat(l.pos), tanks(self, o)))).filter(|o| o.1.distance(at) < 2812.0).collect();
+                for &g in groups {
+                    let sent = |w: &Self, o: usize| groups.iter().filter(|&&h| h != g && w.ai.groups[h].errand == Errand::Hunt(o)).map(|&h| tanks(w, h)).sum::<f32>();
+                    if let Errand::Hunt(o) = self.ai.groups[g].errand && near.iter().any(|n| n.0 == o) && sent(self, o) == 0.0 { continue; }
+                    let here = self.leader(g).map_or(at, |l| flat(l.pos));
+                    let pick = near.iter().map(|n| (sent(self, n.0), n.1.distance(here), n)).filter(|(s, _, n)| *s <= 1.5 * n.2.max(1.0)).min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))).map(|p| p.2.0);
+                    if let Some(o) = pick { self.send(g, Errand::Hunt(o)); continue; }
+                    if matches!(self.ai.groups[g].errand, Errand::Hunt(_)) { self.ai.groups[g].errand = Errand::None; }
+                    if !resting(self, g) { continue; }
+                    let all: Vec<(Vec2, bool)> = v.iter().filter_map(|id| self.unit(*id)).map(|u| (flat(u.pos), u.target)).collect();
+                    let marked: Vec<(Vec2, bool)> = all.iter().copied().filter(|b| b.1).collect();
+                    let from = if !marked.is_empty() && self.random() < 0.5 { marked } else { all };
+                    if from.is_empty() { continue; }
+                    let b = from[(self.random() * from.len() as f32) as usize].0;
+                    let off = (vec2(self.random(), self.random()) * 2.0 - 1.0) * 781.0;
+                    let mut p = vec3(b.x + off.x, 0.0, b.y + off.y);
+                    self.terrain.clamp(&mut p);
+                    self.send(g, Errand::Fly(vec![flat(p)]));
+                }
+            }
+            Job::Search(_) => for &g in groups { if self.ai.groups[g].free < self.time && resting(self, g) { t.over = true; } else { self.send(g, Errand::Fly(vec![t.at])); } },
+            Job::Attack(o) => for &g in groups { self.send(g, Errand::Hunt(*o)); },
+            Job::Raid(v) => for &g in groups { self.send(g, Errand::Raze(v.clone())); },
+            Job::Plan { .. } => for &g in groups { self.follow_plan(t, g); },
+        }
+    }
+
+    /// The next step of a plan, if its group is ready for one.
+    fn follow_plan(&mut self, t: &mut Task, g: usize) {
+        let entry = self.mission.orders[t.entry.unwrap()].clone();
+        let steps = self.mission.plans.get(&entry.plan).cloned().unwrap_or_default();
+        let Job::Plan { step, since, waiting, .. } = &mut t.job else { return };
+        for _ in 0..=steps.len() * 2 {
+            if self.ai.groups[g].errand != Errand::None { return; }
+            if *waiting && let Some(c) = steps.get(*step - 1) {
+                let done = match c.args.first() { None => self.time - *since > 86400.0, Some(a) => a.parse::<f32>().map_or_else(|_| self.on(a), |s| self.time - *since >= s) };
+                if !done { return; }
+                *waiting = false;
+            }
+            let Some(c) = steps.get(*step) else {
+                // Triggers that stay on run a plan once; others start it over.
+                *step = 0;
+                if self.mission.triggers.iter().find(|t| t.name == entry.trigger).is_none_or(|t| t.latched || t.once) { t.over = true; self.finished.insert(entry.plan); }
+                return;
+            };
+            *step += 1;
+            match c.call.as_str() {
+                "Repeat" => *step = 0,
+                "Wait" => { (*waiting, *since) = (true, self.time); self.send(g, Errand::None); self.direct(g, false); }
+                "FightBack" => { let tank = self.all().any(|u| u.tank() && self.ai.groups[g].members.contains(&u.id)); self.ai.groups[g].fights = tank && c.args.first().is_none_or(|a| a != "0"); }
+                // Whatever isn't there is passed over.
+                _ => if let Some(e) = self.errand(c) { self.send(g, e); },
+            }
+        }
+    }
+    /// A plan's command, if what it is about exists.
+    fn errand(&self, c: &Condition) -> Option<Errand> {
+        let a = c.args.first().map(String::as_str);
+        let names = |n: &str| c.args.iter().any(|a| matches(a, n));
+        let buildings = || { let v: Vec<u32> = self.units.iter().filter(|u| u.class != Class::Vehicle && names(&u.name)).map(|u| u.id).collect(); (!v.is_empty()).then_some(v) };
+        let group = || (0..self.ai.groups.len()).find(|&g| names(&self.ai.groups[g].name) && self.lives(g));
+        let on = |plan: &str| self.ai.tasks.iter().flatten().filter(|t| t.entry.is_some_and(|e| self.mission.orders[e].plan == plan)).find_map(|t| (0..self.ai.groups.len()).find(|&g| self.ai.groups[g].task == t.id && self.lives(g)));
+        match c.call.as_str() {
+            "Land" => Some(Errand::Land),
+            "FlyAlong" => self.mission.paths.get(a?).filter(|p| !p.is_empty()).map(|p| Errand::Fly(p.iter().map(|p| to_engine(*p)).collect())),
+            "FlyTo" => { let u = self.units.iter().find(|u| Some(u.name.as_str()) == a && u.class != Class::Vehicle); Some(Errand::Fly(vec![flat(self.place(a?)?) + Vec2::X * u.map_or(0.0, |u| u.radius)])) }
+            "DestroyInstallation" => buildings().map(Errand::Raze),
+            "ProtectInstallation" => buildings().map(Errand::Keep),
+            "DestroyGroup" => group().map(Errand::Hunt),
+            "ProtectGroup" => group().map(Errand::Shield),
+            "DestroyPlanGroup" => on(a?).map(Errand::Hunt),
+            "ProtectPlanGroup" => on(a?).map(Errand::Shield),
+            _ => None,
+        }
+    }
+
+    // ---- Finding the way ---------------------------------------------------------
+
+    /// The side of a search square. The grid is 128 squares wide, or less.
+    fn square(&self) -> f32 { 2.0 * CELL * self.terrain.w.max(self.terrain.h).div_ceil(256) as f32 }
+    fn grid(&self) -> (i32, i32) { let s = self.square() / CELL; ((self.terrain.w as f32 / s).ceil() as i32, (self.terrain.h as f32 / s).ceil() as i32) }
+    fn cell_at(&self, p: Vec2) -> (i32, i32) { let (n, s) = (self.grid(), self.square()); ((((p.x - self.terrain.x0) / s).round() as i32).clamp(0, n.0 - 1), (((p.y - self.terrain.z0) / s).round() as i32).clamp(0, n.1 - 1)) }
+    fn cell_pos(&self, c: (i32, i32)) -> Vec2 { vec2(self.terrain.x0, self.terrain.z0) + vec2(c.0 as f32, c.1 as f32) * self.square() }
+    fn danger(&self, team: u8, c: (i32, i32)) -> u32 { self.ai.danger[team as usize].at.get(&((c.1 * self.grid().0 + c.0) as u32)).map_or(0, |d| (*d).min(255)) }
+
+    /// Keeps a side's map of enemy bunkers up to date.
+    fn chart(&mut self, team: u8) {
+        let known: Vec<(u32, Vec3)> = self.units.iter().filter(|u| u.class == Class::Turret && u.team != team && self.knows(team, u)).map(|u| (u.id, u.centre())).collect();
+        if known == self.ai.danger[team as usize].known { return; }
+        let mut d = std::mem::take(&mut self.ai.danger[team as usize]);
+        // Starts over when one is gone.
+        if d.known.iter().any(|b| !known.contains(b)) { d.known.clear(); d.at.clear(); }
+        for b in known.iter().filter(|b| !d.known.contains(b)) { self.threat(b.1, &mut d.at); }
+        (d.known, d.edition) = (known, d.edition + 1);
+        self.ai.danger[team as usize] = d;
+    }
+    /// Adds what one bunker can see, less with distance.
+    fn threat(&self, from: Vec3, map: &mut BTreeMap<u32, u32>) {
+        let (n, c, r) = (self.grid(), self.cell_at(flat(from)), (960.0 / self.square()).ceil() as i32);
+        for y in (c.1 - r).max(0)..=(c.1 + r).min(n.1 - 1) { for x in (c.0 - r).max(0)..=(c.0 + r).min(n.0 - 1) {
+            let p = self.cell_pos((x, y));
+            let d = p.distance(flat(from)) / 960.0;
+            let bad = if (x, y) == c { 160 } else if d < 1.0 && self.open(vec3(p.x, self.terrain.height(p.x, p.y) + 31.0, p.y), from) { (160.0 * (1.0 - d)) as u32 } else { 0 };
+            if bad > 0 { *map.entry((y * n.0 + x) as u32).or_default() += bad; }
+        } }
+    }
+
+    /// The easiest way over the hills and round known bunkers, and how many
+    /// squares it took to find.
+    fn search(&self, me: &Unit, to: Vec2) -> (Vec<Vec2>, u64) {
+        const SIDES: [(i32, i32); 8] = [(1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 1), (-1, -1), (1, -1)];
+        let (n, start, end) = (self.grid(), self.cell_at(flat(me.pos)), self.cell_at(to));
+        let at = |c: (i32, i32)| (c.1 * n.0 + c.0) as usize;
+        let wary = me.skill >= -3;
+        let ground = |c: (i32, i32)| { let p = self.cell_pos(c); self.terrain.rough(p.x, p.y) };
+        let left = |c: (i32, i32)| { let (x, y) = ((c.0 - end.0).unsigned_abs(), (c.1 - end.1).unsigned_abs()); 256 * x.max(y) + 106 * x.min(y) };
+        let (mut cost, mut from, mut queue, mut tried) = (vec![u32::MAX; (n.0 * n.1) as usize], vec![8u8; (n.0 * n.1) as usize], BinaryHeap::new(), 0);
+        cost[at(start)] = 0;
+        queue.push(Reverse((left(start), 0, start)));
+        while let Some(Reverse((_, so_far, c))) = queue.pop() {
+            if so_far > cost[at(c)] { continue; }
+            tried += 1;
+            if c == end { break; }
+            let h = ground(c);
+            for (k, s) in SIDES.iter().enumerate() {
+                let d = (c.0 + s.0, c.1 + s.1);
+                if d.0 < 0 || d.1 < 0 || d.0 >= n.0 || d.1 >= n.1 { continue; }
+                let slant = if k < 4 { 1.0 } else { std::f32::consts::SQRT_2 };
+                // Slopes beyond 15 degrees cost more, up to four times at 40.
+                let steep = ((((ground(d) - h) / (slant * self.square())).atan().to_degrees() - 15.0) / 25.0).clamp(0.0, 1.0);
+                // Eighths, to keep whole numbers.
+                let new = so_far + (8.0 * (32.0 * slant * (1.0 + 3.0 * steep) + if wary { self.danger(me.team, d) as f32 } else { 0.0 })) as u32;
+                if new < cost[at(d)] { cost[at(d)] = new; from[at(d)] = k as u8; queue.push(Reverse((new + left(d), new, d))); }
+            }
+        }
+        let (mut way, mut c) = (vec![to], end);
+        while c != start && from[at(c)] < 8 {
+            let s = SIDES[from[at(c)] as usize];
+            c = (c.0 - s.0, c.1 - s.1);
+            if c != start { way.push(self.cell_pos(c)); }
+        }
+        way.reverse();
+        (way, tried)
+    }
+
+    fn go(&self, me: &Unit, p: &mut Pilot, to: Vec2, close: f32) {
+        let here = flat(me.pos);
+        // A goal that shifts a little, far away, can wait.
+        if !p.route.is_empty() && here.distance(to) > 4.0 * p.to.distance(to) { return; }
+        (p.to, p.close, p.there, p.ready) = (to, close, false, 0);
+        let (a, b) = (self.cell_at(here), self.cell_at(to));
+        if here.distance(to) <= 640.0 || (a.0 - b.0).abs().max((a.1 - b.1).abs()) <= 1 { p.route = vec![to]; }
+        else {
+            let (way, tried) = self.search(me, to);
+            // Long searches take a pilot more than one go.
+            (p.route, p.ready, p.chart) = (way, self.tick / TICK + tried / 1000 * 4, self.ai.danger[me.team as usize].edition);
+        }
+        p.began = here.distance(p.route[0]);
+    }
+    /// How near a point on the way counts as reached.
+    fn pass(&self, p: &Pilot) -> f32 { if p.route.len() == 1 { p.close } else { self.square() * std::f32::consts::FRAC_1_SQRT_2 } }
+
+    /// Follows the way to the goal.
+    fn steer(&self, me: &Unit, p: &mut Pilot, t: u64) -> Intent {
+        let here = flat(me.pos);
+        let mut c = Intent::default();
+        if self.tick / TICK < p.ready { c.drive = brake(me); return c; }
+        if t.is_multiple_of(32) && p.route.len() > 1 && p.chart != self.ai.danger[me.team as usize].edition { let (to, close) = (p.to, p.close); p.route.clear(); self.go(me, p, to, close); }
+        let next = |p: &mut Pilot, n: usize| { p.route.drain(..n); p.began = p.route.first().map_or(0.0, |w| w.distance(here)); };
+        while let Some(w) = p.route.first() {
+            if w.distance(here) > self.pass(p) { break; }
+            p.there = p.route.len() == 1;
+            next(p, 1);
+        }
+        // Cuts corners when that still passes near enough to every point.
+        if p.route.len() > 1 && t.is_multiple_of(8) && let Some(k) = [2, 1].into_iter().find(|&k| k < p.route.len() && self.sweeps(me, &p.route[..=k])) { next(p, k); }
+        // Past it and drawing away: on to the next.
+        if p.route.first().is_some_and(|w| w.distance(here) > p.began + self.pass(p)) { next(p, 1); }
+        let Some(&w) = p.route.first() else { return c };
+        let d = w - here;
+        if let Some(turn) = veer(d, flat(me.vel), me.yaw, me.top_speed, self.pass(p)) { (c.drive.y, c.aim_rate.x) = (1.0, turn); }
+        else { (c.drive, c.aim_rate.x) = (brake(me), d.dot(flat(right(me.yaw))).signum()); }
+        c
+    }
+    /// Whether making for the last of these points still takes in the others.
+    fn sweeps(&self, me: &Unit, way: &[Vec2]) -> bool {
+        let (aim, rest) = way.split_last().unwrap();
+        let (near, top) = (self.square() * std::f32::consts::FRAC_1_SQRT_2, me.top_speed);
+        let (mut at, mut vel, mut yaw, mut done, mut last) = (flat(me.pos), flat(me.vel), me.yaw, 0, f32::MAX);
+        for _ in 0..300 {
+            let far = at.distance(*aim);
+            if far > last { return false; }
+            last = far;
+            while done < rest.len() && at.distance(rest[done]) < 0.8 * near { done += 1; }
+            if done == rest.len() { return true; }
+            let Some(turn) = veer(*aim - at, vel, yaw, top, near) else { return false };
+            yaw -= turn * 0.218;
+            vel = (vel * 0.978 + nose(yaw) * top * 0.05).clamp_length_max(top);
+            at += vel * 0.1;
+        }
+        false
+    }
+
+    // ---- Pilots ------------------------------------------------------------------
+
+    /// A pilot's skill, which harder settings raise for the player's enemies and
+    /// lower for the player's side.
+    fn skill(&self, u: &Unit) -> i32 { let by = [-5, -3, 0, 2, 5][self.difficulty]; u.skill + if u.team == self.units[0].team { -by } else { by } }
+
+    /// The controls for one vehicle or bunker, its target, and its weapon.
+    pub(super) fn think(&mut self, i: usize) -> (Intent, Option<u32>, usize) {
+        let u = &self.units[i];
+        let (id, t, begins, class, slot) = (u.id, self.tick / TICK + u.id as u64, self.tick % TICK == 1, u.class, u.slot);
+        let still = (self.rules.enemies_still && u.team != self.units[0].team) || (self.rules.turrets_off && class == Class::Turret);
+        if class == Class::Building || still { return (Intent::default(), None, slot); }
+        let mut p = self.ai.pilots.remove(&id).unwrap_or_default();
+        let out = if class == Class::Turret { self.man_bunker(i, &mut p) }
+            else if begins && t.is_multiple_of(4) { self.decide(i, &mut p, t) }
+            // The trigger is let go, all else stays as it was.
+            else { (Intent { drive: p.drive, aim_rate: p.turn, lift: p.lift, ..Default::default() }, None, p.slot.min(self.units[i].guns.len().saturating_sub(1))) };
+        self.ai.pilots.insert(id, p);
+        out
+    }
+
+    /// A stand-in for the bunkers' own rules, which live with the buildings.
+    fn man_bunker(&mut self, i: usize, p: &mut Pilot) -> (Intent, Option<u32>, usize) {
+        let (u, t) = (&self.units[i], self.tick / TICK);
+        let begins = self.tick % TICK == 1;
+        if begins && (t + u.id as u64).is_multiple_of(16) {
+            p.foe = self.units.iter().filter(|f| f.team != u.team && f.class == Class::Vehicle && flat(f.pos - u.pos).length() < 960.0 && f.pos.distance(u.pos) < 960.0 / stealth(f) && self.open(f.centre(), u.centre()))
+                .min_by(|a, b| a.pos.distance(u.pos).total_cmp(&b.pos.distance(u.pos))).map(|f| f.id);
+        }
+        let (Some(f), Some(gun)) = (p.foe.and_then(|id| self.unit(id)), u.gun()) else { return (Intent::default(), None, 0) };
+        let d = f.centre().distance(u.centre());
+        let to = f.centre() + f.vel * flight(&gun, d) * (1.0 + 0.5 * p.error.x) - u.centre();
+        let off = vec2(to.dot(right(u.yaw)).atan2(to.dot(forward(u.yaw, 0.0))), to.y.atan2(flat(to).length()) - u.aim());
+        let fire = begins && t.is_multiple_of(30) && off.abs().element_sum() < 0.14 && flat(to).length() > 11.0 && self.open(f.centre(), u.centre());
+        if fire { p.error.x = self.random() * 2.0 - 1.0; }
+        let most = Vec2::splat(25f32.to_radians() * DT);
+        (Intent { aim_delta: off.clamp(-most, most), fire, ..Default::default() }, None, 0)
+    }
+
+    fn duty(&self, u: &Unit, p: &mut Pilot) -> Duty {
+        if !u.wingman { return p.duty; }
+        let order = self.orders.get(&u.id);
+        // Whoever comes back into formation starts afresh.
+        if order.is_some() { p.wing = Command::FireAtWill; }
+        match order { Some(Order::FlyTo(at)) => Duty::There(flat(*at)), Some(Order::Sentry(at)) => Duty::Sentry(flat(*at)), Some(Order::Attack(id)) => Duty::Attack(*id), None => Duty::Wing(p.wing) }
+    }
+
+    /// What a pilot may pick from, and whether it's time for buildings.
+    fn contacts(&self, me: &Unit, p: &Pilot) -> (Vec<Contact>, bool) {
+        let look = |id: u32, weight: f32| self.unit(id).map(|f| Contact { id, weight, cells: flat(f.pos).distance(flat(me.pos)) / CELL, clear: self.clear(me, f), building: f.class != Class::Vehicle });
+        let mut v: Vec<Contact> = if matches!(p.duty, Duty::Wait | Duty::Go(_) | Duty::Land(_)) { vec![] } else { self.marks(p.group).into_iter().filter_map(|m| look(m.0, m.1)).collect() };
+        let siege = match p.duty {
+            Duty::Fight | Duty::Close => v.iter().any(|c| c.building) && !v.iter().any(|c| !c.building && c.clear && c.cells < 30.0),
+            Duty::Attack(id) => {
+                let calm = !v.iter().any(|c| c.id != id && c.cells < 30.0);
+                v.retain(|c| c.id != id && c.cells < 75.0);
+                let first = self.unit(id).filter(|f| apart(me, f) < 1440.0 || (p.state == State::Raze && p.foe == Some(id))).and_then(|_| look(id, 1.0));
+                let siege = calm && first.as_ref().is_some_and(|c| c.building);
+                v.splice(0..0, first);
+                siege
+            }
+            Duty::There(_) | Duty::Sentry(_) => { v.retain(|c| c.cells < 75.0); false }
+            Duty::Wing(c) => {
+                let q = &self.ai.groups[p.group];
+                v.retain(|c| self.unit(c.id).is_some_and(|f| apart(self.player(), f) <= 1600.0));
+                if c == Command::CoverMe { for c in v.iter_mut().filter(|c| !c.building) { c.weight = q.bites.iter().find(|b| b.0 == c.id).map_or(0.0, |b| (2.3 - (self.time - b.1) / 15.0).max(0.0)); } }
+                let first = if c == Command::GroupFire { self.target.filter(|&id| self.unit(id).is_some_and(|f| f.team != me.team)).and_then(|id| look(id, 2.0)) } else { None };
+                if let Some(f) = &first { let id = f.id; v.retain(|c| c.id != id); }
+                let siege = first.as_ref().is_some_and(|c| c.building);
+                v.splice(0..0, first);
+                siege
+            }
+            _ => false,
+        };
+        (v, siege)
+    }
+
+    /// The state that scores best, and its target.
+    fn choose(&self, me: &Unit, p: &Pilot) -> (State, Option<u32>) {
+        let (list, siege) = self.contacts(me, p);
+        let mut best = (State::Wait, 0.007, None);
+        let mut put = |s: State, score: f32, foe: Option<u32>| if score > best.1 { best = (s, score, foe); };
+        let drift = |to: Vec2, wide: f32| 0.3 + (to.distance(flat(me.pos)) - wide) / 1333.3;
+        if let Some(l) = self.unit(self.ai.groups[p.group].lead).filter(|l| l.id != me.id) {
+            let leash = 4.0 * ((apart(me, l) - 240.0) / 400.0).clamp(0.0, 1.0);
+            match p.duty {
+                Duty::Go(_) => put(State::Follow, 1.0, None),
+                Duty::Wing(c) => put(State::Follow, if list.is_empty() || c == Command::CeaseFire { 3.0 } else { leash }, None),
+                Duty::Fight if !siege => put(State::Follow, leash, None),
+                _ => {}
+            }
+        } else if let Duty::Go(_) = p.duty { put(State::Move, 1.0, None); }
+        match p.duty {
+            Duty::Land(_) => put(State::Land, 1.0, None),
+            Duty::Close => if let Some((at, wide)) = self.objective(p.group) { put(State::Stay, drift(flat(at), wide), None); },
+            Duty::There(_) => put(State::There, 2.0, None),
+            Duty::Sentry(at) => put(State::There, drift(at, 0.0), None),
+            Duty::Attack(id) if list.first().is_none_or(|c| c.id != id) => put(State::Approach, 2.0, Some(id)),
+            _ => {}
+        }
+        let top = |v: &mut dyn Iterator<Item = (f32, f32, u32)>| v.max_by(|a, b| a.0.total_cmp(&b.0));
+        if siege {
+            if let Some(c) = top(&mut list.iter().filter(|c| c.building).map(|c| (c.weight - 0.02 * c.cells + if c.clear { 0.6 } else { 0.0 }, 0.0, c.id))) { put(State::Raze, 0.7, Some(c.2)); }
+            return (best.0, best.2);
+        }
+        if let Some(c) = top(&mut list.iter().filter(|c| !c.building).map(|c| (c.weight + 0.7 - 0.05 * c.cells, c.weight + 0.7, c.id))) { put(State::Charge, c.1, Some(c.2)); }
+        // Plates by what is left of them: front, back, left, right.
+        let left = me.armour.map(|a| if me.plate > 0.0 { a / me.plate } else { 1.0 });
+        let plasma = |u: &Unit| armed(u, PLASMA).is_some();
+        let tanks = || list.iter().filter_map(|c| self.unit(c.id).filter(|f| f.tank()).map(|f| (c, f)));
+        // Backs away from a tank that faces it, keeping its front to it.
+        let back = top(&mut tanks().filter_map(|(c, f)| {
+            let brute = !plasma(me) && plasma(f);
+            let (a, b) = (1.0 - 0.05 * c.cells, 1.0 - nose(f.yaw).angle_to(flat(me.pos - f.pos)).abs() / std::f32::consts::FRAC_PI_2);
+            ((brute || c.clear) && a >= 0.0 && b >= 0.0).then_some((c.weight + 0.6 + a.min(b) + if brute { 1.0 } else { 0.0 }, if brute { 1.0 } else { 0.0 }, c.id))
+        }));
+        if let Some((score, brute, id)) = back && (brute > 0.0 || left[1..].iter().any(|r| *r <= 0.3)) && (left[0] > 0.0 || left[1] <= 0.0) { put(State::BackOff, score, Some(id)); }
+        if let Some(c) = top(&mut tanks().filter(|(c, _)| c.cells <= 34.0).map(|(c, _)| (c.weight + 0.75 - 0.05 * c.cells, c.weight + 0.75, c.id))) {
+            // Fifteen seconds of running away is all a pilot gets.
+            let weak = left.iter().any(|r| *r > 0.0 && *r <= 0.3) && p.fled <= p.stood && p.fled <= 150;
+            put(State::Flee, if weak { c.1 } else { 0.014 }, Some(c.2));
+        }
+        (best.0, best.2)
+    }
+
+    /// One decision, every four ticks: what to do, and the controls for it.
+    fn decide(&mut self, i: usize, p: &mut Pilot, t: u64) -> (Intent, Option<u32>, usize) {
+        if t.is_multiple_of(32) || p.since == 0 { p.error = vec2(self.random(), self.random()) * 2.0 - 1.0; }
+        let id = self.units[i].id;
+        if p.since == 0 { p.group = self.group_of(id).unwrap_or(0); }
+        let now = self.tick / TICK + 1;
+        if t.is_multiple_of(16) && p.duty != Duty::Close { for f in self.close_to(&self.units[i]) { self.provoke(p.group, f); } }
+        let me = &self.units[i];
+        let duty = self.duty(me, p);
+        if duty != p.duty { (p.duty, p.fresh) = (duty, true); }
+        let mut start = false;
+        if t.is_multiple_of(16) || std::mem::take(&mut p.fresh) || p.since == 0 {
+            let (state, foe) = self.choose(me, p);
+            if state != p.state || foe != p.foe || p.since == 0 {
+                (start, p.wasted) = (true, 0);
+                if !matches!((state, p.state), (State::Charge | State::BackOff | State::Flee, State::Charge | State::BackOff | State::Flee)) { p.route.clear(); p.there = false; }
+            }
+            if state != p.state || p.since == 0 { p.since = now; }
+            (p.state, p.foe) = (state, foe);
+        }
+        if p.state == State::Flee { p.fled += 4; } else { p.stood += 4; }
+
+        let s = self.skill(me);
+        let foe = p.foe.and_then(|id| self.unit(id));
+        let (mut c, mut slot, mut lock, mut arrived) = (Intent::default(), me.slot, None, false);
+        // Travels go wrong only when the way runs out short of the goal.
+        let lost = |p: &Pilot| p.route.is_empty() && !p.there;
+        match (p.state, foe) {
+            (State::Follow, _) => if let Some(l) = self.unit(self.ai.groups[p.group].lead) {
+                let g = &self.ai.groups[p.group];
+                let k = 1 + g.members.iter().filter(|m| **m != g.lead).take_while(|m| **m != id).filter(|m| self.unit(**m).is_some()).count();
+                let (row, side) = ((k as f32 / 2.0).ceil() * SPACING, if k % 2 == 1 { 1.0 } else { -1.0 });
+                let off = (flat(right(l.yaw)) * side - nose(l.yaw)) * row;
+                let place = flat(l.pos) + off;
+                let gap = place.distance(flat(me.pos));
+                let (pace, near) = (l.vel.length() / 15.6, gap.min(l.pos.distance(me.pos)) / 320.0);
+                if pace < 1.0 && pace + near < 1.0 { c.drive = brake(me); p.route.clear(); }
+                else {
+                    if start || t.is_multiple_of(16) || lost(p) { let ahead = (gap / me.top_speed).clamp(1.5, 30.0); self.go(me, p, place + flat(l.vel) * ahead, 0.11); }
+                    c = self.steer(me, p, t);
+                }
+            },
+            (State::Move, _) => if let Duty::Go(to) = p.duty {
+                if p.to != to { p.route.clear(); }
+                if start || lost(p) { self.go(me, p, to, 96.0); }
+                c = self.steer(me, p, t);
+                if p.there { p.duty = Duty::Wait; p.fresh = true; arrived = true; }
+            },
+            (State::Stay | State::There | State::Approach | State::Land, _) => {
+                let (to, close, every) = match (p.state, p.duty) {
+                    (State::Stay, _) => {
+                        let k = self.ai.groups[p.group].members.iter().position(|m| *m == id).unwrap_or(0);
+                        (self.objective(p.group).map(|o| flat(o.0) + Vec2::X * (109.0 + 31.0 * k as f32)), 96.0, 64)
+                    }
+                    (_, Duty::There(at) | Duty::Sentry(at)) => (Some(at), 96.0, 64),
+                    (_, Duty::Land(b)) => (self.unit(b).map(|b| flat(b.pos)), 5.0, 64),
+                    _ => (foe.map(|f| flat(f.pos)), 96.0, 128),
+                };
+                if let Some(to) = to {
+                    let away = !p.there || to.distance(flat(me.pos)) > close;
+                    if start || lost(p) || (t.is_multiple_of(every) && away) { self.go(me, p, to, close); }
+                    c = self.steer(me, p, t);
+                    if p.route.is_empty() { c.drive = brake(me); }
+                }
+            }
+            (State::Raze, Some(b)) => (c, slot) = self.besiege(me, b, p, t, start),
+            (State::Charge | State::BackOff, Some(f)) => {
+                let (turn, gun, fire) = self.duel(me, f, p);
+                (c.aim_rate, c.fire) = (turn, fire);
+                if let Some(g) = gun { slot = g; }
+                c.drive.y = -1.0;
+                if p.state == State::Charge {
+                    // Holds 128 metres, judged by where both will be in two seconds.
+                    let to = flat(f.pos + f.vel * 2.0 - me.pos - me.vel * 2.0);
+                    let d = to.length().max(1.0);
+                    c.drive.y = (nose(me.yaw).dot(to) * (d - 128.0) / d / 48.0).clamp(-1.0, 1.0);
+                } else if t.is_multiple_of(16) && s >= 0 && !(c.fire && ready(me)) && let Some(m) = armed(me, MINE) { (slot, c.fire) = (m, true); }
+            }
+            (State::Flee, Some(f)) => {
+                c.aim_rate.x = point(me, me.centre() * 2.0 - f.centre()).x;
+                c.drive.y = 1.0;
+                if s >= -5 && f.pos.distance(me.pos) < 400.0 && let Some(m) = armed(me, MINE) { (slot, c.fire) = (m, true); }
+            }
+            _ => {}
+        }
+        let aiming = matches!(p.state, State::Charge | State::BackOff) || (p.state == State::Raze && p.route.is_empty());
+        let travels = matches!(p.state, State::Follow | State::Move | State::Stay | State::Approach) || matches!(p.duty, Duty::There(_)) && p.state == State::There;
+        if !aiming && p.state != State::Flee { c.aim_rate.y = (-me.pitch * 2.0).clamp(-0.5, 0.5); }
+        let fires = c.fire && ready(me);
+        // Mines for whoever is on its tail.
+        if travels && t.is_multiple_of(16) && !fires && let Some(m) = armed(me, MINE) && self.marks(p.group).iter().filter_map(|m| self.unit(m.0)).any(|f| {
+            let d = me.pos - f.pos;
+            let n = d.normalize_or_zero();
+            d.length() < 400.0 && f.vel.dot(n) >= 23.4 && me.vel.dot(n) >= 23.4
+        }) { (slot, c.fire) = (m, true); }
+        // A guided missile at anything that wanders into view, whatever it's doing.
+        else if t.is_multiple_of(16) && !fires && p.duty != Duty::Wing(Command::CeaseFire) && (p.state != State::Wait || self.ai.groups[p.group].fights)
+            && let Some(m) = armed(me, MISSILE) && me.ammo[m] > 6 && let Some(f) = self.units.iter().filter(|f| f.team != me.team && f.class == Class::Vehicle && !f.stealthy())
+                .filter(|f| { let d = f.centre() - me.centre(); d.length() < 640.0 && d.normalize_or_zero().dot(forward(me.yaw, me.aim())) > 0.866 && self.clear(me, f) }).min_by(|a, b| a.pos.distance(me.pos).total_cmp(&b.pos.distance(me.pos))) { (slot, c.fire, lock) = (m, true, Some(f.id)); }
+        // Dodges, but never while taking aim.
+        let sway = |n: u64| if (t / n).is_multiple_of(2) { 1.0 } else { -1.0 };
+        if aiming {}
+        else if s >= -3 && self.time < p.weave { c.drive.x = sway(64); }
+        else if s >= 3 && !me.stealthy() && self.inbound(id).is_some_and(|s| s < 3.0) {
+            c.drive.x = sway(64);
+            if t % 128 < 32 { c.lift = 1.0; } else { (c.drive.y, c.aim_rate.x) = (1.0, sway(32)); }
+        }
+        // Climbs out of the way of others.
+        let meets = |o: &Unit| {
+            let (d, v) = (o.pos - me.pos, o.vel - me.vel);
+            let when = (-d.dot(v) / v.length_squared().max(1e-3)).clamp(0.0, 80.0);
+            v.length() >= 15.6 && (d + v * when).length() < me.radius + o.radius
+        };
+        if self.units.iter().any(|o| o.id > id && o.class == Class::Vehicle && o.pos.distance(me.pos) < me.radius + o.radius + 0.5) { c.lift = 1.0; }
+        if me.wingman && me.vel.length() > 15.6 && self.out(0).any(|o| o.id != id && meets(o)) { (c.lift, c.aim_rate.x) = (1.0, 0.0); }
+        if self.hop(me) { c.lift = 1.0; }
+
+        p.active = p.state == State::Charge || matches!(p.duty, Duty::Sentry(_));
+        (p.drive, p.turn, p.lift, p.slot) = (c.drive, c.aim_rate, c.lift, slot);
+        if arrived { self.ai.groups[p.group].arrived = true; }
+        (c, lock, slot)
+    }
+
+    /// Aims at a vehicle: how to turn, which weapon to use and whether to fire.
+    fn duel(&self, me: &Unit, f: &Unit, p: &Pilot) -> (Vec2, Option<usize>, bool) {
+        let to = f.centre() - me.centre();
+        let d = to.length();
+        // The first that reaches: plasma, rockets, rail gun, missiles.
+        let gun = armed(me, PLASMA).filter(|&s| d < 0.8 * plasma_range(&me.guns[s])).or(armed(me, ROCKETS).filter(|_| d < 480.0)).or(armed(me, RAIL).filter(|_| d < 480.0)).or(armed(me, MISSILE).filter(|_| d < 1600.0));
+        let mut at = f.centre();
+        // Nobody leads a target, but for a missile that can't follow it.
+        if let Some(g) = gun.map(|s| &me.guns[s]) && g.kind == MISSILE && f.stealthy() && self.skill(me) >= 0 { at += f.vel * flight(g, d); }
+        let wide = self.spread(me, f);
+        if to.x.abs() < to.z.abs() { at.x += p.error.x * wide } else { at.z += p.error.x * wide }
+        at.y += p.error.y * wide;
+        let on = me.centre() + forward(me.yaw, me.aim()) * d;
+        (point(me, at), gun, gun.is_some() && on.distance(at) < f.radius + wide && self.time >= p.sorry && self.clear(me, f))
+    }
+    /// The most a pilot's aim can be off: a degree and three ticks of movement for
+    /// an average one, nothing for a perfect one.
+    fn spread(&self, me: &Unit, f: &Unit) -> f32 {
+        let x = (self.favour(me, f) - 1.0 + 0.1 * me.skill as f32).clamp(-1.0, 1.0);
+        (if x >= 0.0 { 1.0 - x } else { 1.0 - 1.5 * x }) * (0.0174533 * f.pos.distance(me.pos) + 0.3 * (f.vel - me.vel).length())
+    }
+
+    /// The weapon for a building, and how near it needs to be.
+    fn breach(&self, me: &Unit, b: &Unit) -> Option<(usize, f32)> {
+        let plasma = armed(me, PLASMA).map(|s| (s, 0.8 * plasma_range(&me.guns[s])));
+        plasma.filter(|p| b.centre().distance(me.centre()) < p.1).or(armed(me, DESIGNATOR).filter(|_| self.launcher(me.team)).map(|s| (s, 1440.0)))
+            .or(plasma.filter(|_| b.class != Class::Turret)).or(armed(me, MISSILE).map(|s| (s, 1440.0))).or(plasma)
+    }
+    /// Finds a spot to shoot at a building from, and does so.
+    fn besiege(&self, me: &Unit, b: &Unit, p: &mut Pilot, t: u64, start: bool) -> (Intent, usize) {
+        let mut c = Intent::default();
+        let Some((slot, reach)) = self.breach(me, b) else { return (c, me.slot) };
+        let (at, laser) = (b.centre(), me.guns[slot].kind == DESIGNATOR);
+        let good = at.distance(me.centre()) <= reach && self.open(at, me.centre());
+        // A missile that has been called for needs watching until it lands.
+        let called = laser && self.strikes.iter().any(|s| s.owner == me.id);
+        if !called && (start || (p.route.is_empty() && (p.wasted >= 3 || !p.there || t.is_multiple_of(32)))) {
+            if good && p.wasted < 3 { p.route.clear(); p.there = true; }
+            else { let to = self.stand(me, b, reach, laser).unwrap_or(flat(b.pos)); self.go(me, p, to, 96.0); p.wasted = 0; }
+        }
+        if !p.route.is_empty() { return (self.steer(me, p, t), slot); }
+        c.drive = brake(me);
+        c.aim_rate = point(me, at);
+        let on = me.centre() + forward(me.yaw, me.aim()) * at.distance(me.centre());
+        c.fire = good && !called && on.distance(at) < b.radius && self.time >= p.sorry;
+        (c, slot)
+    }
+    /// The best place to shoot at a building from: out of other bunkers' reach
+    /// first, then near.
+    fn stand(&self, me: &Unit, b: &Unit, reach: f32, laser: bool) -> Option<Vec2> {
+        let (c, at) = (flat(b.pos), b.centre());
+        let to = flat(me.pos) - c;
+        let far = to.length().max(1.0);
+        let bunker = b.class == Class::Turret;
+        let mut near = if bunker { 1008.0 } else { b.radius };
+        if laser { near = near.max(240.0); }
+        let most = if bunker && far < near { 1344.0 } else { far.max(b.radius + 48.0) }.min(reach);
+        if near >= most { near = 0.0; }
+        let mut best: Option<((bool, u32), f32, Vec2)> = None;
+        for k in 0..20 {
+            let angle = ((k + 1) / 2) as f32 * 18f32.to_radians() * if k % 2 == 1 { 1.0 } else { -1.0 };
+            if best.is_some_and(|b| b.0 == (false, 0) && angle.abs() * most > b.1) { break; }
+            let dir = Vec2::from_angle(angle).rotate(to / far);
+            // Walks outward, keeping the steepest line to the ground so far.
+            let (mut rise, mut r) = (f32::MIN, 17.5);
+            while r <= most {
+                let p = c + dir * r;
+                let ground = self.terrain.height(p.x, p.y) - at.y;
+                if r >= 80.0 && (ground + 1.1) / r >= rise {
+                    let cost = most - r + r * angle.abs();
+                    // Another place means somewhere else.
+                    let cost = if cost < 48.0 { 96.0 - cost } else { cost };
+                    let key = (r <= near, self.danger(me.team, self.cell_at(p)));
+                    if best.is_none_or(|b| key < b.0 || (key == b.0 && cost < b.1)) { best = Some((key, cost, p)); }
+                }
+                rise = rise.max(ground / r);
+                r += 31.25;
+            }
+        }
+        best.map(|b| b.2)
+    }
+}
+
+/// Buildings that lie together, sixteen at most.
+fn cluster(all: &[(u32, Vec2)], wide: f32) -> Vec<Vec<u32>> {
+    let mut v: Vec<(Vec2, Vec<u32>)> = vec![];
+    for (id, p) in all {
+        match v.iter_mut().find(|c| c.1.len() < 16 && c.0.distance(*p) < wide) { Some(c) => { c.1.push(*id); c.0 += (*p - c.0) / c.1.len() as f32; } None => v.push((*p, vec![*id])) }
+    }
+    v.into_iter().map(|c| c.1).collect()
+}
+/// How to turn and tilt to point at something: most of the way in one go.
+fn point(me: &Unit, at: Vec3) -> Vec2 {
+    let d = at - me.centre();
+    let (side, up) = (d.dot(right(me.yaw)).atan2(d.dot(forward(me.yaw, 0.0))), d.y.atan2(flat(d).length()) - me.aim());
+    vec2(side * 3.211 / 4.0, up * 2.865 / 4.0).clamp(Vec2::NEG_ONE, Vec2::ONE)
+}
+/// How to turn so as to pass a point no further off than `near`, at full thrust;
+/// none if it's too far off the nose for that.
+fn veer(d: Vec2, vel: Vec2, yaw: f32, top: f32, near: f32) -> Option<f32> {
+    let (f, r) = (nose(yaw), flat(right(yaw)));
+    let (ahead, side, pace, push) = (d.dot(f), d.dot(r), vel.dot(f), 0.5 * top);
+    if ahead <= 0.5 * side.abs() { return None; }
+    let when = ((pace * pace + 2.0 * push * ahead).sqrt() - pace) / push;
+    Some(0.5 * ((side - vel.dot(r) * when) / near).clamp(-1.0, 1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn world(extra: &str) -> World {
+        let s = format!("#Map\nTerrain=\"a.dat\"\nSky=\"a.sky\"\n#Player\nCoords=0,0\nTank=UTB+\nFederation=0\n{extra}");
+        World::new(Terrain::flat(1024), Scenario::parse(s.as_bytes()).unwrap(), 2, Standing::default())
+    }
+    /// A side with a commander, and what follows its settings.
+    fn side(n: u8, toc: &str, rest: &str) -> String { format!("#Federation {n}\n#TOC\n{toc}{rest}") }
+    fn run(w: &mut World, secs: f32) -> Vec<Event> { (0..(secs / DT) as usize).flat_map(|_| w.step(&Intent::default())).collect() }
+    fn msg(e: &[Event], m: &str, voice: &str) -> bool { e.iter().any(|e| matches!(e, Event::Message(t, v) if t == m && v == voice)) }
+    fn group(w: &World, name: &str) -> usize { w.ai.groups.iter().position(|g| g.name == name).unwrap() }
+    fn first(w: &World, name: &str) -> usize { w.units.iter().position(|u| u.name == name).unwrap() }
+
+    #[test]
+    fn plans_are_followed_step_by_step() {
+        let mut w = world(&side(0, "Trigger=Default\nPlan=Go\nImportance=10\nFixedGroup=T\n", "#Installation Ship\nCoords=0,120000\nType=USpaceship\n#VehicleGroup T\nCoords=30000,0\nTankType=UTB\nNumber=2\n#Plan Go\nDestroyGroup(Nobody)\nFlyAlong(P)\nWait(10)\nLand()\n#Path P\n30000,-90000\n30000,30000\n30000,60000\n#Trigger Done\nIsFinished(Go)\nIsIntact(T,2)\n#Action\nTrigger=Done\nAction=Win\n"));
+        w.step(&Intent::default());
+        let g = group(&w, "T");
+        // What isn't there is skipped, and the path is joined where it's nearest.
+        assert!(matches!(&w.ai.groups[g].errand, Errand::Fly(p) if p.len() == 3) && w.ai.groups[g].leg == 1 && w.executing("Go"));
+        let mut order = vec![];
+        for _ in 0..150 {
+            run(&mut w, 1.0);
+            let s = w.ai.groups[g].stance;
+            if order.last() != Some(&s) { order.push(s); }
+            if w.accomplished { break; }
+        }
+        assert_eq!(order, [Stance::Fly, Stance::Wait, Stance::Land, Stance::Wait]);
+        assert!(w.accomplished && w.away.len() == 2 && w.units.len() == 2);
+    }
+    #[test]
+    fn a_waiting_group_does_not_fight_back() {
+        let foe = |plan: &str| side(1, "Trigger=Default\nPlan=P\nImportance=10\nFixedGroup=F\n", &format!("#VehicleGroup F\nCoords=0,12000\nTankType=MTB\nNumber=1\n#Plan P\n{plan}\n"));
+        for (plan, fights) in [("Wait()", false), ("DestroyGroup(Player)", true)] {
+            let mut w = world(&foe(plan));
+            // Facing away, so that no missile is tempted either.
+            let k = first(&w, "F");
+            w.units[k].yaw = 0.0;
+            let mut shots = 0;
+            for _ in 0..1200 { let by = w.units[k].id; if w.tick % 60 == 0 { w.felt(k, 0, RAIL); } w.step(&Intent::default()); shots += w.shots.iter().filter(|s| s.owner == by).count(); }
+            assert_eq!(shots > 0, fights, "{plan}");
+        }
+    }
+    #[test]
+    fn whoever_is_hit_on_the_way_turns_to_fight_or_hides() {
+        let mut w = world(&side(1, "Trigger=Default\nPlan=P\nImportance=10\nFixedGroup=F\nTrigger=Default\nPlan=P\nImportance=10\nFixedGroup=J\n", "#VehicleGroup F\nCoords=0,40000\nTankType=MTB\nNumber=1\n#VehicleGroup J\nCoords=9000,40000\nTruckType=Jeep\nNumber=1\n#Plan P\nFlyTo(Far)\n#Location Far\n400000,40000\n"));
+        run(&mut w, 1.0);
+        let (f, j) = (group(&w, "F"), group(&w, "J"));
+        assert!(w.ai.groups[f].stance == Stance::Fly && w.ai.groups[j].stance == Stance::Fly);
+        for n in ["F", "J"] { let k = first(&w, n); w.felt(k, 0, RAIL); }
+        run(&mut w, 4.5);
+        assert!(w.ai.groups[f].stance == Stance::Fight && w.ai.groups[j].stance == Stance::Hide);
+        // Fifteen seconds later it's forgotten, unless they met again.
+        w.units[0].pos.x = -5000.0;
+        run(&mut w, 25.0);
+        assert!(w.ai.groups[f].stance == Stance::Fly && w.ai.groups[j].stance == Stance::Fly);
+    }
+    #[test]
+    fn a_search_goes_to_the_nearest_able_group() {
+        let mut w = world(&side(1, "Patrol=0\nRecon=5\nOffensiveAttackTanks=5\nDefensiveAttackTanks=5\n", "#VehicleGroup Near\nCoords=0,150000\nTankType=MTB\nNumber=2\n#VehicleGroup Far\nCoords=0,400000\nTankType=MTB\nNumber=2\n#VehicleGroup Truck\nCoords=0,120000\nTruckType=Jeep\nNumber=1\n"));
+        w.step(&Intent::default());
+        let mut t = w.task(Job::Search(0), 5.0);
+        t.need = 1.0 / (1.0 + w.strength(0).0);
+        let id = t.id;
+        w.ai.tasks[1].push(t);
+        let mut tasks = std::mem::take(&mut w.ai.tasks[1]);
+        w.assign(1, &mut tasks);
+        let on: Vec<&str> = w.ai.groups.iter().filter(|g| g.task == id).map(|g| g.name.as_str()).collect();
+        assert_eq!(on, ["Near"]);
+    }
+    #[test]
+    fn enough_groups_go_after_the_player_and_no_more() {
+        let foes: String = (0..5).map(|i| format!("#VehicleGroup F{i}\nCoords={},50000\nTankType=MTB\nNumber=2\n", i * 9000)).collect();
+        let mut w = world(&side(1, "Patrol=0\nRecon=0\n", &foes));
+        run(&mut w, 7.0);
+        let sent = w.ai.groups.iter().filter(|g| g.errand == Errand::Hunt(0)).count();
+        assert!((1..=3).contains(&sent), "{sent}");
+    }
+    #[test]
+    fn wingmen_keep_formation_on_the_move() {
+        let mut w = world("#Wingmen\nTank=UTB\nName=A\nTank=UTB\nName=B\n");
+        let go = Intent { drive: vec2(0.0, 0.5), ..Default::default() };
+        let (mut worst, mut mean) = (0.0f32, 0.0);
+        for k in 0..(50.0 / DT) as usize {
+            w.step(&go);
+            if k as f32 * DT < 20.0 { continue; }
+            for (i, side) in [(1, 1.0), (2, -1.0)] {
+                let p = w.player();
+                let gap = flat(w.units[i].pos - p.pos - (right(p.yaw) * side - forward(p.yaw, 0.0)) * SPACING).length();
+                worst = worst.max(gap);
+                mean += gap / 7200.0;
+            }
+        }
+        assert!(worst < 160.0 && mean < 80.0, "{worst} {mean}");
+        run(&mut w, 25.0);
+        for u in &w.units[1..] { assert!(u.vel.length() < 5.0 && u.pos.distance(w.player().pos) < 160.0, "{} {}", u.vel.length(), u.pos.distance(w.player().pos)); }
+    }
+    #[test]
+    fn zz_debug() {
+        let mut w = world("#Wingmen\nTank=UTB\nName=A\nTank=UTB\nName=B\n");
+        let go = Intent { drive: vec2(0.0, 0.5), ..Default::default() };
+        for k in 0..(60.0 / DT) as usize {
+            w.step(&if k < 6000 { go } else { Intent::default() });
+            if k % 96 == 0 { let p = w.player(); let v: Vec<String> = w.units[1..].iter().zip([1.0, -1.0]).map(|(u, side)| { let d = flat(u.pos - p.pos - (right(p.yaw) * side - forward(p.yaw, 0.0)) * SPACING); format!("({:.0},{:.0}) v{:.0} yaw{:.2} t{:.1},{:.1}", d.x, -d.y, u.vel.length(), u.yaw, w.ai.pilots[&u.id].drive.y, w.ai.pilots[&u.id].turn.x) }).collect(); println!("{:.1} v{:.0} {}", w.time, p.vel.length(), v.join("  ")); }
+        }
+    }
+    const FOE: &str = "#Federation 1\n#VehicleGroup F\nCoords=0,60000\nTankType=MTD\nNumber=1\n";
+    #[test]
+    fn wingmen_obey_each_order() {
+        let team = format!("#Wingmen\nTank=UTB\nName=A\n{FOE}");
+        let mut w = world(&team);
+        run(&mut w, 1.0);
+        let (id, foe) = (w.units[1].id, w.units[2].id);
+        let state = |w: &World| (w.ai.pilots[&id].state, w.ai.pilots[&id].foe);
+        // Nothing has come near or hit anyone, so they stay.
+        assert_eq!((state(&w), w.doing(id)), ((State::Follow, None), "Formation, Fire at will"));
+        w.target = Some(foe);
+        w.target_locked = true;
+        assert_eq!(w.order_wing(Command::GroupFire), Event::Message("Group Fire".into(), "IngameGroupFire.wav".into()));
+        run(&mut w, 2.0);
+        assert_eq!((state(&w), w.doing(id)), ((State::Charge, Some(foe)), "Formation, Group fire"));
+        w.order_wing(Command::CeaseFire);
+        w.felt(0, foe, RAIL);
+        run(&mut w, 2.0);
+        assert_eq!(state(&w).0, State::Follow);
+        w.order_wing(Command::CoverMe);
+        run(&mut w, 2.0);
+        assert_eq!(state(&w), (State::Charge, Some(foe)));
+
+        let mut w = world(&team);
+        w.orders.insert(id, Order::FlyTo(vec3(3000.0, 0.0, 0.0)));
+        let ev = run(&mut w, 70.0);
+        assert!(msg(&ev, "A: Destination reached", "IngameDestination.wav") && w.doing(id) == "Sentry");
+        assert_eq!(w.order_wing(Command::CoverMe), Event::Message("There are no wingmen in formation".into(), "IngameNoWingmen.wav".into()));
+        w.orders.insert(id, Order::Attack(foe));
+        run(&mut w, 2.0);
+        assert_eq!((state(&w), w.doing(id)), ((State::Approach, Some(foe)), "Attack tank"));
+        w.units.retain(|u| u.id != foe);
+        let ev = run(&mut w, 2.0);
+        assert!(msg(&ev, "A: Target destroyed", "IngameTargetDestroyedReturn.wav") && msg(&ev, "Returning to formation", ""));
+        assert!(w.orders.is_empty() && state(&w).0 == State::Follow);
+    }
+    #[test]
+    fn pilots_hold_their_distance() {
+        let mut w = world(&side(1, "Trigger=Default\nPlan=P\nImportance=10\nFixedGroup=F\n", "#VehicleGroup F\nCoords=0,60000\nTankType=MTB\nNumber=1\n#Plan P\nDestroyGroup(Player)\n"));
+        for p in &mut w.units[0].parts { (p.left, p.full) = (1e9, 1e9); }
+        let k = first(&w, "F");
+        run(&mut w, 40.0);
+        let mut gaps = vec![];
+        for _ in 0..40 { run(&mut w, 1.0); gaps.push(w.units[k].pos.distance(w.player().pos)); }
+        let mean = gaps.iter().sum::<f32>() / 40.0;
+        assert!((90.0..170.0).contains(&mean) && gaps.iter().all(|g| (40.0..300.0).contains(g)), "{mean} {gaps:?}");
+    }
+    #[test]
+    fn aim_gets_worse_with_less_skill() {
+        let mut w = world(FOE);
+        let mut off = |skill: i32, level: usize| { w.units[1].skill = skill; w.difficulty = level; w.spread(&w.units[1], &w.units[0]) };
+        // A degree at this distance for an average pilot, seen from the enemy side.
+        let one = 0.0174533 * (60000.0f32 / 64.0);
+        assert!((off(0, 3) - one).abs() < 0.5);
+        assert!(off(5, 3) < off(0, 3) && off(0, 3) < off(-5, 3) && off(0, 4) < off(0, 2) && off(0, 2) < off(0, 0));
+        assert!(off(10, 3) < 0.01 && (off(-20, 2) - 2.5 * one).abs() < 1.0);
+    }
+    #[test]
+    fn routes_go_round_known_bunkers() {
+        let mut w = world("#Federation 1\n#Installation G\nCoords=0,120000\nType=MTurret\nTarget=1\n#Federation 0\n#VehicleGroup T\nCoords=0,0\nTankType=UTB\nNumber=1\n");
+        let near = |w: &World| { let u = &w.units[first(w, "T")]; let g = flat(w.units[first(w, "G")].pos); w.search(u, vec2(0.0, -3800.0)).0.iter().map(|p| p.distance(g)).fold(f32::MAX, f32::min) };
+        assert!(near(&w) < 100.0);
+        w.mission.federations[1].disclose_targets = true;
+        w.chart(0);
+        assert!(near(&w) > 600.0, "{}", near(&w));
+        let k = first(&w, "T");
+        w.units[k].skill = -5;
+        assert!(near(&w) < 100.0);
+    }
+    #[test]
+    fn buildings_are_shot_at_from_out_of_their_reach() {
+        let mut w = world(&side(0, "Trigger=Default\nPlan=P\nImportance=10\nFixedGroup=T\n", "#VehicleGroup T\nCoords=0,0\nTankType=UTB\nNumber=1\n#Plan P\nDestroyInstallation(G)\n#Federation 1\n#Installation G\nCoords=0,130000\nType=MTurret\n"));
+        let k = first(&w, "T");
+        w.units[0].pos.x = 5000.0;
+        let (mut least, full) = (f32::MAX, w.units[k].armour);
+        for _ in 0..100 { run(&mut w, 1.0); if let Some(g) = w.units.iter().find(|u| u.name == "G") { least = least.min(flat(g.pos - w.units[first(&w, "T")].pos).length()); } }
+        assert!(least > 960.0 && w.units.iter().all(|u| u.name != "G"), "{least}");
+        assert_eq!(w.units[first(&w, "T")].armour, full);
+    }
+    #[test]
+    fn a_saved_battle_goes_on_the_same() {
+        let toc = "Trigger=Default\nPlan=P\nImportance=10\nFixedGroup=F0\n";
+        let text = side(0, "", "#Installation D\nCoords=-60000,-40000\nType=UDepot\n#VehicleGroup T\nCoords=-30000,0\nTankType=UTD\nNumber=3\n") + &side(1, toc, "#Installation G\nCoords=60000,140000\nType=MTurret\n#VehicleGroup F0\nCoords=0,90000\nTankType=MTS\nNumber=2\n#VehicleGroup F1\nCoords=-30000,90000\nTankType=MTB\nNumber=3\n#Plan P\nWait(8)\nDestroyGroup(Player)\n") + "#Wingmen\nTank=UTB\nName=A\n";
+        let mut a = world(&text);
+        run(&mut a, 21.3);
+        let mut b: World = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+        b.resume(Terrain::flat(1024), a.mission.clone());
+        run(&mut a, 40.0);
+        run(&mut b, 40.0);
+        assert!(!a.wrecks.is_empty() || a.units.iter().any(|u| u.hurt_by.is_some()));
+        // Saved again, both must read the same but for the order of sets.
+        let look = |w: &World| (w.units.clone().into_iter().map(|u| serde_json::to_string(&u).unwrap()).collect::<Vec<_>>(), serde_json::to_string(&w.ai).unwrap(), w.seed);
+        assert_eq!(look(&a), look(&b));
+    }
+}

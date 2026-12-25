@@ -199,6 +199,9 @@ impl Terrain {
     }
 
     pub fn height(&self, x: f32, z: f32) -> f32 { self.height_at(SOLID, x, z) }
+    /// The height from the map alone, without the roughness grown from it: quick
+    /// to look up over long distances.
+    pub fn rough(&self, x: f32, z: f32) -> f32 { self.height_at(0, x, z) }
     /// The height as drawn close up.
     pub fn surface(&self, x: f32, z: f32) -> f32 { self.height_at(LEVELS, x, z) }
     fn height_at(&self, level: u8, x: f32, z: f32) -> f32 {
