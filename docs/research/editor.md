@@ -67,6 +67,20 @@ Windows line ends. The sections, in order: `#Description`, `#Map`, `#Player`, `#
 `#Federation`, `#TOC` (always with the usual tendencies), its installations and its vehicle groups. Every tank becomes
 a group of its own, with a name made of its type and a number, such as `TTB1-101`, and a building likewise.
 
+A description is broken after spaces into quoted lines of up to about 70 characters, with `\"` and `\n`.
+A backslash typed into it is lost on loading again.
+
+Each tank of a group, and each wingman, ends at a blank line: a key may not appear twice without one
+between, and unknown keys stop the file from loading (`Coords=` in a wingman is one). A wingman may
+have a `Location=`, but the editor shows all of them in a formation of its own, and saves no place for
+one that was moved. It allows five. A side with nothing on it gets no section.
+
+Scenario Options are one set in the editor, taken from the last side in the file and written to all.
+Changing the pilot's side gives the pilot the new side's tank of the same class (`UTB` to `MTB`, `TTH`
+to `MTH1`); wingmen change side and keep their tanks. *Target* is offered only for objects hostile to
+the pilot; marks already there stay when the side changes. The *Too many wingmen* window is titled
+`Scrnario`.
+
 It writes only what it knows. **Loading a campaign mission and saving it loses** the briefing, debriefing, bonuses,
 actions, triggers, plans, paths, places, the score to beat, and the names and skill of wingmen.
 
@@ -74,6 +88,9 @@ actions, triggers, plans, paths, places, the score to beat, and the names and sk
 
 - **Nothing is lost.** Only lines that belong to what was edited are changed. Comments, triggers and everything
   else stay as they were, byte for byte.
+- **A moved wingman keeps its place**, as `Location=` naming a `#Location` of its own (`Wingman-1`),
+  which the original accepts.
+- **Options are kept for each side**, as the files allow.
 - **The game's own files stay as they are.** Scenarios are saved in a folder of the player's own, and one with the same
   name takes the place of the original's in the lists.
 - **A group of several tanks stays a group**, as orders and triggers may name it. Moving or marking one of its tanks

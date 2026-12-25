@@ -2,7 +2,7 @@
 //! THUNDER_BRIGADE_GAME (installed folder), THUNDER_BRIGADE_SETUP (ZOOM installer),
 //! THUNDER_BRIGADE_CD (image of the CD) and THUNDER_BRIGADE_PROGRAM (its TBrigade.exe).
 use thunder_brigade::{
-    assets::{audio, cach::Archive, film::Film, image, inno, model::Model, planet::Planet, scenario::Scenario, source::Source},
+    assets::{audio, cach::Archive, draft::{Draft, What}, film::Film, image, inno, model::Model, planet::Planet, scenario::Scenario, source::Source},
     input::Intent, shape::Stock, sim::{Class, DT, Event, Outcome, Standing, World, forward, right}, terrain::Terrain, training::{self, Training},
 };
 use glam::{Vec2, vec2};
@@ -25,6 +25,49 @@ fn everything_decodes() {
     for n in m.names.keys() { audio::effect(m.named(n).unwrap()).unwrap_or_else(|e| panic!("{n}: {e}")); }
     let m = a("wrapper.dat");
     for n in m.names.keys().filter(|n| !n.starts_with("HyperText") && !n.ends_with("Font") && *n != "LaserDot") { image::frames(m.named(n).unwrap()).unwrap_or_else(|e| panic!("{n}: {e}")); }
+}
+
+/// The editor's drafts keep every byte, and show what the game reads, before and
+/// after an edit of each kind.
+#[test]
+fn drafts_keep_and_agree() {
+    let Some(s) = game() else { return };
+    let agrees = |d: &Draft, f: &str| {
+        let (sc, t) = (Scenario::parse(&d.bytes()).unwrap(), d.things());
+        assert_eq!(t.len(), sc.units.len() + 1, "{f}");
+        assert_eq!((t[0].at, t[0].team, &t[0].kind), (sc.player.pos, sc.player.team, &sc.player.kind), "{f}");
+        for (t, u) in t[1..].iter().zip(&sc.units) {
+            let at = u.base.as_ref().map_or(u.pos, |b| sc.units.iter().find(|x| x.building && &x.name == b).map_or(Vec2::ZERO, |x| x.pos));
+            assert_eq!((t.what == What::Wingman, t.what == What::Building, &t.kind, t.team, t.at, t.dir, t.target), (u.wingman, u.building, &u.kind, u.team, at, u.dir, u.target), "{f}: {}", u.name);
+        }
+    };
+    let files: Vec<String> = s.list().map(|f| f.0.to_string()).filter(|f| f.ends_with(".sce") || f.ends_with(".sct")).collect();
+    assert!(files.len() >= 62);
+    for f in &files {
+        let data = s.read(f).unwrap();
+        let mut d = Draft::parse(&data).unwrap_or_else(|e| panic!("{f}: {e}"));
+        assert!(d.bytes() == data, "{f}");
+        agrees(&d, f);
+        let first = |d: &Draft, what| d.things().into_iter().find(|t| t.what == what);
+        for what in [What::Pilot, What::Wingman, What::Tank, What::Building] {
+            let Some(t) = first(&d, what) else { continue };
+            d.shift(t.key, t.at + vec2(512.0, -256.0));
+            d.turn(t.key, 123.0);
+            d.mark(t.key, !t.target);
+            agrees(&d, f);
+            if what != What::Pilot { assert!(d.remove(t.key), "{f}"); agrees(&d, f); }
+        }
+        d.add("TTurret", 2, Vec2::ZERO);
+        d.add("Jeep", 1, Vec2::ONE);
+        d.add_wingman("UTB", Vec2::ONE);
+        d.set_pilot(1, "MTB");
+        let mut r = d.rules(1);
+        r.regen_tanks = !r.regen_tanks;
+        r.description.push_str(" More.");
+        d.set_rules(1, &r);
+        assert_eq!(d.rules(1), r, "{f}");
+        agrees(&d, f);
+    }
 }
 
 /// All four films must play to the end. The CD's own use a codec we don't have,
