@@ -56,7 +56,8 @@ impl Program {
         Ok(Self { id, at: names.iter().map(|n| (*n, gl.get_uniform_location(id, n))).collect() })
     } }
 }
-struct GpuMesh { part: usize, vao: glow::VertexArray, count: i32, tex: glow::Texture, clear: bool }
+/// `ball` holds all of it: its middle and reach.
+struct GpuMesh { ball: Vec4, part: usize, vao: glow::VertexArray, count: i32, tex: glow::Texture, clear: bool }
 struct GpuModel { joints: Vec<Joint>, meshes: Vec<GpuMesh> }
 /// A model to draw: its name, where, and how its moving parts are set.
 pub type Item = (String, Mat4, Pose);
@@ -64,6 +65,16 @@ pub type Item = (String, Mat4, Pose);
 struct Ground { vao: glow::VertexArray, buffer: glow::Buffer, low: f32, high: f32, used: u32 }
 /// Level, then patches east and north of the origin.
 type Key = (u8, i32, i32);
+/// The four sides of what is in view, and its near end. A point is inside where
+/// the product with each is above zero.
+fn sides(vp: Mat4) -> [Vec4; 5] { let r = vp.transpose(); [r.w_axis + r.x_axis, r.w_axis - r.x_axis, r.w_axis + r.y_axis, r.w_axis - r.y_axis, r.w_axis + r.z_axis] }
+/// Whether any of a ball, moved by `m`, may be inside.
+fn touches(planes: &[Vec4; 5], m: Mat4, ball: Vec4) -> bool {
+    let mid = m.transform_point3(ball.truncate());
+    // A little more, for rounding.
+    let r = ball.w * [m.x_axis, m.y_axis, m.z_axis].map(|a| a.truncate().length()).into_iter().fold(0.0, f32::max) * 1.001 + 0.01;
+    planes.iter().all(|p| p.dot(mid.extend(1.0)) >= -r * p.truncate().length())
+}
 /// How far each level reaches, in metres.
 fn reach(level: u8) -> f32 { 2880.0 / (1 << level) as f32 }
 /// The finest level drawn, how much of each level's reach is used, and from how
@@ -301,7 +312,10 @@ impl Renderer {
                 gl.bind_buffer(glow::ARRAY_BUFFER, Some(gl.create_buffer()?));
                 gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&v), glow::STATIC_DRAW);
                 for (i, n, o) in [(0, 3, 0), (1, 3, 12), (2, 2, 24)] { gl.enable_vertex_attrib_array(i); gl.vertex_attrib_pointer_f32(i, n, glow::FLOAT, false, 32, o); }
-                meshes.push(GpuMesh { part, vao, count: mesh.tris.len() as i32, tex: tex[mesh.texture], clear: m.textures[mesh.texture].clear });
+                let (lo, hi) = mesh.tris.iter().fold((Vec3::MAX, Vec3::MIN), |b, v| (b.0.min(v.pos), b.1.max(v.pos)));
+                let mid = (lo + hi) / 2.0;
+                let ball = mid.extend(mesh.tris.iter().map(|v| v.pos.distance(mid)).fold(0.0, f32::max));
+                meshes.push(GpuMesh { ball, part, vao, count: mesh.tris.len() as i32, tex: tex[mesh.texture], clear: m.textures[mesh.texture].clear });
             }
         }
         self.models.insert(name.into(), GpuModel { joints: m.joints(), meshes });
@@ -344,6 +358,7 @@ impl Renderer {
     unsafe fn paint(&self, size: (u32, u32), cam: &Camera, s: &Scene, patches: &[(Key, Option<i32>)], items: &[Item], l: &Layers, small: Option<(glow::Framebuffer, i32, i32)>) { unsafe {
         let gl = &self.gl;
         let vp = cam.proj * cam.view;
+        let planes = sides(vp);
         let mat = |p: &Program, n: &'static str, m: Mat4| gl.uniform_matrix_4_f32_slice(p.at[n].as_ref(), false, &m.to_cols_array());
         let v3 = |p: &Program, n: &'static str, v: Vec3| gl.uniform_3_f32(p.at[n].as_ref(), v.x, v.y, v.z);
         let whole = self.target(size);
@@ -377,7 +392,6 @@ impl Renderer {
                 gl.uniform_2_f32_slice(p.at["power[0]"].as_ref(), &near.iter().flat_map(|l| [l.power, l.tall as u8 as f32]).collect::<Vec<_>>());
             }
             gl.bind_texture(glow::TEXTURE_2D, self.water);
-            let planes = { let r = vp.transpose(); [r.w_axis + r.x_axis, r.w_axis - r.x_axis, r.w_axis + r.y_axis, r.w_axis - r.y_axis, r.w_axis + r.z_axis] };
             for (key, quarter) in patches {
                 let g = &self.ground[key];
                 let step = CELL / (1 << key.0) as f32;
@@ -404,11 +418,17 @@ impl Renderer {
         gl.uniform_1_f32(p.at["studio"].as_ref(), s.studio as u8 as f32);
         let ahead = -cam.view.row(2).truncate();
         let beam = if s.beam { 1.0 - s.light } else { 0.0 };
-        let paint = |clear: bool| for (name, m, pose) in items {
-            let Some(model) = self.models.get(name).filter(|m| m.meshes.iter().any(|g| g.clear == clear)) else { continue };
+        // Only what is in view.
+        let seen: Vec<(Vec3, Vec<(&GpuMesh, Mat4)>)> = items.iter().filter_map(|(name, m, pose)| {
+            let model = self.models.get(name)?;
             let at = pose_parts(&model.joints, *pose);
-            gl.uniform_4_f32_slice(self.model.at["lamp[0]"].as_ref(), &cast(&s.lamps, m.w_axis.truncate(), cam.eye, ahead, beam));
-            for g in model.meshes.iter().filter(|g| g.clear == clear) { mat(&self.model, "m", *m * at[g.part]); gl.bind_texture(glow::TEXTURE_2D, Some(g.tex)); gl.bind_vertex_array(Some(g.vao)); gl.draw_arrays(glow::TRIANGLES, 0, g.count); }
+            let parts: Vec<_> = model.meshes.iter().map(|g| (g, *m * at[g.part])).filter(|(g, m)| touches(&planes, *m, g.ball)).collect();
+            (!parts.is_empty()).then(|| (m.w_axis.truncate(), parts))
+        }).collect();
+        let paint = |clear: bool| for (place, parts) in &seen {
+            if parts.iter().all(|p| p.0.clear != clear) { continue; }
+            gl.uniform_4_f32_slice(self.model.at["lamp[0]"].as_ref(), &cast(&s.lamps, *place, cam.eye, ahead, beam));
+            for (g, m) in parts.iter().filter(|p| p.0.clear == clear) { mat(&self.model, "m", *m); gl.bind_texture(glow::TEXTURE_2D, Some(g.tex)); gl.bind_vertex_array(Some(g.vao)); gl.draw_arrays(glow::TRIANGLES, 0, g.count); }
         };
         gl.uniform_1_f32(p.at["clear"].as_ref(), 0.0);
         paint(false);
@@ -529,6 +549,14 @@ mod tests {
         }
         assert!(count[0] * 3 < count[2] * 2 && count[1] < count[2], "{count:?}");
         println!("{:?}", count.map(|c| c / 40));
+    }
+    #[test]
+    fn only_what_is_wholly_out_of_view_is_left_out() {
+        // Looking north from the origin, 90 degrees up, down and to the sides.
+        let planes = sides(perspective(std::f32::consts::FRAC_PI_2, 1.0, 1.0, 1000.0));
+        let at = |x, y, z| touches(&planes, Mat4::from_translation(vec3(x, y, z)) * Mat4::from_scale(Vec3::splat(2.0)), vec4(0.0, 0.0, 0.0, 5.0));
+        assert!(at(0.0, 0.0, -50.0) && at(50.0, 0.0, -50.0) && at(63.0, 0.0, -50.0) && at(0.0, -63.0, -50.0) && at(0.0, 0.0, 8.0));
+        assert!(!at(66.0, 0.0, -50.0) && !at(-66.0, 0.0, -50.0) && !at(0.0, 66.0, -50.0) && !at(0.0, 0.0, 20.0));
     }
     #[test]
     fn lamps_on_models() {

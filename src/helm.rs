@@ -203,6 +203,7 @@ impl<'a> Helm<'a> {
         // After a win the record is what counts, not the battle.
         if let (Outcome::Won, Some(p), Some(i)) = (w.outcome, &mut pilot, self.campaign()) { p.won(i, &self.score(w), &prizes(w)); return self.shelf.save(name, pilot, None); }
         w.saves += 1;
+        w.settle();
         let battle = Battle { mission: self.sortie.mission.clone(), campaign: self.campaign(), difficulty: w.difficulty, time: w.time, scenario: self.print.clone(), sum: String::new() };
         self.shelf.save(name, pilot, Some((battle, w))).inspect_err(|_| w.saves -= 1)
     }

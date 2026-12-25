@@ -221,6 +221,12 @@ impl Terrain {
         let s = (1 << level) as f32 / CELL;
         let (x, y) = (x.clamp(self.x0, self.x0 + (self.w - 1) as f32 * CELL) * s, -z.clamp(self.z0, self.z0 + (self.h - 1) as f32 * CELL) * s);
         let (ix, iy) = (x.floor() as i32, y.floor() as i32);
+        if level == 0 {
+            // The map's own points, straight from the map.
+            let h = |dx: i32, dy: i32| { let (c, r) = ((ix + dx - self.origin.0).clamp(0, self.w as i32 - 1), (iy + dy - self.origin.1).clamp(0, self.h as i32 - 1)); self.height[r as usize * self.w + c as usize] as f32 };
+            let (fx, fy) = (x - x.floor(), y - y.floor());
+            return ((h(0, 0) * (1.0 - fx) + h(1, 0) * fx) * (1.0 - fy) + (h(0, 1) * (1.0 - fx) + h(1, 1) * fx) * fy) / 64.0;
+        }
         let p = self.patch(level, ix.div_euclid(SIDE), iy.div_euclid(SIDE));
         let (i, fx, fy) = (Patch::at(ix.rem_euclid(SIDE), iy.rem_euclid(SIDE)), x - x.floor(), y - y.floor());
         let h = |d: usize| p.h[i + d] as f32;

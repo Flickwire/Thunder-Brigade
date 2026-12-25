@@ -45,6 +45,20 @@ struct Group {
     hits: u32, last_hit: f32,
 }
 
+/// The neighbours of a search square.
+const STEPS: [(i32, i32); 8] = [(1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 1), (-1, -1), (1, -1)];
+
+/// A search for a way, as far as it has got. For each square: how hard it is to
+/// reach, by which of `STEPS`, and the height of the ground, if looked up.
+#[derive(Clone)]
+struct Quest {
+    begun: u64, from: Vec2, start: (i32, i32), end: (i32, i32), team: u8, wary: bool,
+    /// The danger when it began, once that can have changed.
+    danger: Option<Vec<u8>>,
+    cost: Vec<u32>, came: Vec<u8>, ground: Vec<f32>,
+    queue: BinaryHeap<Reverse<(u32, u32, (i32, i32))>>, tried: u64, done: bool,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Pilot {
@@ -61,6 +75,9 @@ struct Pilot {
     route: Vec<Vec2>, to: Vec2, close: f32, began: f32, ready: u64, there: bool,
     /// Which edition of the danger map the route is from.
     chart: u32,
+    /// The search for a way, while it lasts.
+    #[serde(skip)]
+    quest: Option<Box<Quest>>,
     /// Shots at a building that hit nothing, and the point on it that the spot
     /// to shoot from was last judged by.
     wasted: u32, aim: Vec3,
@@ -91,7 +108,11 @@ struct Task {
 /// Where a side knows enemy bunkers reach, by square of the search grid.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
-struct Danger { known: Vec<(u32, Vec3)>, at: BTreeMap<u32, u32>, edition: u32 }
+struct Danger { known: Vec<(u32, Vec3)>, at: BTreeMap<u32, u32>, edition: u32,
+    /// What each bunker added, to take away when it's gone.
+    #[serde(skip)]
+    shares: BTreeMap<u32, Vec<(u32, u32)>>,
+}
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -885,72 +906,118 @@ impl World {
         let known: Vec<(u32, Vec3)> = self.units.iter().chain(&self.wrecks).filter(|u| u.class == Class::Turret && u.team != team && self.knows(team, u)).map(|u| (u.id, u.centre())).collect();
         if known == self.ai.danger[team as usize].known { return; }
         let mut d = std::mem::take(&mut self.ai.danger[team as usize]);
-        // Starts over when one is gone.
-        if d.known.iter().any(|b| !known.contains(b)) { d.known.clear(); d.at.clear(); }
-        for b in known.iter().filter(|b| !d.known.contains(b)) { self.threat(b.1, &mut d.at); }
+        for b in d.known.iter().filter(|b| !known.contains(b)) {
+            // The ground stays as it is, so a loaded battle can work it out again.
+            for (c, bad) in d.shares.remove(&b.0).unwrap_or_else(|| self.threat(b.1)) {
+                if let Some(v) = d.at.get_mut(&c) { *v -= bad; if *v == 0 { d.at.remove(&c); } }
+            }
+        }
+        for b in known.iter().filter(|b| !d.known.contains(b)) {
+            let share = self.threat(b.1);
+            for &(c, bad) in &share { *d.at.entry(c).or_default() += bad; }
+            d.shares.insert(b.0, share);
+        }
         (d.known, d.edition) = (known, d.edition + 1);
         self.ai.danger[team as usize] = d;
     }
-    /// Adds what one bunker can see: less with distance, to under a third at its reach.
-    fn threat(&self, from: Vec3, map: &mut BTreeMap<u32, u32>) {
+    /// What one bunker can see: less with distance, to under a third at its reach.
+    fn threat(&self, from: Vec3) -> Vec<(u32, u32)> {
+        let mut out = vec![];
         let (n, c, r) = (self.grid(), self.cell_at(flat(from)), (960.0 / self.square()).ceil() as i32);
         for y in (c.1 - r).max(0)..=(c.1 + r).min(n.1 - 1) { for x in (c.0 - r).max(0)..=(c.0 + r).min(n.0 - 1) {
             let p = self.cell_pos((x, y));
             let d = p.distance(flat(from)) / 960.0;
             let bad = if (x, y) == c { 160 } else if d <= 1.0 && self.open(vec3(p.x, self.terrain.height(p.x, p.y) + 31.0, p.y), from) { (160.0 * (1.0 - 0.7 * d)) as u32 } else { 0 };
-            if bad > 0 { *map.entry((y * n.0 + x) as u32).or_default() += bad; }
+            if bad > 0 { out.push(((y * n.0 + x) as u32, bad)); }
         } }
+        out
     }
 
-    /// The easiest way over the hills and round known bunkers, and how many
-    /// squares it took to find.
-    fn search(&self, me: &Unit, to: Vec2) -> (Vec<Vec2>, u64) {
-        const SIDES: [(i32, i32); 8] = [(1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 1), (-1, -1), (1, -1)];
+    /// Sets out to find the easiest way over the hills and round known bunkers.
+    fn quest(&self, me: &Unit, to: Vec2) -> Quest {
         let (n, start, end) = (self.grid(), self.cell_at(flat(me.pos)), self.cell_at(to));
+        let all = (n.0 * n.1) as usize;
+        let mut q = Quest { begun: self.tick / TICK, from: flat(me.pos), start, end, team: me.team, wary: me.skill >= -3, danger: None, cost: vec![u32::MAX; all], came: vec![8; all], ground: vec![f32::NAN; all], queue: BinaryHeap::new(), tried: 0, done: false };
+        q.cost[(start.1 * n.0 + start.0) as usize] = 0;
+        // Any estimate will do for the first, which is alone.
+        q.queue.push(Reverse((0, 0, start)));
+        q
+    }
+    /// Goes on until this many squares have been tried in all, or it's done.
+    fn seek(&self, q: &mut Quest, limit: u64) {
+        let (n, end, square) = (self.grid(), q.end, self.square());
         let at = |c: (i32, i32)| (c.1 * n.0 + c.0) as usize;
-        let wary = me.skill >= -3;
-        let ground = |c: (i32, i32)| { let p = self.cell_pos(c); self.terrain.rough(p.x, p.y) };
+        let Quest { cost, came, queue, tried, done, danger, ground, .. } = q;
+        // Looking up the height of the ground is slow, and squares come up again.
+        let mut ground = |c: (i32, i32)| { let h = &mut ground[at(c)]; if h.is_nan() { let p = self.cell_pos(c); *h = self.terrain.rough(p.x, p.y); } *h };
         let left = |c: (i32, i32)| { let (x, y) = ((c.0 - end.0).unsigned_abs(), (c.1 - end.1).unsigned_abs()); 256 * x.max(y) + 106 * x.min(y) };
-        let (mut cost, mut from, mut queue, mut tried) = (vec![u32::MAX; (n.0 * n.1) as usize], vec![8u8; (n.0 * n.1) as usize], BinaryHeap::new(), 0);
-        cost[at(start)] = 0;
-        queue.push(Reverse((left(start), 0, start)));
-        while let Some(Reverse((_, so_far, c))) = queue.pop() {
+        while !*done && *tried < limit {
+            let Some(Reverse((_, so_far, c))) = queue.pop() else { *done = true; break };
             if so_far > cost[at(c)] { continue; }
-            tried += 1;
-            if c == end { break; }
+            *tried += 1;
+            if c == end { *done = true; break; }
             let h = ground(c);
-            for (k, s) in SIDES.iter().enumerate() {
+            for (k, s) in STEPS.iter().enumerate() {
                 let d = (c.0 + s.0, c.1 + s.1);
                 if d.0 < 0 || d.1 < 0 || d.0 >= n.0 || d.1 >= n.1 { continue; }
                 let slant = if k < 4 { 1.0 } else { std::f32::consts::SQRT_2 };
                 // Slopes beyond 15 degrees cost more, up to four times at 40.
-                let steep = ((((ground(d) - h) / (slant * self.square())).atan().to_degrees() - 15.0) / 25.0).clamp(0.0, 1.0);
+                let steep = ((((ground(d) - h) / (slant * square)).atan().to_degrees() - 15.0) / 25.0).clamp(0.0, 1.0);
+                let bad = if !q.wary { 0 } else if let Some(m) = danger { m[at(d)] as u32 } else { self.danger(q.team, d) };
                 // Eighths, to keep whole numbers.
-                let new = so_far + (8.0 * (32.0 * slant * (1.0 + 3.0 * steep) + if wary { self.danger(me.team, d) as f32 } else { 0.0 })) as u32;
-                if new < cost[at(d)] { cost[at(d)] = new; from[at(d)] = k as u8; queue.push(Reverse((new + left(d), new, d))); }
+                let new = so_far + (8.0 * (32.0 * slant * (1.0 + 3.0 * steep) + bad as f32)) as u32;
+                if new < cost[at(d)] { cost[at(d)] = new; came[at(d)] = k as u8; queue.push(Reverse((new + left(d), new, d))); }
             }
         }
-        let (mut way, mut c) = (vec![to], end);
-        while c != start && from[at(c)] < 8 {
-            let s = SIDES[from[at(c)] as usize];
+    }
+    /// The way that was found, ending at `to`.
+    fn way(&self, q: &Quest, to: Vec2) -> Vec<Vec2> {
+        let n = self.grid();
+        let (mut way, mut c) = (vec![to], q.end);
+        while c != q.start {
+            let Some(s) = STEPS.get(q.came[(c.1 * n.0 + c.0) as usize] as usize) else { break };
             c = (c.0 - s.0, c.1 - s.1);
-            if c != start { way.push(self.cell_pos(c)); }
+            if c != q.start { way.push(self.cell_pos(c)); }
         }
         way.reverse();
-        (way, tried)
+        way
+    }
+    /// Goes on with a pilot's search as far as it should be by now. Like the
+    /// original's, it takes 1000 squares at each decision, so none holds up the game.
+    fn ponder(&self, p: &mut Pilot, all: bool) {
+        let Some(mut q) = p.quest.take() else { return };
+        let limit = if all { u64::MAX } else { ((self.tick / TICK).saturating_sub(q.begun) / 4 + 1) * 1000 };
+        self.seek(&mut q, limit);
+        if !q.done {
+            // What is learnt meanwhile is for the next search.
+            if q.danger.is_none() { let n = self.grid(); q.danger = Some((0..n.0 * n.1).map(|i| self.danger(q.team, (i % n.0, i / n.0)) as u8).collect()); }
+            p.quest = Some(q);
+            return;
+        }
+        p.ready = q.begun + q.tried / 1000 * 4;
+        // It may have been called off.
+        if !p.route.is_empty() { p.route = self.way(&q, p.to); p.began = q.from.distance(p.route[0]); }
+    }
+    /// Finishes every search. Pilots still wait as long, so nothing else changes;
+    /// needed before saving, which leaves searches out.
+    pub fn settle(&mut self) {
+        let mut pilots = std::mem::take(&mut self.ai.pilots);
+        for p in pilots.values_mut() { self.ponder(p, true); }
+        self.ai.pilots = pilots;
     }
 
     fn go(&self, me: &Unit, p: &mut Pilot, to: Vec2, close: f32) {
         let here = flat(me.pos);
         // A goal that shifts a little, far away, can wait.
         if !p.route.is_empty() && here.distance(to) > 4.0 * p.to.distance(to) { return; }
-        (p.to, p.close, p.there, p.ready) = (to, close, false, 0);
+        (p.to, p.close, p.there, p.ready, p.quest) = (to, close, false, 0, None);
         let (a, b) = (self.cell_at(here), self.cell_at(to));
         if here.distance(to) <= 640.0 || (a.0 - b.0).abs().max((a.1 - b.1).abs()) <= 1 { p.route = vec![to]; }
         else {
-            let (way, tried) = self.search(me, to);
-            // Long searches take a pilot more than one go.
-            (p.route, p.ready, p.chart) = (way, self.tick / TICK + tried / 1000 * 4, self.ai.danger[me.team as usize].edition);
+            // Until the way is found, only the goal.
+            (p.route, p.chart, p.quest) = (vec![to], self.ai.danger[me.team as usize].edition, Some(Box::new(self.quest(me, to))));
+            self.ponder(p, false);
+            return;
         }
         p.began = here.distance(p.route[0]);
     }
@@ -961,8 +1028,10 @@ impl World {
     fn steer(&self, me: &Unit, p: &mut Pilot, t: u64) -> Intent {
         let here = flat(me.pos);
         let mut c = Intent::default();
-        if self.tick / TICK < p.ready { c.drive.y = BRAKE; return c; }
-        if t.is_multiple_of(32) && p.route.len() > 1 && p.chart != self.ai.danger[me.team as usize].edition { let (to, close) = (p.to, p.close); p.route.clear(); self.go(me, p, to, close); }
+        self.ponder(p, false);
+        let thinks = |p: &Pilot| p.quest.is_some() || self.tick / TICK < p.ready;
+        if thinks(p) { c.drive.y = BRAKE; return c; }
+        if t.is_multiple_of(32) && p.route.len() > 1 && p.chart != self.ai.danger[me.team as usize].edition { let (to, close) = (p.to, p.close); p.route.clear(); self.go(me, p, to, close); if thinks(p) { c.drive.y = BRAKE; return c; } }
         let next = |p: &mut Pilot, n: usize| { p.route.drain(..n); p.began = p.route.first().map_or(0.0, |w| w.distance(here)); };
         while let Some(w) = p.route.first() {
             if w.distance(here) > self.pass(p) { break; }
@@ -1576,7 +1645,7 @@ mod tests {
     #[test]
     fn routes_go_round_known_bunkers() {
         let mut w = world("#Federation 1\n#Installation G\nCoords=0,120000\nType=MTurret\nTarget=1\n#Federation 0\n#VehicleGroup T\nCoords=0,0\nTankType=UTB\nNumber=1\n");
-        let near = |w: &World| { let u = &w.units[first(w, "T")]; let g = flat(w.units[first(w, "G")].pos); w.search(u, vec2(0.0, -3800.0)).0.iter().map(|p| p.distance(g)).fold(f32::MAX, f32::min) };
+        let near = |w: &World| { let u = &w.units[first(w, "T")]; let g = flat(w.units[first(w, "G")].pos); { let to = vec2(0.0, -3800.0); let mut q = w.quest(u, to); w.seek(&mut q, u64::MAX); w.way(&q, to) }.iter().map(|p| p.distance(g)).fold(f32::MAX, f32::min) };
         assert!(near(&w) < 100.0);
         w.mission.federations[1].disclose_targets = true;
         w.chart(0);
@@ -1584,6 +1653,50 @@ mod tests {
         let k = first(&w, "T");
         w.units[k].skill = -5;
         assert!(near(&w) < 100.0);
+    }
+    #[test]
+    fn a_search_in_parts_finds_the_same_way() {
+        let mut w = world("#Federation 0\n#VehicleGroup T\nCoords=0,0\nTankType=UTB\nNumber=1\n");
+        // Danger all round the goal makes it look everywhere else first.
+        let (goal, n) = (vec2(6000.0, -6000.0), w.grid());
+        let g = w.cell_at(goal);
+        w.ai.danger[0].at = (0..n.0 * n.1).filter(|i| ((i % n.0 - g.0).pow(2) + (i / n.0 - g.1).pow(2)).isqrt() < 30).map(|i| (i as u32, 255)).collect();
+        let me = w.units[first(&w, "T")].clone();
+        let mut whole = w.quest(&me, goal);
+        w.seek(&mut whole, u64::MAX);
+        assert!(whole.tried > 2000, "{}", whole.tried);
+        let mut p = Pilot::default();
+        w.go(&me, &mut p, goal, 10.0);
+        for k in 0..=whole.tried / 1000 {
+            assert!(p.quest.is_some() == (k < whole.tried / 1000), "{k}");
+            w.tick += 4 * TICK;
+            // News comes too late for this search.
+            w.ai.danger[0].at.clear();
+            w.ponder(&mut p, false);
+        }
+        assert_eq!((p.route, p.ready), (w.way(&whole, goal), whole.begun + whole.tried / 1000 * 4));
+    }
+    #[test]
+    fn a_lost_bunker_takes_its_danger_along() {
+        let bunkers = "#Federation 1\n#Installation G\nCoords=0,60000\nType=MTurret\nTarget=1\n#Installation H\nCoords=20000,60000\nType=MTurret\nTarget=1\n";
+        let mut w = world(bunkers);
+        w.mission.federations[1].disclose_targets = true;
+        w.chart(0);
+        let (g, h) = (w.units[first(&w, "G")].centre(), w.units[first(&w, "H")].centre());
+        assert_eq!(w.ai.danger[0].known.len(), 2);
+        // Also after loading, when the shares aren't known.
+        for loaded in [false, true] {
+            let mut d = w.ai.danger[0].clone();
+            if loaded { d.shares.clear(); }
+            w.ai.danger[1] = std::mem::replace(&mut w.ai.danger[0], d);
+            let i = first(&w, "G");
+            let gone = w.units.remove(i);
+            w.chart(0);
+            assert_eq!(w.ai.danger[0].at, w.threat(h).into_iter().collect());
+            w.units.insert(i, gone);
+            w.ai.danger[0] = std::mem::take(&mut w.ai.danger[1]);
+        }
+        assert!(!w.threat(g).is_empty());
     }
     #[test]
     fn buildings_are_shot_at_from_out_of_their_reach() {
