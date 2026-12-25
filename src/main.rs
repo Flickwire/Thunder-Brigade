@@ -220,7 +220,8 @@ fn play(args: &[String]) -> Res<()> {
         return battle(&mut sh, &src, &sound, &mut options, Sortie { mission, kind: Kind::Single, difficulty, career: Career::default(), resume: None }, args).map(|_| ());
     }
     let wrapper = Archive::parse(read("wrapper.dat")?)?;
-    let mut career = Career::load()?;
+    // What goes wrong with saves is shown in the menu, and the game goes on.
+    let (mut career, mut trouble) = match Career::load() { Ok(c) => (c, None), Err(e) => { eprintln!("{e}"); (Career::default(), Some("File read error".to_string())) } };
     let mut at = Start::Main;
     sh.shot = value("--shot").cloned();
     if let Some(m) = value("--brief") { at = Start::Brief(m.clone(), value("--page").and_then(|n| n.parse().ok()).unwrap_or(0)); } else if flag("--campaign") { at = Start::List(true, None); }
@@ -232,7 +233,7 @@ fn play(args: &[String]) -> Res<()> {
         let sortie = match next.take() {
             Some(s) => s,
             None => {
-                match menu::run(&mut sh, &src, &wrapper, &sound, &mut career, &mut options, at)? {
+                match menu::run(&mut sh, &src, &wrapper, &sound, &mut career, &mut options, at, trouble.take())? {
                     Choice::Play { mission, kind, difficulty, resume } => Sortie { mission, kind, difficulty, career: career.clone(), resume },
                     Choice::Ended => { if films && !films::play(&mut sh, &src, &sound, &films::ENDING)? { return Ok(()); } at = Start::List(true, None); continue }
                     Choice::Quit => return Ok(()),
@@ -240,20 +241,27 @@ fn play(args: &[String]) -> Res<()> {
             }
         };
         let (mission, kind) = (sortie.mission.clone(), sortie.kind);
-        let end = battle(&mut sh, &src, &sound, &mut options, sortie, &[])?;
         let single = mission.starts_with("single") && !(mission.ends_with("instant action") && options.scenario != mission);
+        let end = match battle(&mut sh, &src, &sound, &mut options, sortie, &[]) {
+            Ok(end) => end,
+            // A damaged mission: back to where it was asked for.
+            Err(e) => { trouble = menu::unreadable(&e).map(|t| t.0); at = match kind { Kind::Campaign(_) => Start::List(true, None), _ if single => Start::List(false, None), _ => Start::Main }; continue }
+        };
         at = match (end, kind) {
-            (End::Quit(win), kind) => { if keep_win(&mut career, kind, win) { career.save()?; } return Ok(()) }
+            // Nothing is left to show a failure on; `save` has logged it.
+            (End::Quit(win), kind) => { if keep_win(&mut career, kind, win) { let _ = career.save(); } return Ok(()) }
             (End::Load(pilot, battle), kind) => {
-                if let Some(p) = pilot { career = p; career.save()?; }
+                if let Some(p) = pilot { career = p; trouble = career.save().err(); }
                 if let Some(r) = battle { next = Some(Sortie { mission: r.battle.mission.clone(), kind: r.battle.campaign.map_or(Kind::Single, Kind::Campaign), difficulty: r.battle.difficulty, career: career.clone(), resume: Some(r) }); }
                 Start::List(kind != Kind::Single, None)
             }
             (End::Won(score, awards), Kind::Campaign(i)) => {
                 career.won(i, &score, &awards);
-                career.save()?;
-                let s = Scenario::parse(&read(&format!("{mission}.sce"))?)?;
-                if s.debriefing.is_empty() { Start::List(true, None) } else { Start::Debrief { art: s.end_backdrop, pages: s.debriefing, awards, last: i + 1 == menu::campaign(&src).len() } }
+                trouble = career.save().err();
+                match read(&format!("{mission}.sce")).and_then(|d| Scenario::parse(&d)) {
+                    Ok(s) if !s.debriefing.is_empty() => Start::Debrief { art: s.end_backdrop, pages: s.debriefing, awards, last: i + 1 == menu::campaign(&src).len() },
+                    s => { if let Err(e) = s { trouble = menu::unreadable(&e).map(|t| t.0); } Start::List(true, None) }
+                }
             }
             (_, Kind::Campaign(_)) => Start::List(true, None),
             (End::Won(score, _), Kind::Single) if single => Start::List(false, Some((score.total, score.time))),
