@@ -186,7 +186,7 @@ impl Holo {
             for (i, (t, on)) in c.items.iter().enumerate() {
                 let (y, ink) = (TOP + i as f32 * 25.0, BRIGHT.with_w(BRIGHT.w * shade * if *on { 1.0 } else { FAINT }));
                 if i == c.pick { d.rect(r[0], y, r[1], 25.0, ink); }
-                let ink = if i == c.pick { GLASS.with_w(if behind { shade } else { 0.95 }) } else { ink };
+                let ink = if i == c.pick { GLASS.with_w(if behind { 0.8 } else { 0.95 }) } else { ink };
                 if level % 2 == 0 { d.aligned("BigFont", 331.0, y + 3.0, 1.0, t, ink); } else { d.text("BigFont", 360.0, y + 3.0, t, ink); }
             }
         }
@@ -287,7 +287,7 @@ impl Holo {
 /// Where a menu starts, and how wide it is.
 fn span(d: &Pen, c: &Column, level: usize) -> [f32; 2] {
     let w = c.items.iter().map(|i| d.a.width("BigFont", i.0)).fold(0.0, f32::max);
-    if level.is_multiple_of(2) { [321.0 - w, w + 19.0] } else { [350.0, w + 20.0] }
+    if level.is_multiple_of(2) { [321.0 - w, w + 19.0] } else { [350.0, w + 19.0] }
 }
 
 /// The arrows, thumb and exit beside a list: how far to move, and whether to go.

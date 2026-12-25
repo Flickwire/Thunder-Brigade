@@ -111,7 +111,8 @@ pub fn lay(book: &Book, page: &Page, a: &Atlas, fill: &Inserts) -> Laid {
             What::Text(bits) => {
                 let (r, tall) = flow(bits, if w > 0.0 { w } else { 1e6 }, book, a, fill, &mut group);
                 if w <= 0.0 { w = r.iter().map(|(r, _)| r.at.x + r.w).fold(0.0, f32::max); }
-                if e.at[3] == 0.0 { h = tall; }
+                // The height given is only the least there is.
+                h = h.max(tall);
                 for (mut r, link) in r {
                     r.at += vec2(x, y);
                     if let Some((to, group)) = link { r.spot = Some(l.spots.len()); l.spots.push(Spot { r: [r.at.x, r.at.y - 1.0, r.w, 16.0], link: to, group, element: i }); }
@@ -144,6 +145,8 @@ impl Laid {
             let [x, y, w, h] = self.rects[i];
             match &e.what {
                 What::Fill(c) => d.rect(at.x + x, at.y + y, w, h, colour(*c)),
+                // Covers what is beneath it; the map itself goes on top.
+                What::Map => d.rect(at.x + x, at.y + y, w, h, vec4(0.02, 0.04, 0.13, 1.0)),
                 What::Picture(n, link) => {
                     let on = link.is_some() && self.spots.iter().any(|s| s.element == i && Some(s.group) == lit);
                     let frame = if *link == Some(VOICE) { voice as usize * 2 + on as usize } else { on as usize * (1 + down as usize) };

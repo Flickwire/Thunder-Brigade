@@ -382,7 +382,7 @@ impl Reader {
         else if nav.y != 0 { let all = (n + turns.len()) as i32; self.hot = (all > 0).then(|| self.hot.map_or(if nav.y > 0 { 0 } else { all - 1 }, |h| (h as i32 + nav.y).rem_euclid(all)) as usize); }
         self.hot = self.hot.filter(|h| *h < n + turns.len());
         let plain = |n: &str| page.elements.iter().any(|e| matches!(&e.what, What::Picture(p, _) if p == n));
-        d_page(d, book, page, &l, self.hot, hands.held, options.read_aloud);
+        l.draw(d, book, page, Vec2::ZERO, self.hot, hands.held, options.read_aloud);
         for (i, t) in turns.iter().enumerate() { d.frame(t.0, (self.hot == Some(n + i)) as usize * (1 + hands.held as usize), vec2(t.1[0], t.1[1]), Vec4::ONE); }
         if page.elements.iter().any(|e| e.what == What::Medals) { medals(d, career, p); }
 
@@ -449,13 +449,6 @@ impl Reader {
 const LEAVE: i32 = -1;
 const START: i32 = -2;
 const NEXT_MISSION: i32 = -3;
-
-/// Draws a page without its backdrop, which is there already.
-fn d_page(d: &mut Pen, book: &Book, page: &thunder_brigade::assets::page::Page, l: &crate::pages::Laid, hot: Option<usize>, down: bool, voice: bool) {
-    // The map has its place in briefings, but nothing to show there yet.
-    for (i, e) in page.elements.iter().enumerate() { if e.what == What::Map { let r = l.rect(i).unwrap(); d.rect(r[0], r[1], r[2], r[3], vec4(0.03, 0.06, 0.2, 0.75)); } }
-    l.draw(d, book, page, Vec2::ZERO, hot, down, voice);
-}
 
 fn medals(d: &mut Pen, c: &Career, at: Vec2) {
     let grade = c.grade();
