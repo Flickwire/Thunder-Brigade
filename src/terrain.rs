@@ -93,13 +93,27 @@ impl Terrain {
         Self::new(n, n, (o, o), vec![0; n * n], vec![128; n * n], vec![0; n * n], vec![plain])
     }
 
-    /// Levels ground for a building, in cells from the south-west one.
-    pub fn level(&mut self, (x, y): (i32, i32), (w, h): (i32, i32), to: i16) {
-        for r in y..y + h { for c in x..x + w {
-            let (c, r) = (c - self.origin.0, r - self.origin.1);
-            if c >= 0 && r >= 0 && (c as usize) < self.w && (r as usize) < self.h { self.height[r as usize * self.w + c as usize] = to; }
-        } }
+    /// Levels the ground a building covers, and a little around it, to the average
+    /// height along that area's edge. Gives the new height in metres.
+    pub fn flatten(&mut self, x: f32, z: f32, reach: f32, covers: impl Fn(f32, f32) -> bool) -> Option<f32> {
+        let (mx, my, n) = ((x / CELL).round() as i32, (-z / CELL).round() as i32, (reach / CELL).ceil() as i32 + 1);
+        // One span for each row, without gaps and one wider at each end.
+        let row = |y: i32| { let mut v = (mx - n..=mx + n).filter(|&x| covers(x as f32 * CELL, -y as f32 * CELL)); let a = v.next()?; Some((a - 1, v.last().unwrap_or(a) + 1)) };
+        let spans: Vec<Option<(i32, i32)>> = (my - n..=my + n).map(row).collect();
+        let near = |i: i32| usize::try_from(i).ok().and_then(|i| spans.get(i).copied().flatten());
+        let rows: Vec<(i32, i32, i32)> = (-1..=spans.len() as i32).filter_map(|i| [near(i - 1), near(i), near(i + 1)].into_iter().flatten().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))).map(|s| (my - n + i, s.0, s.1))).collect();
+        let cell = |x: i32, y: i32| { let (c, r) = (x - self.origin.0, y - self.origin.1); (c >= 0 && r >= 0 && c < self.w as i32 && r < self.h as i32).then(|| r as usize * self.w + c as usize) };
+        let mut edge = vec![];
+        for (i, &(y, a, b)) in rows.iter().enumerate() {
+            if i == 0 || i + 1 == rows.len() { edge.extend((a..=b).filter_map(|x| cell(x, y))); } else { edge.extend([a, b].into_iter().filter_map(|x| cell(x, y))); }
+        }
+        if edge.is_empty() { return None; }
+        let mean = edge.iter().map(|&i| self.height[i] as f32).sum::<f32>() / edge.len() as f32;
+        let to = (mean / 64.0).round() as i16 * 64;
+        let all: Vec<usize> = rows.iter().flat_map(|&(y, a, b)| (a..=b).map(move |x| (x, y))).filter_map(|(x, y)| cell(x, y)).collect();
+        for i in all { self.height[i] = to; }
         self.made.borrow_mut().clear();
+        Some(to as f32 / 64.0)
     }
 
     /// The patch of a level that starts `x` and `y` whole patches from the origin.
