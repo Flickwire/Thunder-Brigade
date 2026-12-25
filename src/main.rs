@@ -5,14 +5,15 @@ mod render;
 
 use glam::{Mat4, Vec2, Vec3, Vec4, vec2, vec3, vec4};
 use thunder_brigade::{
-    assets::{cach::Archive, cd, inno, jpeg::Tables, model::{self, Model, Pose}, planet::{self, Planet}, scenario::{Page, Scenario}, source::Source, survey, ui::Atlas},
+    assets::{cach::Archive, cd, inno, jpeg::Tables, planet::{self, Planet}, scenario::{Page, Scenario}, source::Source, survey, ui::Atlas},
     input::{Intent, PadState, read_pad, steam_handle},
-    sim::{BlastKind, PLASMA, Class, Command, DT, Event, Outcome, MISSILE, RAIL, Score, Standing, WEAPONS, World, forward, right},
+    shape::{AXES, Stock, placed, sections},
+    sim::{BlastKind, PLASMA, Class, Command, DT, Event, Outcome, MISSILE, RAIL, ROCKETS, Score, Standing, WEAPONS, World, forward, right},
     terrain::{CELL, Terrain},
 };
 use menu::{Career, Choice, Kind, Start};
 use mixer::Audio;
-use render::{Batch, Camera, Layers, Renderer, Scene, look, perspective};
+use render::{Batch, Camera, Layers, Renderer, Scene, perspective};
 use sdl3::{event::{Event as Sdl, WindowEvent}, gamepad::Gamepad, keyboard::{Keycode, Scancode}, mouse::MouseButton, video::{GLContext, Window}};
 use std::{fs, path::PathBuf, time::Instant};
 
@@ -106,66 +107,6 @@ fn unpack(installer: &std::path::Path) -> Res<PathBuf> {
 }
 
 fn missions(s: &Source) -> Vec<String> { s.list().filter(|f| f.0.ends_with(".sce") && !f.0.starts_with("multi")).map(|f| f.0.trim_end_matches(".sce").to_string()).collect() }
-
-/// Archive models that make up a mission object, with where each goes: game
-/// units east and north of the middle, and a half turn for some. The offsets
-/// come from matching up the edges that sections share.
-fn parts(kind: &str, team: u8, wreck: bool) -> Vec<(String, f32, f32, bool)> {
-    // Towers, bunkers and launchers are always of their owner's design.
-    let own = ["U", "M", "T"][team as usize % 3];
-    let base = match kind.get(1..).unwrap_or("") { k @ ("Sensor" | "Turret" | "Launcher") => format!("{own}{k}"), _ => kind.into() };
-    let set: &[(&str, f32, f32, bool)] = match base.as_str() {
-        "MCommand" => &[("MCC", 0., 0., false)], "UCommand" => &[("UCC", 0., 0., false)], "TCommand" => &[("TCC", 0., 0., false)],
-        "USpaceship" => &[("USpaceship-1", -1500., 1124., false), ("USpaceship-2", -1500., -1124., false), ("USpaceship-3", 1500., 1124., false), ("USpaceship-4", 1500., -1124., false)],
-        "MSpaceship" => &[("MSpaceship-1", 0., 0., false), ("MSpaceship-2", 0., 0., false), ("MSpaceship-3", 0., -7540., false), ("MSpaceship-4", 0., 6500., false), ("MSpaceship-5", 0., 0., false)],
-        "TSpaceship" => &[("TSpaceship-1", 0., 0., false), ("TSpaceship-2", 0., 0., false), ("TSpaceship-3", 0., 3752., false), ("TSpaceship-4", 0., -3300., false)],
-        "UDepot" => &[("UDepot-1", -2848., 600., false), ("UDepot-2", 2848., 600., false), ("UDepot-3", 0., 0., false), ("UDepot-4", 0., -3448., false)],
-        "MDepot" => &[("MDepot", 0., 0., false), ("MDepot", -4096., 0., false), ("MDepot", 4096., 0., false)],
-        "TDepot" => &[("TDepot-1", 0., 0., false), ("TDepot-2", 0., 0., true), ("TDepot-3", -2700., 0., false), ("TDepot-4", 2700., 0., false)],
-        "MEmperorBase" => &[("HalonFort0", 0., 0., false), ("HalonFort1", -5500., 3000., false), ("HalonFort2", 5000., 4500., false), ("HalonFort3", 500., -7500., false)],
-        "TSpaceDef" => &[("AstDefenceCenter", 0., 0., false), ("AstDefence1", 0., 0., false), ("AstDefence2", 0., 0., false)],
-        "TProduction" => &[("Production1", 0., 0., false), ("Production2", 0., 0., false), ("Production3", 0., 0., false)],
-        "UIndustrial" => &[("Processing0", 0., 0., false), ("Processing1", 0., -4672., false), ("Processing2", 0., 0., false), ("Processing3", 0., 0., false)],
-        "UVillage" => &[("Village-1", 0., 0., false), ("Village-2", 0., 0., false), ("Village-3", 0., 0., false), ("Village-6", 0., 0., false)],
-        k => return vec![(format!("{k}{}", if wreck { "-Wreck" } else { "" }), 0.0, 0.0, false)],
-    };
-    set.iter().map(|&(n, x, y, r)| (format!("{n}{}", if wreck { "-Wreck" } else { "" }), x, y, r)).collect()
-}
-
-/// Boxes around a building or tank, in the simulation's axes. Each section is cut
-/// into layers, so that a tower isn't as wide as its dish all the way down.
-fn solid(models: &std::collections::HashMap<String, Model>, kind: &str, team: u8) -> Vec<(Vec3, Vec3)> {
-    let set: Vec<_> = parts(kind, team, false).into_iter().filter_map(|(n, x, y, half)| Some((models.get(&n)?, x, y, half))).collect();
-    let building = !matches!(kind.get(1..2), Some("T")) || kind.len() > 5;
-    let floor = if building { set.iter().map(|s| s.0.min.z).fold(0.0, f32::min) } else { 0.0 };
-    let mut out = vec![];
-    for (m, x, y, half) in set {
-        let turn = if half { -1.0 } else { 1.0 };
-        let layers = if building { 5 } else { 1 };
-        let (low, tall) = (m.min.z, (m.max.z - m.min.z).max(0.01) / layers as f32);
-        let mut boxes = vec![(Vec3::MAX, Vec3::MIN); layers];
-        for (at, part) in m.pose(Pose::Doors(0.0)).iter().zip(&m.parts) { for t in part.meshes.iter().flat_map(|m| m.tris.chunks_exact(3)) {
-            let v = [0, 1, 2].map(|i| at.transform_point3(t[i].pos));
-            for (i, b) in boxes.iter_mut().enumerate() {
-                let (z0, z1) = (low + i as f32 * tall, low + (i + 1) as f32 * tall);
-                for (p, q) in [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])] {
-                    let (p, q) = if p.z <= q.z { (p, q) } else { (q, p) };
-                    if q.z < z0 || p.z > z1 { continue; }
-                    let on = |z: f32| if q.z - p.z < 1e-4 { p } else { p.lerp(q, ((z - p.z) / (q.z - p.z)).clamp(0.0, 1.0)) };
-                    for e in [on(z0), on(z1)].into_iter().chain((q.z - p.z < 1e-4).then_some(q)) { *b = (b.0.min(e), b.1.max(e)); }
-                }
-            }
-        } }
-        for (lo, hi) in boxes.into_iter().filter(|b| b.0.x <= b.1.x) {
-            let c = [lo, hi].map(|p| vec3(p.x * turn + x * model::SCALE, p.z - floor, -(p.y * turn + y * model::SCALE)));
-            out.push((c[0].min(c[1]), c[0].max(c[1])));
-        }
-    }
-    out
-}
-
-/// Models are z-up with the nose along +y.
-const MODEL_AXES: Mat4 = Mat4::from_cols(vec4(1., 0., 0., 0.), vec4(0., 0., -1., 0.), vec4(0., 1., 0., 0.), vec4(0., 0., 0., 1.));
 
 /// The window, sound output and controller, which outlast any one screen.
 pub struct Shell {
@@ -264,13 +205,10 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
     let models = Archive::parse(read("3dmodels.dat")?)?;
     let sky = Tables::default().decode(&read(&format!("planets/{}", sce.sky))?)?.ok_or("empty sky image")?;
     // Models are needed first: units take their solid shapes from them.
-    let mut loaded = std::collections::HashMap::new();
-    for u in std::iter::once(&sce.player).chain(&sce.units) { for wreck in [false, true] { for (name, ..) in parts(&u.kind, u.team, wreck) {
-        if loaded.contains_key(&name) || !models.names.contains_key(&name) { continue; }
-        let m = Model::parse(&models, &name).map_err(|e| format!("{name}: {e}"))?;
-        loaded.insert(name, m);
-    } } }
-    let start = || { let mut w = World::new(Terrain::from_planet(&planet), sce.clone(), difficulty, standing.clone()); w.shape(|kind, team| solid(&loaded, kind, team)); w };
+    let mut stock = Stock::default();
+    for u in std::iter::once(&sce.player).chain(&sce.units) { stock.add(&models, &u.kind, u.team)?; }
+    for n in SHOTS { stock.load(&models, n)?; }
+    let start = || { let mut w = World::new(Terrain::from_planet(&planet), sce.clone(), difficulty, standing.clone()); w.shape(|kind, team| stock.shape(kind, team)); w };
     let mut world = start();
     if let Some(p) = value("--pitch").and_then(|p| p.parse::<f32>().ok()) { world.units[0].pitch = p.to_radians(); }
     sound.music(track(src, sce.tracks.first().copied().unwrap_or(2)));
@@ -285,12 +223,12 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
     if let Ok(d) = src.read(&format!("planets/{wat}")) { let (w, h, px) = planet::water(&d)?; r.set_water(w, h, &px)?; }
     r.set_sky(&sky)?;
     r.set_atlas(atlas.size, &atlas.rgba)?;
-    let mut floors = std::collections::HashMap::new();
-    for (name, m) in &loaded { floors.insert(name.clone(), m.min.z); r.add_model(name, m)?; }
+    for (name, m) in &stock.0 { r.add_model(name, m)?; }
     let fog = Vec3::from_array(sce.fog.map(|c| c as f32 / 255.0));
     let mut scene = Scene { fog, fade: ((sce.fade * CELL).min(2200.0), 2240.0), light: sce.lighting.clamp(0.0, 1.0), time: 0.0 };
 
     let (mut was, mut paused, mut chase) = (sh.pad.as_ref().map(read_pad).unwrap_or_default(), false, flag("--chase"));
+    let mut eye = Eye { out: chase as u8 as f32, ..Default::default() };
     let mut briefing = (tidy(&sce.description), 10.0f32);
     let mut alerts: Vec<(String, f32)> = vec![];
     let (mut primary, mut secondary) = ((String::new(), 0.0f32), (String::new(), 0.0f32));
@@ -321,9 +259,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
                     Keycode::E => keys.weapon_step = 1,
                     Keycode::_1 | Keycode::_2 | Keycode::_3 | Keycode::_4 | Keycode::_5 | Keycode::_6 => {
                         // The original's numbers, one for each kind of weapon.
-                        let want = [Keycode::_1, Keycode::_2, Keycode::_3, Keycode::_4, Keycode::_5, Keycode::_6].iter().position(|&n| n == k);
-                        let p = world.player();
-                        if let Some(i) = p.guns.iter().position(|g| Some(g.kind) == want) { keys.weapon_step = i as i32 - p.slot as i32; }
+                        keys.pick = [Keycode::_1, Keycode::_2, Keycode::_3, Keycode::_4, Keycode::_5, Keycode::_6].iter().position(|&n| n == k);
                     }
                     _ => {}
                 } }
@@ -367,7 +303,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
         }
         if leave { return Ok(if world.outcome == Outcome::Won { End::Won(world.score(), world.awards().iter().map(|b| (b.rank.clone(), b.medal.clone(), b.text.clone())).collect()) } else { End::Left }); }
         if flag("--auto") { intent = autopilot(&world); }
-        (keys.aim_delta, keys.next_target, keys.weapon_step) = (Vec2::ZERO, false, 0);
+        (keys.aim_delta, keys.next_target, keys.weapon_step, keys.pick) = (Vec2::ZERO, false, 0, None);
         if toggle { paused = !paused; sound.pause(paused); sh.sdl.mouse().set_relative_mouse_mode(&sh.window, !paused); }
         if restart { world = start(); paused = false; sound.pause(false); sound.say(None); (briefing.1, primary.1, secondary.1) = (0.0, 0.0, 0.0); alerts.clear(); sh.sdl.mouse().set_relative_mouse_mode(&sh.window, true); }
 
@@ -389,7 +325,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
                     Event::Sound(n, at) => { sound.play_at(n, *at, ear, yaw); continue }
                     Event::Notice(t) => { secondary = (t.clone(), 4.0); continue }
                     Event::Accomplished => (0.3, 0.3, 250),
-                    Event::Hurt(d) => { shake = (shake + d / 40.0).min(1.0); ((0.3 + d / 60.0).min(1.0), 0.4, 180) }
+                    Event::Hurt(d) => { shake = (shake + d / 10.0).min(3.0); ((0.3 + d / 60.0).min(1.0), 0.4, 180) }
                     Event::Alert(t) => { alerts.push((t.clone(), 5.0)); if alerts.len() > 3 { alerts.remove(0); } continue }
                     Event::Killed(_) => (0.4, 0.0, 200),
                     Event::Message(m, voice) => { if !m.is_empty() { primary = (tidy(m), 7.0); } if !voice.is_empty() { sound.say(read(&format!("voiceover/{voice}")).ok()); } continue }
@@ -401,36 +337,39 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
             intent = intent.held_only();
         }
         let p = world.player();
-        sound.engine((world.outcome == Outcome::Playing).then(|| (p.vel.length() / p.top_speed.max(1.0)).min(1.2)));
-        shake = (shake - dt * 2.5).max(0.0);
+        sound.engine((world.outcome == Outcome::Playing).then(|| (p.vel.length() / p.top_speed().max(1.0)).min(1.2)));
+        shake = (shake - dt * 5.0).max(0.0);
         for t in [&mut briefing.1, &mut primary.1, &mut secondary.1] { *t -= dt; }
         alerts.retain_mut(|a| { a.1 -= dt; a.1 > 0.0 });
 
         let size = sh.window.size_in_pixels();
-        let cam = camera(&world, size, chase, shake, intent.precise);
+        eye.step(&world, chase, if paused { 0.0 } else { dt });
+        let cam = eye.camera(&world, size, shake, intent.precise);
         let mut items = vec![];
-        for (list, wreck) in [(&world.units, false), (&world.wrecks, true), (&world.ruins, true)] {
-            for (i, u) in list.iter().enumerate() {
-                if (wreck && u.class == Class::Vehicle) || (!wreck && i == 0 && !chase) { continue; }
-                let bank = if u.class == Class::Vehicle { -u.vel.dot(right(u.yaw)) * 0.004 } else { 0.0 };
-                // Transports come down out of the sky.
-                let m = Mat4::from_translation(u.pos + Vec3::Y * u.arriving * u.arriving * 4.0) * Mat4::from_rotation_y(u.yaw) * Mat4::from_rotation_x(if u.class == Class::Vehicle { u.aim() } else { 0.0 }) * Mat4::from_rotation_z(bank.clamp(-0.4, 0.4));
-                let set = parts(&u.kind, u.team, wreck);
-                // Buildings stand with their lowest point on the ground.
-                let sink = if u.class == Class::Vehicle { 0.0 } else { set.iter().filter_map(|p| floors.get(&p.0)).copied().fold(0.0, f32::min) };
-                let pose = if u.class == Class::Turret { Pose::Aim { yaw: 0.0, pitch: 0.0 } } else { Pose::Doors(0.0) };
-                items.extend(set.into_iter().map(|(n, x, y, r)| (n, m * Mat4::from_translation(Vec3::Y * -sink) * MODEL_AXES * Mat4::from_translation(vec3(x, y, 0.0) * model::SCALE) * Mat4::from_rotation_z(if r { std::f32::consts::PI } else { 0.0 }), pose)));
+        let far = cam.eye.distance(world.player().pos) > world.player().radius;
+        for u in world.units.iter().skip(!far as usize).chain(world.wrecks.iter().chain(&world.ruins).filter(|u| u.class != Class::Vehicle)) {
+            if u.class == Class::Vehicle { items.push((u.kind.clone(), u.stance() * AXES, [0.0; 3])); continue; }
+            let at = Mat4::from_translation(u.pos) * Mat4::from_rotation_y(u.yaw);
+            let set = sections(&u.kind, u.team);
+            for (i, s) in set.iter().enumerate() {
+                // A ruin takes a building's place while the explosion hides it.
+                let ruin = u.sections.get(i).is_some_and(|p| p.down && world.time - p.since > 0.75);
+                let name = if ruin { s.wreck } else { s.model };
+                let up = match stock.0.get(name) { Some(m) if ruin && set.len() == 1 => -m.min.z, _ => stock.rise(&u.kind, u.team) };
+                let pose = if s.doors > 0 { let mut p = [0.0; 3]; for d in world.doors.iter().filter(|d| d.base == u.id && d.section == i) { p[d.number as usize % 3] = d.open; } p } else { [(u.barrel.x / std::f32::consts::TAU).rem_euclid(1.0), if u.class == Class::Turret { (u.barrel.y.to_degrees() + 50.0) / 100.0 } else { u.barrel.y.to_degrees() / 90.0 }, 0.0] };
+                items.push((name.to_string(), at * Mat4::from_translation(Vec3::Y * up) * placed(s), pose));
             }
         }
+        items.extend(flying(&world));
         let on = |m: &'_ (String, f32)| m.1 > 0.0 && !m.0.is_empty();
         let screen = hud::draw(&atlas, &hud::View {
             world: &world, cam: &cam, size, paused, pad: prompt_pad, alerts: &alerts, tint: sce.hud, alert_tint: sce.alert,
-            hint: (world.accomplished && world.outcome == Outcome::Playing).then_some(if prompt_pad { "Mission objectives met. Press View to finish" } else { "Mission objectives met. Press F to finish" }),
+            hint: (world.may_finish() && world.outcome == Outcome::Playing).then_some(if prompt_pad { "Press 'View' to finish" } else { "Press 'F' to finish" }),
             briefing: on(&briefing).then_some(&briefing.0), primary: on(&primary).then_some(&primary.0), secondary: on(&secondary).then_some(&secondary.0),
         });
         scene.time = world.time;
         let (glass, screen) = screen;
-        r.draw(size, &cam, &scene, Some(&world.terrain), &items, &Layers { shadows: &shadows(&world, &atlas, chase), fx: &effects(&world, &cam, &atlas), glass: &glass, hud: &screen })?;
+        r.draw(size, &cam, &scene, Some(&world.terrain), &items, &Layers { shadows: &shadows(&world, &atlas, far), fx: &effects(&world, &cam, &atlas), glass: &glass, hud: &screen })?;
         frame += 1;
         if let Some(c) = &mut clip {
             use std::io::Write;
@@ -463,34 +402,60 @@ fn autopilot(w: &World) -> Intent {
     let far = to.length();
     let slot = p.guns.iter().position(|g| g.kind == if far > 380.0 { MISSILE } else { RAIL }).unwrap_or(p.slot);
     let side = if foe.is_some() && far < 420.0 { if (w.time * 0.45).sin() > 0.0 { 0.8 } else { -0.8 } } else { 0.0 };
-    Intent { weapon_step: if foe.is_some() && p.cooldown <= 0.0 { slot as i32 - p.slot as i32 } else { 0 }, drive: vec2(side, if far > 260.0 { 1.0 } else if far < 140.0 { -0.5 } else { 0.25 }).clamp_length_max(1.0), aim_rate: vec2((err * 3.0).clamp(-1.0, 1.0), (pitch * 3.0).clamp(-1.0, 1.0)), fire: foe.is_some() && err.abs() < 0.05 && to.length() < 900.0, ..Default::default() }
+    Intent { weapon_step: if foe.is_some() { slot as i32 - p.slot as i32 } else { 0 }, drive: vec2(side, if far > 260.0 { 1.0 } else if far < 140.0 { -0.5 } else { 0.25 }).clamp_length_max(1.0), aim_rate: vec2((err * 3.0).clamp(-1.0, 1.0), (pitch * 3.0).clamp(-1.0, 1.0)), fire: foe.is_some() && err.abs() < 0.05 && to.length() < 900.0, ..Default::default() }
 }
 
-fn camera(w: &World, size: (u32, u32), chase: bool, shake: f32, precise: bool) -> Camera {
-    let p = w.player();
-    let mut dir = forward(p.yaw, p.aim());
-    // The original's eye sits in the nose, half a map cell ahead of the middle.
-    let mut eye = p.pos + dir * 8.0 + vec3(0.0, 0.6, 0.0);
-    if chase {
-        eye = p.pos - forward(p.yaw, p.pitch * 0.5) * 46.0 + vec3(0.0, 17.0, 0.0);
-        eye.y = eye.y.max(w.terrain.height(eye.x, eye.z) + 4.0);
-        // Lift over buildings and wrecks instead of looking out from inside.
-        for u in w.units[1..].iter().chain(&w.wrecks).filter(|u| u.class != Class::Vehicle) {
-            if vec2(eye.x - u.pos.x, eye.z - u.pos.z).length() < u.radius + 6.0 { eye.y = eye.y.max(u.pos.y + u.radius * 2.0 + 12.0); }
-        }
-        dir = (p.pos + vec3(0.0, 8.0, 0.0) + dir * 120.0 - eye).normalize();
+/// The models of rockets, missiles and mines, by nation.
+const SHOTS: [&str; 13] = ["TR1", "MR1", "UR1", "TH1", "TH2", "MH1", "MH2", "UH1", "UH2", "TM1", "MM1", "UM1", "UM2"];
+
+/// Everything in flight that is drawn as a model.
+fn flying(w: &World) -> Vec<render::Item> {
+    let nation = |id: u32| match w.units.iter().chain(&w.wrecks).find(|u| u.id == id).and_then(|u| u.kind.bytes().next()) { Some(b'T') => "T", Some(b'M') => "M", _ => "U" };
+    let along = |at: Vec3, d: Vec3| { let d = d.normalize_or(Vec3::NEG_Z); Mat4::from_translation(at) * Mat4::from_rotation_y((-d.x).atan2(-d.z)) * Mat4::from_rotation_x(d.y.clamp(-1.0, 1.0).asin()) * AXES };
+    let mut out = vec![];
+    for s in &w.shots {
+        let heavy = match (nation(s.owner), s.weapon) { (n, ROCKETS) => format!("{n}R1"), (n, MISSILE) => format!("{n}H{}", if s.gun.damage > 40.0 { 2 } else { 1 }), _ => continue };
+        out.push((heavy, along(s.pos, s.vel), [0.0; 3]));
     }
-    let t = w.time * 60.0;
-    dir += vec3(t.sin(), (t * 1.3).cos(), (t * 0.9).sin()) * shake * 0.02;
-    // 80 degrees across on the original's 4:3 screen; wider screens see more.
-    let fov: f32 = if precise { 34.0 } else { 64.4 };
-    Camera { eye, view: look(eye, dir.normalize()), proj: perspective(fov.to_radians(), size.0 as f32 / size.1.max(1) as f32, 1.0, 16000.0) }
+    for m in &w.mines { let n = nation(m.owner); out.push((format!("{n}M{}", if n == "U" && m.damage > 30.0 { 2 } else { 1 }), Mat4::from_translation(m.pos) * AXES, [0.0; 3])); }
+    out
+}
+
+/// Where the player looks from: the nose of the tank, or behind it. Changing
+/// between the two takes a second.
+#[derive(Default)]
+struct Eye { out: f32, lift: f32 }
+impl Eye {
+    fn step(&mut self, w: &World, chase: bool, dt: f32) {
+        self.out = (self.out + if chase { dt } else { -dt }).clamp(0.0, 1.0);
+        // The eye sits below the gun, so it looks up a little at what is near.
+        let p = w.player();
+        let want = w.target.and_then(|id| w.unit(id)).filter(|_| self.out == 0.0).map_or(0.0, |t| ((-p.belly() - 0.8) / (t.centre().distance(p.pos) - t.radius).max(1.0)).atan().clamp(0.0, 0.0873));
+        self.lift += (want - self.lift).clamp(-0.0087 * dt, 0.0262 * dt);
+    }
+    fn camera(&self, w: &World, size: (u32, u32), shake: f32, precise: bool) -> Camera {
+        let p = w.player();
+        let nose = p.bounds().map_or(-8.0, |b| b.0.z);
+        let inside = p.stance().transform_point3(vec3(0.0, p.belly() + 0.78, 0.7 * nose));
+        // Behind, it stays level sideways, so that the tank can be seen to lean.
+        let d = forward(p.yaw, (p.pitch - 0.5236).atan());
+        let behind = inside - d * 5.0 * p.radius;
+        let flat = vec2(inside.x - behind.x, inside.z - behind.z).length();
+        let down = ((inside.y - behind.y) / (flat + 0.078) + 0.3057).atan().clamp(-0.873, 0.873);
+        let (eye, pitch, roll) = (inside.lerp(behind, self.out), (p.pitch + self.lift) * (1.0 - self.out) + down * self.out, p.roll * 0.5 * (1.0 - self.out));
+        // It is thrown from side to side ten times a second.
+        let jolt = shake.to_radians() * if (w.time * 10.0) as i64 % 2 == 0 { 1.0 } else { -1.0 };
+        let turn = Mat4::from_rotation_y(p.yaw - jolt) * Mat4::from_rotation_x(pitch + jolt) * Mat4::from_rotation_z(-roll - jolt);
+        // 80 degrees across on the original's 4:3 screen; wider screens see more.
+        let fov: f32 = if precise { 34.0 } else { 64.4 };
+        Camera { eye, view: (Mat4::from_translation(eye) * turn).inverse(), proj: perspective(fov.to_radians(), size.0 as f32 / size.1.max(1) as f32, 1.0, 16000.0) }
+    }
 }
 
 /// A dark patch on the ground beneath each tank and truck.
-fn shadows(w: &World, a: &Atlas, chase: bool) -> Batch {
+fn shadows(w: &World, a: &Atlas, own: bool) -> Batch {
     let mut b = Batch::new(a.white);
-    for u in w.units.iter().skip(!chase as usize).filter(|u| u.class == Class::Vehicle) {
+    for u in w.units.iter().skip(!own as usize).filter(|u| u.class == Class::Vehicle) {
         let high = (u.pos.y - w.terrain.height(u.pos.x, u.pos.z)).max(0.0);
         let on = |p: Vec3| vec3(p.x, w.terrain.surface(p.x, p.z) + 0.12, p.z);
         let (long, wide) = u.bounds().map_or((7.0, 5.0), |b| ((b.1.z - b.0.z) / 2.0, (b.1.x - b.0.x) / 2.0));
@@ -503,7 +468,7 @@ fn shadows(w: &World, a: &Atlas, chase: bool) -> Batch {
 fn effects(w: &World, cam: &Camera, a: &Atlas) -> Batch {
     let mut b = Batch::new(a.white);
     let (r, u) = (cam.view.row(0).truncate(), cam.view.row(1).truncate());
-    for s in &w.shots {
+    for s in w.shots.iter().filter(|s| !matches!(s.weapon, ROCKETS | MISSILE)) {
         let (len, wide, c): (f32, f32, Vec4) = match s.weapon { 0 => (14.0, 0.6, vec4(1.0, 0.8, 0.4, 0.9)), 1 => (40.0, 0.35, vec4(0.5, 0.9, 1.0, 0.9)), 2 => (22.0, 0.9, vec4(1.0, 0.55, 0.2, 0.9)), _ => (18.0, 3.0, vec4(0.5, 1.0, 0.4, 0.8)) };
         let d = s.vel.normalize();
         // Tracers start clear of the camera, or they would fill the view.
@@ -512,12 +477,9 @@ fn effects(w: &World, cam: &Camera, a: &Atlas) -> Batch {
         let side = d.cross(cam.eye - s.pos).normalize_or(r) * wide;
         b.quad([s.pos + side, s.pos - side, s.pos - side * 0.2 - d * len, s.pos + side * 0.2 - d * len], c);
     }
-    for m in &w.mines { let s = 2.0 + (w.time * 6.0).sin() * 0.4; b.quad([m.pos + r * s, m.pos + u * s, m.pos - r * s, m.pos - u * s], vec4(1.0, 0.35, 0.15, 0.9)); }
     for s in &w.strikes {
-        // The long-range missile falls on its mark in the last seconds.
-        let at = s.pos + Vec3::Y * s.eta * 260.0 + (s.from - s.pos).normalize_or_zero() * s.eta * 160.0;
-        if s.eta < 4.0 { b.quad([at + r * 3.0, at + u * 40.0 + r, at + u * 40.0 - r, at - r * 3.0], vec4(1.0, 0.7, 0.3, 0.9)); }
-        b.quad([s.pos + r * 0.8, s.pos + r * 0.8 + u * 60.0, s.pos - r * 0.8 + u * 60.0, s.pos - r * 0.8], vec4(1.0, 0.1, 0.1, 0.5));
+        if s.at != s.from { b.quad([s.at + r * 1.5, s.at + u * 1.5, s.at - r * 1.5, s.at - u * 1.5], vec4(1.0, 0.7, 0.3, 0.9)); }
+        if s.owner == 0 { b.quad([s.pos + r * 0.8, s.pos + r * 0.8 + u * 60.0, s.pos - r * 0.8 + u * 60.0, s.pos - r * 0.8], vec4(1.0, 0.1, 0.1, 0.5)); }
     }
     for x in &w.blasts {
         let f = a.frames(match x.kind { BlastKind::Hit => "RExplosion", BlastKind::Ground => "ground", BlastKind::Wreck => "building_explosion" });
