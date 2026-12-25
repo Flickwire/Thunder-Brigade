@@ -2,7 +2,7 @@
 //! On wider screens the left and right groups keep to their edges.
 use crate::render::{Batch, Camera};
 use glam::{Vec2, Vec3, Vec4, vec2, vec3, vec4};
-use thunder_brigade::{assets::ui::Atlas, sim::{Class, Gear, Outcome, REACH, Unit, WEAPONS, World, forward, right}};
+use thunder_brigade::{assets::ui::Atlas, sim::{Class, Gear, Outcome, REACH, Unit, WEAPONS, World, forward, right}, training::Training};
 
 const HUD: Vec4 = vec4(0.69, 0.71, 0.73, 1.0);
 const HOSTILE: Vec4 = vec4(1.0, 0.30, 0.12, 0.95);
@@ -70,10 +70,12 @@ pub struct View<'a> { pub world: &'a World, pub cam: &'a Camera, pub size: (u32,
     /// The map covers the instruments, but not the messages.
     pub map: bool,
     /// Damage reports, newest last, and the mission's own colours if any.
-    pub alerts: &'a [(String, f32)], pub tint: Option<[u8; 3]>, pub alert_tint: Option<[u8; 3]> }
+    pub alerts: &'a [(String, f32)], pub tint: Option<[u8; 3]>, pub alert_tint: Option<[u8; 3]>,
+    pub lesson: Option<&'a Training> }
 
-/// Returns the see-through layer and the solid one.
-pub fn draw(a: &Atlas, v: &View) -> (Batch, Batch) {
+/// Returns the see-through layer and the solid one, and where a line fits below
+/// what is at the top.
+pub fn draw(a: &Atlas, v: &View) -> (Batch, Batch, f32) {
     let (w, p) = (v.world, v.world.player());
     let s = v.size.1 as f32 / 480.0;
     let wide = v.size.0 as f32 / s;
@@ -103,11 +105,11 @@ pub fn draw(a: &Atlas, v: &View) -> (Batch, Batch) {
     d.pane("map_frame", 0);
     d.frame("map_tag", 0, Vec2::ZERO, ink);
     // The display goes dark with the sensors.
-    let sees = p.works(Gear::Sensor) > 0.0;
+    let sees = p.works(Gear::Sensor) > 0.0 && w.rules.radar;
     let local = |at: Vec3| { let o = at - p.pos; vec2(o.dot(right(p.yaw)), -o.dot(forward(p.yaw, 0.0))) };
     for u in &w.units[1..] {
         let o = local(u.pos) * (52.0 / REACH);
-        if o.length() > 52.0 || !sees || !w.visible.contains(&u.id) { continue; }
+        if o.length() > 52.0 || !(sees && w.visible.contains(&u.id) || w.rules.checkpoint == Some(u.id)) { continue; }
         let col = if Some(u.id) == w.target { Vec4::ONE } else if u.team == p.team { FRIEND } else { HOSTILE };
         // Only active sensors tell which way a vehicle points.
         if u.class == Class::Vehicle && w.active_sensors {
@@ -174,13 +176,25 @@ pub fn draw(a: &Atlas, v: &View) -> (Batch, Batch) {
         d.rect(0.0, top, wide, 1.0, HUD);
         for (i, l) in lines.iter().enumerate() { d.text("ChatFont", 8.0, 5.0 + i as f32 * 11.0, l, AMBER); }
     }
+    if let Some(l) = v.lesson {
+        let font = "MediumFont";
+        let lines: Vec<(String, Vec4)> = l.panel().into_iter().flat_map(|(t, task)| fold(a, font, t, wide - 10.0).into_iter().map(move |l| (l, if task { vec4(0.957, 0.702, 0.145, 1.0) } else { vec4(0.714, 0.718, 0.718, 1.0) }))).collect();
+        top = lines.len() as f32 * 12.0 + 6.0;
+        d.rect(0.0, 0.0, wide, top, vec4(0.0, 0.0, 0.0, 0.42));
+        for (i, (l, ink)) in lines.iter().enumerate() { d.text(font, 5.0, 3.0 + i as f32 * 12.0, l, *ink); }
+        for (i, g) in [0.69, 0.59, 0.32, 0.12].into_iter().enumerate() { d.rect(0.0, top + i as f32, wide, 1.0, vec4(g, g, g, 1.0)); }
+        // Our note on the controls has a strip of its own below.
+        let own = l.controls(v.pad);
+        if !own.is_empty() { d.rect(0.0, top + 4.0, a.width(font, &own) + 10.0, 16.0, SHADE); d.text(font, 5.0, top + 6.0, &own, vec4(0.55, 0.80, 1.0, 1.0)); top += 16.0; }
+        top += 2.0;
+    }
     if let Some(t) = v.secondary { d.text("BigHudFont", 8.0, top + 4.0, t, AMBER); }
     if let Some(t) = v.primary { for (i, l) in wrap(a, "BigHudFont", t, wide - 80.0).iter().enumerate() { d.aligned("BigHudFont", wide / 2.0, 157.0 + (v.alerts.len() + i) as f32 * 14.0, 0.5, l, alert); } }
     for (i, t) in v.alerts.iter().enumerate() { d.aligned("BigHudFont", wide / 2.0, 157.0 + i as f32 * 14.0, 0.5, &t.0, alert); }
 
     if let Some(t) = v.hint { d.aligned("BigHudFont", wide / 2.0, 340.0, 0.5, t, FRIEND); }
     let again = if v.pad { "View  restart     B  leave" } else { "R  restart     Esc  leave" };
-    if w.outcome != Outcome::Playing {
+    if w.outcome != Outcome::Playing && v.lesson.is_none() {
         let (t, col) = if w.outcome == Outcome::Won { ("Mission accomplished", FRIEND) } else { ("Mission failed", HOSTILE) };
         d.rect(0.0, 0.0, wide, 480.0, vec4(0.0, 0.02, 0.06, 0.6));
         d.aligned("BigHudFont", wide / 2.0, 90.0, 0.5, t, col);
@@ -202,13 +216,14 @@ pub fn draw(a: &Atlas, v: &View) -> (Batch, Batch) {
         } else {
             &[("W A S D", "Thrust and strafe"), ("Mouse or arrows", "Aim"), ("Left button", "Fire"), ("Right button", "Precise aim"), ("Q / E or 1 to 6", "Select weapon"), ("Space / Ctrl", "Hover up / down"), ("T", "Next target"), ("Tab", "Sensors on / off"), ("F5 to F8", "Wingman commands"), ("I", "Change view"), ("M", "Map"), ("P", "Resume"), ("R", "Restart"), ("Esc", "Leave mission")]
         };
-        for (i, (k, t)) in help.iter().enumerate() {
+        // Lessons can't be restarted, and have no wingmen.
+        for (i, (k, t)) in help.iter().filter(|h| v.lesson.is_none() || !matches!(h.1, "Restart" | "Wingman commands")).enumerate() {
             let y = 125.0 + i as f32 * 18.0;
             d.aligned("BigHudFont", wide / 2.0 - 12.0, y, 1.0, k, HUD);
             d.text("BigHudFont", wide / 2.0 + 12.0, y, t, Vec4::ONE);
         }
     }
-    (d.glass, d.b)
+    (d.glass, d.b, if top > 0.0 { top + 4.0 } else { 10.0 })
 }
 
 /// The plan of the tank: see-through where all is well, green to red as armour
@@ -228,6 +243,16 @@ fn status(d: &mut Pen, p: &Unit) {
             if k < p.gear[i] as usize { d.pane("touch_pads", first + k); } else { d.frame("touch_pads", first + k, Vec2::ZERO, vec4(0.70, 0.04, 0.02, 0.85)); }
         }
     }
+}
+
+/// Breaks a line where the original does, keeping every space.
+fn fold(a: &Atlas, font: &str, t: &str, max: f32) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for word in t.split_inclusive(' ') {
+        let (l, bare) = (lines.last_mut().unwrap(), word.trim_end());
+        if !l.is_empty() && !bare.is_empty() && a.width(font, &format!("{l}{bare}")) > max { lines.push(word.into()); } else { l.push_str(word); }
+    }
+    lines
 }
 
 pub fn wrap(a: &Atlas, font: &str, t: &str, max: f32) -> Vec<String> {

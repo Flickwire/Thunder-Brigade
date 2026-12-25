@@ -18,6 +18,7 @@ use thunder_brigade::{
     shape::{AXES, Stock, placed, sections},
     sim::{PLASMA, Class, Command, DT, Event, Outcome, MISSILE, RAIL, Score, Standing, World, forward, right},
     terrain::{CELL, Terrain},
+    training::{self, Training},
 };
 use menu::{Career, Choice, Kind, Start};
 use mixer::Audio;
@@ -36,6 +37,7 @@ const HELP: &str = "thunder-brigade: a native engine that plays from your own co
   thunder-brigade survey                          show which files are understood
 
 Developer options for play: --shot <file.ppm> --frames <n> --auto --chase --map <zoom> --point <x,y>
+  --lesson <n> (of the training mission)
   --clip <frames.ppm> --clip-sound <sound.f32>";
 
 type Res<T> = Result<T, String>;
@@ -245,6 +247,9 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
     for n in looks::MODELS { stock.load(&models, n)?; }
     let start = || { let mut w = World::new(Terrain::from_planet(&planet), sce.clone(), difficulty, standing.clone()); w.shape(|kind, team| stock.shape(kind, team)); w };
     let mut world = start();
+    // The training mission is led by the lessons in the player's copy.
+    let mut lesson = if mission == "training" { Some(Training::new(training::parse(&read("training.ini")?)?, &mut world)) } else { None };
+    if let Some(l) = &mut lesson { for _ in 1..value("--lesson").and_then(|n| n.parse().ok()).unwrap_or(1) { l.next(&mut world, &mut vec![]); } }
     if let Some(p) = value("--pitch").and_then(|p| p.parse::<f32>().ok()) { world.units[0].pitch = p.to_radians(); }
     sound.music(track(src, sce.tracks.first().copied().unwrap_or(2)));
     let offline = value("--shot").is_some() || value("--clip").is_some();
@@ -280,7 +285,8 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
     loop {
         let mut toggle = false;
         let (mut restart, mut leave) = (false, false);
-        let (mut finish, mut sensors, mut command) = (false, false, None);
+        let (mut finish, mut sensors, mut command, mut onward) = (false, false, None, false);
+        let view = world.rules.outside && world.rules.movement;
         for e in sh.events.poll_iter() {
             if !paused && !offline && map.event(&e, &sh.window) { continue; }
             match e {
@@ -289,7 +295,8 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
                     Keycode::Escape if paused || world.outcome != Outcome::Playing => leave = true,
                     Keycode::Escape | Keycode::P => toggle = true,
                     Keycode::R => restart = paused || world.outcome != Outcome::Playing,
-                    Keycode::I | Keycode::V => chase = !chase,
+                    Keycode::I | Keycode::V if view => chase = !chase,
+                    Keycode::Return | Keycode::KpEnter => onward = true,
                     Keycode::T => keys.next_target = true,
                     Keycode::F => finish = true,
                     Keycode::Tab => sensors = true,
@@ -334,14 +341,18 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
             let now = if paused { now } else { map.buttons(now, &was) };
             intent = intent.merge(now.intent(&was));
             toggle |= now.pause && !was.pause;
-            if now.camera && !was.camera { chase = !chase; }
+            if now.camera && !was.camera && view { chase = !chase; }
             restart |= now.restart && !was.restart && (paused || world.outcome != Outcome::Playing);
             sensors |= now.sensors && !was.sensors;
             finish |= now.restart && !was.restart && !paused;
             command = command.or((0..4).find(|&i| now.dpad[i] && !was.dpad[i]));
+            onward |= now.dpad[1] && !was.dpad[1];
             leave |= now.descend && !was.descend && (paused || world.outcome != Outcome::Playing);
             was = all;
         }
+        if lesson.is_some() { (restart, command) = (false, None); }
+        if map.open && !(world.rules.map && world.rules.movement) { map.close(); }
+        if let Some(l) = &mut lesson { l.map(map.open); }
         if leave { return Ok(if world.outcome == Outcome::Won { End::Won(world.score(), world.awards().iter().map(|b| (b.rank.clone(), b.medal.clone(), b.text.clone())).collect()) } else { End::Left }); }
         if flag("--auto") { intent = autopilot(&world); }
         (keys.aim_delta, keys.next_target, keys.weapon_step, keys.pick) = (Vec2::ZERO, false, 0, None);
@@ -360,12 +371,13 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
         if !paused { acc += dt; }
         let mut happened = vec![];
         if finish && !paused { happened = world.finish(); }
-        if sensors && !paused { world.active_sensors = !world.active_sensors; secondary = (format!("Sensors {}", if world.active_sensors { "active" } else { "passive" }), 2.5); }
+        if onward && !paused && let Some(l) = &mut lesson { l.enter(&mut world, &mut happened); }
+        if sensors && !paused && world.rules.movement { world.active_sensors = !world.active_sensors; secondary = (format!("Sensors {}", if world.active_sensors { "active" } else { "passive" }), 2.5); }
         if let Some(i) = command && !paused {
             happened.push(world.order_wing([Command::FireAtWill, Command::GroupFire, Command::CoverMe, Command::CeaseFire][i]));
         }
         while acc >= DT || !happened.is_empty() {
-            if happened.is_empty() { acc -= DT; happened = world.step(&intent); }
+            if happened.is_empty() { acc -= DT; happened = world.step(&intent); if let Some(l) = &mut lesson { l.tick(&mut world, &intent, &mut happened); } }
             let (ear, yaw) = (world.player().pos, world.player().yaw);
             for e in std::mem::take(&mut happened) {
                 let rumble = match &e {
@@ -390,6 +402,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
             }
             intent = intent.held_only();
         }
+        if lesson.as_ref().is_some_and(|l| l.over) { return Ok(End::Left); }
         let p = world.player();
         // The engine follows the controls, not the speed.
         let work = intent.drive.length().hypot(intent.lift).min(1.0);
@@ -402,7 +415,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
 
         let size = sh.window.size_in_pixels();
         eye.step(&world, chase, if paused { 0.0 } else { dt });
-        let cam = eye.camera(&world, size, shake, intent.precise);
+        let cam = eye.camera(&world, size, shake, intent.precise && world.rules.movement);
         let mut items = vec![];
         looks.follow(&world, &cam);
         let far = world.player().alive() && cam.eye.distance(world.player().pos) > world.player().radius;
@@ -422,23 +435,23 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, mission: &str, difficulty
         items.extend(looks.models(&world));
         let on = |m: &'_ (String, f32)| m.1 > 0.0 && !m.0.is_empty();
         let screen = hud::draw(&atlas, &hud::View {
-            world: &world, cam: &cam, size, paused, map: map.open, pad: prompt_pad, alerts: &alerts, tint: sce.hud, alert_tint: sce.alert,
+            world: &world, cam: &cam, size, paused, map: map.open, pad: prompt_pad, alerts: &alerts, tint: sce.hud, alert_tint: sce.alert, lesson: lesson.as_ref(),
             hint: (world.may_finish() && world.outcome == Outcome::Playing).then_some(if prompt_pad { "Press 'View' to finish" } else { "Press 'F' to finish" }),
             briefing: (on(&briefing) && !map.open).then_some(&briefing.0), primary: on(&primary).then_some(&primary.0), secondary: on(&secondary).then_some(&secondary.0),
         });
         scene.time = world.time;
-        let (glass, screen) = screen;
+        let (glass, screen, below) = screen;
         scene.lamps = looks.lamps(&world, &cam, scene.light);
         scene.beam = world.active_sensors && world.player().alive() && scene.light < 1.0;
         let (fx, none) = (looks.draw(&world, &cam, &atlas), Batch::new(atlas.white));
         if map.open {
             let (all, at) = ([0, 0, size.0 as i32, size.1 as i32], map::Map::inset(size));
             let small = (at[2] as u32, at[3] as u32);
-            let [symbols, over, pointer] = map.frame(&mut world, &atlas, size, dt, !paused);
+            let [symbols, over, pointer] = map.frame(&mut world, &atlas, size, dt, !paused, below);
             map.ground(&r, &world, size)?;
             r.over(size, &symbols, all);
             r.port = Some(at);
-            r.draw(small, &eye.camera(&world, small, shake, intent.precise), &scene, Some(&world.terrain), &items, &Layers { fx: &fx, glass: &none, hud: &none })?;
+            r.draw(small, &eye.camera(&world, small, shake, intent.precise && world.rules.movement), &scene, Some(&world.terrain), &items, &Layers { fx: &fx, glass: &none, hud: &none })?;
             r.port = None;
             for b in [&over, &screen, &pointer] { r.over(size, b, all); }
         } else {

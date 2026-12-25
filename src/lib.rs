@@ -6,3 +6,4 @@ pub mod kit;
 pub mod shape;
 pub mod sim;
 pub mod terrain;
+pub mod training;

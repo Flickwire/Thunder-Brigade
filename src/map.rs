@@ -268,7 +268,8 @@ impl Map {
 
     /// Acts on what the player did, and draws the symbols, then what goes over
     /// the small view, and the pointer. Without `live` nothing can be clicked.
-    pub fn frame(&mut self, w: &mut World, a: &Atlas, size: (u32, u32), dt: f32, live: bool) -> [Batch; 3] {
+    /// `below` is where there is room for the name of what is pointed at.
+    pub fn frame(&mut self, w: &mut World, a: &Atlas, size: (u32, u32), dt: f32, live: bool, below: f32) -> [Batch; 3] {
         let wide = size.0 as f32 / size.1 as f32 * 480.0;
         if self.at.is_nan() { self.at = vec2(wide, 480.0) / 2.0; }
         self.at = (self.at + self.push * vec2(1.0, -1.0) * self.push.length() * 420.0 * dt).clamp(Vec2::ZERO, vec2(wide, 480.0) - 1.0);
@@ -310,7 +311,7 @@ impl Map {
         frame(&mut d);
         for (i, (_, l)) in crew.iter().enumerate() { for (x, t) in columns.iter().zip(l) { d.text("SmallHudFont", *x, row(i), t, if line == Some(i) && live { WHITE } else { GREY }); } }
         for (name, x, step, on) in buttons { if on { let over = button == Some(step) && live; d.frame(name, if over && self.held { 2 } else { over as usize }, vec2(x, 432.0), WHITE); } }
-        if let Some(i) = hit && live { d.text("SmallFont", 10.0, 10.0, &list[i].name, WHITE); }
+        if let Some(i) = hit && live { d.text("SmallFont", 10.0, below, &list[i].name, WHITE); }
 
         let mut top = pen();
         if live { pointer(&mut top, self.at, self.chosen.map(|_| action(hit.map(|i| &list[i])))); }

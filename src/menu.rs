@@ -179,7 +179,8 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
                 if nav.ok || (nav.click && hit) {
                     click("WrapperMainSelect");
                     match *pick {
-                        0 => go = Some(brief(src, "training", Kind::Single)?),
+                        // Lessons start at once, without a briefing.
+                        0 => return Ok(Choice::Play { mission: "training".into(), kind: Kind::Single, difficulty: 2 }),
                         1 => go = Some(brief(src, "single player scenarios/instant action", Kind::Single)?),
                         2 => go = Some(At::List { campaign: true, pick: career.done.min(campaign.len().saturating_sub(1)) }),
                         3 => go = Some(At::List { campaign: false, pick: 0 }),
@@ -240,7 +241,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
                     career.save()?;
                     match next.take() { Some((mission, kind)) => { click("WrapperMainSelect"); return Ok(Choice::Play { mission, kind, difficulty: career.difficulty.unwrap_or(2) }); } None => go = Some(At::List { campaign: true, pick: career.done.min(campaign.len().saturating_sub(1)) }) }
                 }
-                if nav.back { sound.say(None); click("WrapperMenuBack"); go = Some(match next { Some((_, Kind::Campaign(i))) => At::List { campaign: true, pick: *i }, Some((m, _)) if m.contains("instant") || m == "training" => At::Main(0), Some(_) => At::List { campaign: false, pick: 0 }, None => At::Main(0) }); }
+                if nav.back { sound.say(None); click("WrapperMenuBack"); go = Some(match next { Some((_, Kind::Campaign(i))) => At::List { campaign: true, pick: *i }, Some((m, _)) if m.contains("instant") => At::Main(0), Some(_) => At::List { campaign: false, pick: 0 }, None => At::Main(0) }); }
             }
         }
         let hint = match (&at, pad_used) {

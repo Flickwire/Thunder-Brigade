@@ -468,8 +468,17 @@ struct Light { on: bool, fired: bool, since: f32, spent: bool }
 
 /// Limits used by the training mission.
 #[derive(Clone, Serialize, Deserialize)]
-pub struct Rules { pub movement: bool, pub firing: bool, pub enemies_still: bool, pub turrets_off: bool, pub free_ammo: bool }
-impl Default for Rules { fn default() -> Self { Self { movement: true, firing: true, enemies_still: false, turrets_off: false, free_ammo: false } } }
+pub struct Rules {
+    pub movement: bool, pub firing: bool, pub enemies_still: bool, pub turrets_off: bool, pub free_ammo: bool,
+    /// Whether the sensor display shows anything, and the map and the outside
+    /// view can be opened.
+    pub radar: bool, pub map: bool, pub outside: bool,
+    /// Whether clearing the field wins.
+    pub goals: bool,
+    /// A building that the sensor display shows even with `radar` off.
+    pub checkpoint: Option<u32>,
+}
+impl Default for Rules { fn default() -> Self { Self { movement: true, firing: true, enemies_still: false, turrets_off: false, free_ammo: false, radar: true, map: true, outside: true, goals: true, checkpoint: None } } }
 
 #[derive(Clone, Copy, Default, Debug, Serialize, Deserialize)]
 pub struct Tally { pub destroyed: (u32, u32), pub lost: (u32, u32), pub rating: f32 }
@@ -770,7 +779,7 @@ impl World {
             self.lights.insert(t.name.clone(), l);
         }
         for name in now { for a in self.mission.actions.clone().into_iter().filter(|a| a.trigger == name) { self.act(&a.kind, &a.param, &a.voice, ev); } }
-        if self.outcome == Outcome::Playing && !self.mission.actions.iter().any(|a| matches!(a.kind.as_str(), "Win" | "Retreat")) { self.judge(ev); }
+        if self.rules.goals && self.outcome == Outcome::Playing && !self.mission.actions.iter().any(|a| matches!(a.kind.as_str(), "Win" | "Retreat")) { self.judge(ev); }
     }
 
     /// Without a script, a side is beaten once all its targets are gone, or all its
@@ -1005,6 +1014,7 @@ impl World {
     pub fn hostile(&self, u: &Unit) -> bool { u.team != self.units[0].team }
     /// The best thing to aim at: near the middle of the view, and hostile.
     fn pick_target(&self, cycle: bool) -> Option<u32> {
+        if !self.rules.radar { return None; }
         let p = self.player();
         let (f, r) = (forward(p.yaw, p.pitch), right(p.yaw));
         let up = r.cross(f);
@@ -1027,6 +1037,8 @@ impl World {
         if self.outcome != Outcome::Playing { return ev; }
         self.time += DT;
         self.tick += 1;
+        let idle = Intent::default();
+        let intent = if self.rules.movement { intent } else { &idle };
 
         let p = &mut self.units[0];
         if let Some(i) = intent.pick.and_then(|k| p.guns.iter().position(|g| g.kind == k)) {
@@ -1052,7 +1064,7 @@ impl World {
             if self.units[i].dead || self.units[i].class == Class::Building { continue; }
             if self.units[i].class == Class::Turret { self.man_bunker(i, &mut ev); continue; }
             let (mut cmd, target, slot) = if i == 0 { (*intent, self.target, self.units[0].slot) } else { self.think(i) };
-            if i == 0 { if !self.rules.movement { (cmd.drive, cmd.aim_rate, cmd.aim_delta, cmd.lift) = (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO, 0.0); } if !self.rules.firing { cmd.fire = false; } } else { self.units[i].slot = slot; }
+            if i == 0 { cmd.fire &= self.rules.firing; } else { self.units[i].slot = slot; }
             if self.units[i].leaving > 0.0 {
                 let u = &mut self.units[i];
                 u.leaving -= DT;
