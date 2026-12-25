@@ -597,6 +597,8 @@ pub struct World {
     pub(crate) tick: u64,
     fired: u32,
     seed: u32,
+    /// For the next unit made: above every ID there has been.
+    next_id: u32,
 }
 
 /// An empty battle, without ground or mission: what a save is read over.
@@ -607,7 +609,7 @@ impl Default for World {
             target: None, target_locked: false, waypoint: None, outcome: Outcome::Playing, accomplished: false, boarding: false, fallen: None, time: 0.0, difficulty: 2, saves: 0,
             active_sensors: true, command: Command::FireAtWill, orders: HashMap::new(), rules: Default::default(), standing: Default::default(),
             sight: HashMap::new(), shown: HashMap::new(), visible: HashSet::new(), known: HashSet::new(), tracked: false, seen: HashSet::new(), lights: HashMap::new(), ai: Default::default(), finished: HashSet::new(),
-            totals: [[0; 4]; 2], wingmen: 0, fastest: 0.0, tick: 0, fired: 0, seed: 0x2F6E_2B1,
+            totals: [[0; 4]; 2], wingmen: 0, fastest: 0.0, tick: 0, fired: 0, seed: 0x2F6E_2B1, next_id: 0,
         }
     }
 }
@@ -639,6 +641,7 @@ impl World {
             terrain, mission, units, ruins, reserve, parked, difficulty: difficulty.min(4), rules: Rules { free_ammo: difficulty == 0, ..Default::default() }, standing,
             totals, fastest, seed, ..Default::default()
         };
+        w.count_ids();
         w.enter_bases();
         w.muster();
         w.informed();
@@ -656,6 +659,13 @@ impl World {
     pub fn resume(&mut self, terrain: Terrain, mission: Scenario) {
         (self.terrain, self.mission) = (terrain, mission);
         self.level_ground();
+        // Saves from before the counter lack it.
+        self.count_ids();
+    }
+
+    fn count_ids(&mut self) {
+        let all = [&self.units, &self.wrecks, &self.ruins, &self.reserve, &self.away, &self.parked].into_iter().flatten();
+        self.next_id = all.map(|u| u.id + 1).fold(self.next_id, u32::max);
     }
 
     /// Gives every unit its solid shape, by kind and owner, and puts it in its place:
@@ -1339,7 +1349,8 @@ impl World {
                     let n = (self.random() * bases.len() as f32) as usize % bases.len();
                     let mut n = Unit { base: Some(bases[n].clone()), hurt_by: None, vel: Vec3::ZERO, ..u.clone() };
                     n.mend();
-                    n.id = 10_000 + self.tick as u32 + i as u32;
+                    n.id = self.next_id;
+                    self.next_id += 1;
                     self.parked.push(n);
                 }
             }
@@ -1665,6 +1676,27 @@ mod tests {
         assert!(w.player().rounds(0) < 5.0 && w.player().energy < w.player().capacity());
         run(&mut w, 1.0, Intent::default());
         assert_eq!(w.player().rounds(0), 100.0);
+    }
+    #[test]
+    fn replacement_tanks_get_ids_of_their_own() {
+        let mut w = world("#Federation 1\nRegenerateTanks=1\n#VehicleGroup T\nCoords=0,90000\nTankType=MTB\nNumber=3\n#Installation D\nCoords=0,120000\nType=UDepot\n");
+        let base = w.units.iter().find(|u| u.name == "D").unwrap().id;
+        w.doors.push(Door { base, section: 0, number: 0, open: 0.0, user: None, closing: false, inside: Vec3::ZERO, outside: Vec3::ZERO, queue: vec![] });
+        // Lost a tick apart, one place further up the list: tick + place came out the same.
+        for i in [2, 1] {
+            for p in &mut w.units[i].sections { p.down = true; }
+            w.units[i].dead = true;
+            w.clear_up(&mut vec![]);
+            w.tick += 1;
+        }
+        let new: Vec<u32> = w.parked.iter().map(|u| u.id).collect();
+        assert!(new.len() == 2 && new[0] != new[1] && new.iter().all(|&n| w.wrecks.iter().chain(&w.units).all(|u| u.id < n)), "{new:?}");
+        // A save without the counter works it out again.
+        let mut save = serde_json::to_value(&w).unwrap();
+        assert!(save.as_object_mut().unwrap().remove("next_id").is_some());
+        let mut b: World = serde_json::from_value(save).unwrap();
+        b.resume(Terrain::flat(256), w.mission.clone());
+        assert_eq!(b.next_id, w.next_id);
     }
     #[test]
     fn a_saved_battle_plays_on_identically() {
