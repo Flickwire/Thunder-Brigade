@@ -161,6 +161,7 @@ this engine. Its program was also disassembled and decompiled, to learn the rule
 numbers that can't be seen from outside, such as how damage is shared between armour
 plates. No code from it is here: everything in this repository was written for it. The
 file formats are written up in [FORMATS.md](FORMATS.md).
+How the original behaves is in [docs/research](docs/research/README.md).
 
 **Contributing:** please don't submit game files, extracts from them, or code
 copied or translated from the original program.
