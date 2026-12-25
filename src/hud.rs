@@ -302,7 +302,8 @@ fn messages(d: &mut Pen, m: &Messages, wide: f32, k: f32, captions: bool) -> f32
         let lines = |t: &str, max: f32| if large { wrap(a, font, t, max) } else { vec![t.to_string()] };
         let line = |d: &mut Pen, x: f32, y: f32, t: &str, c: Vec4| {
             let x = if large { x.floor() } else { x };
-            if captions { d.rect(x - 4.0, y, a.width(font, t) + 8.0, 14.0, SHADE); }
+            // Dark enough for orange letters even before a white sky.
+            if captions { d.rect(x - 4.0, y, a.width(font, t) + 8.0, 14.0, SHADE.with_w(0.82)); }
             d.text(face(font, k), x, y, t, c);
         };
         let centred = |d: &mut Pen, y: f32, t: &str, c: Vec4| line(d, wide / 2.0 - a.width(font, t) * 0.5, y, t, c);
