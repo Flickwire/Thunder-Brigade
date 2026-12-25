@@ -14,6 +14,8 @@ pub struct Nav {
     pub text: String, pub erase: usize,
     pub key: Option<Keycode>, /// Held down with it.
     pub alt: bool, pub shift: bool,
+    /// What of `x`, `y`, `ok` and `back` the controller put there.
+    pub pad: (i32, i32, bool, bool),
 }
 
 /// What carries over from one frame to the next.
@@ -22,15 +24,16 @@ pub struct Hands {
     pub at: Vec2, pub held: bool,
     /// The controller was used last.
     pub pad: bool,
-    pub was: PadState, lean: (i32, i32), since: Instant,
+    pub was: PadState, /// As it was the frame before, for press edges.
+    pub before: PadState, lean: (i32, i32), since: Instant,
 }
 
-impl Default for Hands { fn default() -> Self { Hands { at: Vec2::splat(-1.0), held: false, pad: false, was: PadState::default(), lean: (0, 0), since: Instant::now() } } }
+impl Default for Hands { fn default() -> Self { Hands { at: Vec2::splat(-1.0), held: false, pad: false, was: PadState::default(), before: PadState::default(), lean: (0, 0), since: Instant::now() } } }
 
 impl Hands {
     /// `pad` is the controller as it is now, so that a button that is still down
     /// from the last screen does nothing in this one.
-    pub fn new(pad: Option<PadState>) -> Self { Hands { pad: pad.is_some(), was: pad.unwrap_or_default(), ..Default::default() } }
+    pub fn new(pad: Option<PadState>) -> Self { Hands { pad: pad.is_some(), was: pad.unwrap_or_default(), before: pad.unwrap_or_default(), ..Default::default() } }
     pub fn event(&mut self, nav: &mut Nav, e: &Event, w: &Window) {
         let size = (w.size_in_pixels().0 as f32 / w.size().0.max(1) as f32, w.size_in_pixels().1 as f32 / w.size().1.max(1) as f32);
         match e {
@@ -62,14 +65,16 @@ impl Hands {
         if lean.1 != 0 { lean.0 = 0; }
         let fresh = lean != self.lean;
         if lean != (0, 0) && (fresh || Instant::now() > self.since) {
-            nav.x += lean.0.signum();
-            nav.y += lean.1.signum();
+            (nav.pad.0, nav.pad.1) = (lean.0.signum(), lean.1.signum());
+            nav.x += nav.pad.0;
+            nav.y += nav.pad.1;
             self.since = Instant::now() + Duration::from_millis(if fresh { 400 } else { 110 });
         }
         self.lean = lean;
-        nav.ok |= now.climb && !self.was.climb;
-        nav.back |= now.descend && !self.was.descend;
-        self.was = now;
+        (nav.pad.2, nav.pad.3) = (now.climb && !self.was.climb, now.descend && !self.was.descend);
+        nav.ok |= nav.pad.2;
+        nav.back |= nav.pad.3;
+        self.before = std::mem::replace(&mut self.was, now);
     }
 }
 

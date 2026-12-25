@@ -85,6 +85,19 @@ and pick `thunder-brigade`. Leave Proton off and use Steam's *Gamepad* template.
 On the map the right stick moves the pointer, LB / RB zoom, A selects a wingman and
 then gives an order, and B goes back. The left stick still drives.
 
+In the scenario editor:
+
+| Control | Action | Control | Action |
+| --- | --- | --- | --- |
+| Right stick | Pointer | Left stick | Scroll the map |
+| A | Select, drag, put down | B | Back; hold to delete |
+| X | Mark as target | Y | New tank |
+| LB / RB | Zoom | D-pad | Turn; previous / next object |
+| Menu | Menu bar | View | Object info |
+
+In its menus, the d-pad or left stick moves, A chooses, B goes back and LB / RB change
+menu.
+
 Any controller Steam knows works, and can be remapped. Mouse and stick aim add
 together, so binding gyro to *mouse* works alongside the sticks.
 

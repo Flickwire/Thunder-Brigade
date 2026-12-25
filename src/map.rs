@@ -357,7 +357,7 @@ fn frame(d: &mut Pen) {
 }
 
 /// An arrow, with what a click would do below it.
-fn pointer(d: &mut Pen, at: Vec2, says: Option<&str>) {
+pub(crate) fn pointer(d: &mut Pen, at: Vec2, says: Option<&str>) {
     const HEAD: [Vec2; 4] = [vec2(0.0, 0.0), vec2(4.5, 14.5), vec2(7.0, 11.0), vec2(12.5, 7.5)];
     const TAIL: [Vec2; 4] = [vec2(6.0, 9.5), vec2(11.5, 16.0), vec2(14.5, 13.0), vec2(9.0, 7.5)];
     let round = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)].map(|(x, y)| ivec2(x, y).as_vec2());

@@ -116,9 +116,32 @@ actions, triggers, plans, paths, places, the score to beat, and the names and sk
   name takes the place of the original's in the lists.
 - **A group of several tanks stays a group**, as orders and triggers may name it. Moving or marking one of its tanks
   does the same to all; deleting takes away one.
-- **Controllers work**, and buildings and the pilot can be turned. The original has neither. Scenario files have
+- **Controllers work** (below), and buildings and the pilot can be turned. The original has neither. Scenario files have
   no heading for other tanks.
 - **Smaller things:** the wheel zooms; a new object is always selected; wingmen can be selected whichever side is edited; `R` and
   `Shift+R` turn what is selected by 22.5 degrees; *Escape* puts away a carried object, then a menu, then the selection, and
   only then exits. The original centres a few pixels off.
 - Multiplayer scenarios can't be edited yet.
+
+### By controller
+
+| On the map | Does |
+| --- | --- |
+| Right stick | Moves a drawn pointer, at the speed of the battle's map |
+| Left stick | Scrolls the map |
+| LB / RB | Zoom out / in |
+| A | Selects; held, drags an object or the ground; puts down a carried object |
+| B | Drops a carried object; held 0.6 s, deletes the selection; pressed briefly, deselects; with nothing selected, *Exit* |
+| X | Target |
+| Y | Opens *Object*, *New Tank*, on the first tank |
+| Menu | Opens *File* |
+| View | *Object Info* |
+| D-pad left / right | Turns the pilot or a building |
+| D-pad up / down | Selects the last / next of what can be selected, in the file's order, and takes the pointer to it |
+
+- The pointer slows over what can be picked, and A takes such a thing within 12 pixels. While something is dragged or
+  carried it stays on the map, and pushing it at an edge scrolls.
+- The pointer is drawn only on the map. It and the mouse's take over from each other as each is used.
+- In menus the d-pad or left stick moves, A chooses, B closes one level and LB / RB go to the menu before or after.
+- Windows work as the game's others do. In the description box the d-pad moves the cursor, and B, or down from the last
+  line, leaves; A types no line break. Typing needs a keyboard (or Steam's on-screen one).
