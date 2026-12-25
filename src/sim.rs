@@ -95,6 +95,8 @@ pub struct Unit {
     mounts: Vec<Vec3>, shots: u32,
     /// Counts down while running out of a base, when nothing can be steered.
     leaving: f32,
+    /// How far it has got with going into one.
+    dock: Option<Dock>,
     /// Who last hit this unit, and when.
     pub hurt_by: Option<(u32, f32)>,
 }
@@ -107,7 +109,7 @@ impl Default for Unit {
             pos: Vec3::ZERO, home: Vec3::ZERO, vel: Vec3::ZERO, yaw: 0.0, pitch: 0.0, roll: 0.0, radius: 9.0,
             armour: [0.0; 4], plate: 0.0, renew: 0.0, rest: [0.0; 4], gear: [0; 4], fitted: [0; 4], inner: 0.0, limit: 0.0, dead: false, sections: vec![],
             speed: 40.0, guns: vec![], slot: 0, since_shot: 60.0, ammo: [0; 4], energy: 0.0, battery: 0.0, net: 0.0, sight: 0.0, stealth: 1.0, active: true,
-            pressed: Vec2::ZERO, spin: Vec2::ZERO, level: 60.0, stall: 0.0, felt: Vec3::ZERO, barrel: Vec2::ZERO, boxes: vec![], hubs: vec![], mounts: vec![], shots: 0, leaving: 0.0, hurt_by: None,
+            pressed: Vec2::ZERO, spin: Vec2::ZERO, level: 60.0, stall: 0.0, felt: Vec3::ZERO, barrel: Vec2::ZERO, boxes: vec![], hubs: vec![], mounts: vec![], shots: 0, leaving: 0.0, dock: None, hurt_by: None,
         }
     }
 }
@@ -524,10 +526,19 @@ pub struct Score { pub targets: Tally, pub wingmen: Tally, pub tanks: Tally, pub
 #[serde(default)]
 pub struct Standing { pub rating: f32, pub rank: String }
 
-/// A way out of a base. Tanks leave one at a time.
+/// A way out of a base, and in. Tanks use it one at a time.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Door { pub base: u32, pub section: usize, pub number: u8, pub open: f32, user: Option<u32>, closing: bool, inside: Vec3, outside: Vec3 }
+pub struct Door { pub base: u32, pub section: usize, pub number: u8, pub open: f32, user: Option<u32>, closing: bool, inside: Vec3, outside: Vec3,
+    /// Tanks waiting to come in, first come first served.
+    queue: Vec<u32>,
+}
+
+/// The stages of going into a base, each with the door: making for a point out in
+/// front of it, turning to face it, and running in.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+enum Dock { Make(usize), Turn(usize), Enter(usize) }
+impl Dock { fn door(self) -> usize { match self { Dock::Make(k) | Dock::Turn(k) | Dock::Enter(k) => k } } }
 
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
@@ -652,7 +663,7 @@ impl World {
     pub fn shape(&mut self, of: impl Fn(&str, u8) -> Shape) {
         for u in self.units.iter_mut().chain(&mut self.ruins).chain(&mut self.reserve).chain(&mut self.parked) {
             let s = of(&u.kind, u.team);
-            for (section, number, inside, outside) in s.doors { self.doors.push(Door { base: u.id, section, number, open: 0.0, user: None, closing: false, inside, outside }); }
+            for (section, number, inside, outside) in s.doors { self.doors.push(Door { base: u.id, section, number, open: 0.0, user: None, closing: false, inside, outside, queue: vec![] }); }
             if s.boxes.is_empty() { continue; }
             (u.boxes, u.radius, u.mounts, u.hubs) = (s.boxes, s.radius, s.mounts, s.hubs);
         }
@@ -1131,6 +1142,7 @@ impl World {
                 u.pos.y = u.pos.y.max(self.terrain.height(u.pos.x, u.pos.z) - u.belly() + 0.5);
                 continue;
             }
+            if let Some(Dock::Enter(k)) = self.units[i].dock { self.enter(i, k); continue; }
             // The player's tank feels the ground all the time. The others make do with
             // the original's ten times a second.
             let feel = i == 0 || (self.tick + self.units[i].id as u64).is_multiple_of(TICK);
@@ -1197,21 +1209,67 @@ impl World {
         if ready { self.fire(i, None, ev); }
     }
 
-    /// Lets tanks out of their bases, one to a door.
+    /// Where a door's inside point is, and which way leads out; none once its
+    /// part of the base has fallen.
+    fn doorway(&self, k: usize) -> Option<(Vec3, Vec3)> {
+        let d = self.doors.get(k)?;
+        let b = self.unit(d.base).filter(|b| b.stands(d.section))?;
+        let (inside, outside) = (b.to_world(d.inside), b.to_world(d.outside));
+        Some((inside, (vec3(outside.x - inside.x, 0.0, outside.z - inside.z)).normalize_or(forward(b.yaw, 0.0))))
+    }
+
+    /// Runs a tank straight at a door's inside point, slower the nearer it gets,
+    /// and has the door shut behind it.
+    fn enter(&mut self, i: usize, k: usize) {
+        let Some((inside, out)) = self.doorway(k) else { return };
+        let shut = (self.tick / TICK + self.units[i].id as u64).is_multiple_of(8);
+        let u = &mut self.units[i];
+        u.stall = (u.stall - DT).max(0.0);
+        let to = inside - u.pos;
+        let dir = to.normalize_or_zero();
+        let pace = u.vel.dot(dir);
+        // A twentieth of the way each tenth of a second, gaining no faster than
+        // 31 m/s each second; drifting sideways dies away.
+        let want = (0.5 * to.length()).min(u.top_speed());
+        let pace = if pace <= want { (pace + 31.25 * DT).min(want) } else { want };
+        u.vel = (u.vel - dir * u.vel.dot(dir)) * 0.85f32.powf(DT * 10.0) + dir * pace;
+        let ease = |v: f32, by: f32| v - v.clamp(-by * DT, by * DT);
+        // Lines up with the door, three degrees each second.
+        let off = (u.yaw - out.x.atan2(out.z) + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+        u.yaw += ease(off, 0.0524) - off;
+        (u.pitch, u.roll, u.spin) = (ease(u.pitch, 0.0873), ease(u.roll, 0.0873), Vec2::ZERO);
+        u.pos += u.vel * DT;
+        u.pos.y = u.pos.y.max(self.terrain.height(u.pos.x, u.pos.z) - u.belly() + 0.5);
+        if shut && (u.pos.x - inside.x).hypot(u.pos.z - inside.z) < 4.6875 { self.doors[k].closing = true; }
+    }
+
+    /// Whether a unit is on its way in by a door.
+    fn coming(&self, id: u32, k: usize) -> bool { self.unit(id).is_some_and(|u| u.dock.is_some_and(|d| d.door() == k)) }
+
+    /// Lets tanks out of their bases and into them, one to a door.
     fn run_doors(&mut self) {
         for k in 0..self.doors.len() {
-            let d = &self.doors[k];
-            let Some(b) = self.units.iter().find(|u| u.id == d.base) else { continue };
-            if !b.stands(d.section) { continue; }
-            let (inside, outside) = (b.to_world(d.inside), b.to_world(d.outside));
-            let out = (vec3(outside.x - inside.x, 0.0, outside.z - inside.z)).normalize_or(forward(b.yaw, 0.0));
+            let queue: Vec<u32> = self.doors[k].queue.iter().copied().filter(|&id| self.coming(id, k)).collect();
+            let docking = self.doors[k].user.is_some_and(|id| self.coming(id, k));
+            self.doors[k].queue = queue;
+            let Some((inside, out)) = self.doorway(k) else { continue };
+            let Some(b) = self.unit(self.doors[k].base) else { continue };
             let (name, team) = (b.name.clone(), b.team);
             let next = if self.tick.is_multiple_of(16 * TICK) { self.parked.iter().find(|u| u.team == team && u.base.as_ref() == Some(&name) && self.leaves(u)).map(|u| u.id) } else { None };
             let d = &mut self.doors[k];
             match d.user {
-                // The queue is looked at every 1.6 seconds.
-                None => d.user = next,
-                Some(_) if d.closing => { d.open -= DT / 2.5; if d.open <= 0.0 { (d.open, d.closing, d.user) = (0.0, false, None); } }
+                // Whoever waits to get in comes first; who wants out is looked
+                // for every 1.6 seconds.
+                None => d.user = if d.queue.is_empty() { next } else { Some(d.queue.remove(0)) },
+                Some(id) if d.closing => {
+                    d.open -= DT / 2.5;
+                    if d.open <= 0.0 {
+                        (d.open, d.closing, d.user) = (0.0, false, None);
+                        if docking { self.take_in(id); }
+                    }
+                }
+                // Stays open until the tank is all but in.
+                Some(_) if docking => d.open = (d.open + DT / 2.5).min(1.0),
                 Some(id) if d.open < 1.0 => {
                     d.open += DT / 2.5;
                     if d.open >= 1.0 && let Some(i) = self.parked.iter().position(|u| u.id == id) {
@@ -1225,8 +1283,8 @@ impl World {
                 Some(id) => d.closing = self.units.iter().find(|u| u.id == id).is_none_or(|u| u.leaving <= 0.0),
             }
             // Someone else may have gone out meanwhile.
-            let d = &mut self.doors[k];
-            if d.open == 0.0 && !d.closing && let Some(id) = d.user && !self.parked.iter().any(|u| u.id == id) { d.user = None; }
+            let d = &self.doors[k];
+            if d.open == 0.0 && !d.closing && let Some(id) = d.user && !self.coming(id, k) && !self.parked.iter().any(|u| u.id == id) { self.doors[k].user = None; }
         }
         // No two doors for one tank.
         let mut taken = HashSet::new();
@@ -1262,7 +1320,6 @@ impl World {
     }
 
     fn clear_up(&mut self, ev: &mut Vec<Event>) {
-        self.take_in();
         let mine = self.units[0].team;
         for i in (0..self.units.len()).rev() {
             if self.units[i].alive() || (i == 0 && self.fallen.is_some()) { continue; }
