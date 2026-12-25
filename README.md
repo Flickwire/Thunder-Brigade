@@ -1,11 +1,11 @@
-<p align="center"><img src="docs/banner.png" alt="Thunder Brigade: unofficial native remake of the 1998 hovertank game, for Linux, SteamOS and Steam Deck"></p>
+<p align="center"><img src="docs/banner.png" alt="Thunder Brigade: unofficial native remake of the 1998 hovertank game, for Linux, SteamOS, Steam Deck and Windows"></p>
 
 <h1 align="center">Thunder Brigade</h1>
 
 <p align="center"><b>Play the 1998 hovertank game <i>Thunder Brigade</i> natively on Linux, SteamOS and Steam Deck.</b><br>
-No Wine, no Proton, no Windows. Bring your own copy, from the original CD or the ZOOM Platform release.</p>
+No Wine, no Proton, and an early Windows build. Bring your own copy, from the original CD or the ZOOM Platform release.</p>
 
-<p align="center"><img src="docs/gameplay.webp" alt="Gameplay: hovertank battles on Enora, Yazz and Aquarion" width="720"></p>
+<p align="center"><img src="docs/gameplay.webp" alt="Gameplay: hovertank battles on Aquarion, Flonares and Yazz" width="720"></p>
 
 Remember *Thunder Brigade*, by Bluemoon Interactive, published by Interactive
 Magic and later sold by Midas in budget double packs? This is a fan-made engine,
