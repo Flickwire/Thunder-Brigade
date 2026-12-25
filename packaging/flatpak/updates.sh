@@ -30,5 +30,15 @@ site)
     flatpak build-update-repo --title="Thunder Brigade" --default-branch="${ref##*/}" "${sign[@]}" "$repo"
     mkdir -p "$3"
     cp -r "$repo" "$3/repo"
+    # Adding this repository by name lets app stores show the game and update it.
+    # They leave out what was installed from a file alone.
+    key=$(gpg --batch --export "$id" | base64 -w0)
+    about="Title=Thunder Brigade
+Url=$url/
+Homepage=https://github.com/Flickwire/Thunder-Brigade
+Icon=https://raw.githubusercontent.com/Flickwire/Thunder-Brigade/main/packaging/thunder-brigade.png
+GPGKey=$key"
+    printf '[Flatpak Repo]\n%s\nComment=Unofficial engine for the 1998 hovertank game\nDefaultBranch=%s\n' "$about" "${ref##*/}" > "$3/thunderbrigade.flatpakrepo"
+    printf '[Flatpak Ref]\n%s\nName=%s\nBranch=%s\nIsRuntime=false\nSuggestRemoteName=thunderbrigade\nRuntimeRepo=https://dl.flathub.org/repo/flathub.flatpakrepo\n' "$about" "$app" "${ref##*/}" > "$3/thunderbrigade.flatpakref"
     echo '<!doctype html><meta charset="utf-8"><title>Thunder Brigade</title><meta http-equiv="refresh" content="0; url=https://github.com/Flickwire/Thunder-Brigade"><a href="https://github.com/Flickwire/Thunder-Brigade">Thunder Brigade</a>' > "$3/index.html" ;;
 esac

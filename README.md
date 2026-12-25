@@ -46,11 +46,9 @@ Played on a ROG Ally with Bazzite, from the Flatpak and the ZOOM installer: a st
 120 frames a second, with sound, films and controls all working. Not yet tried on a
 Steam Deck; please say how it goes.
 
-The easiest way is the Flatpak. In desktop mode, download
-`thunder-brigade-linux-x86_64.flatpak` from [Releases](../../releases) into
-*Downloads*, then in Konsole:
+The easiest way is the Flatpak. In desktop mode, in Konsole:
 
-    flatpak install --user ~/Downloads/thunder-brigade-linux-x86_64.flatpak
+    flatpak install https://flickwire.github.io/Thunder-Brigade/thunderbrigade.flatpakref
     flatpak run io.github.flickwire.ThunderBrigade import ~/Downloads/your-copy.exe
 
 Then in Steam use *Add a Non-Steam Game*, pick *Thunder Brigade*, leave Proton off
@@ -68,7 +66,8 @@ unpacked game, and your campaign and saves in the folder `player`, are in
 beside it in `config/thunder-brigade`.
 
 It updates along with your other Flatpaks, in the system's app store or with
-`flatpak update`.
+`flatpak update`. If you installed it from a downloaded `.flatpak` file, app stores may
+not show it: uninstall it and install it as above. Your copy and campaign stay.
 
 Without Flatpak, import your copy in desktop mode, then use *Add a Non-Steam Game*
 and pick `thunder-brigade`. Leave Proton off and use Steam's *Gamepad* template.
