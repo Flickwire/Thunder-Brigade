@@ -208,8 +208,12 @@ impl Holo {
                     if !Career::exists() { return Ok(Some(Go::Main)); }
                 } else if nav.ok {
                     sound("WrapperMenuSelect");
-                    *k.career = Career::new(name.trim());
+                    let new = Career::new(name.trim());
                     self.over = None;
+                    // The automatic save is overwritten at once, as in the
+                    // original, so what was won is put among the saves first.
+                    k.shelf.keep(k.career)?;
+                    *k.career = new;
                     k.career.save()?;
                 }
             }

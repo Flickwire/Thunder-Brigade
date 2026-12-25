@@ -58,6 +58,8 @@ impl Career {
             if !a.medal.is_empty() && !self.medals.contains(&a.medal) { self.medals.push(a.medal.clone()); }
         }
     }
+    /// Whether anything would be lost by starting over.
+    pub fn begun(&self) -> bool { self.done > 0 || !self.rank.is_empty() || !self.medals.is_empty() }
     /// Goes back to the last mission, as if it had never been won.
     pub fn step_back(&mut self) {
         if self.done == 0 { return; }
