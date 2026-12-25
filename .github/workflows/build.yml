@@ -73,17 +73,24 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
+      - run: sudo apt-get update && sudo apt-get install -y flatpak ostree
+      - env:
+          KEY: ${{ secrets.FLATPAK_SIGNING_KEY }}
+        run: packaging/flatpak/updates.sh sign thunder-brigade-linux-x86_64.flatpak
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           NOTES: Unofficial native builds for Linux and Windows. You need your own copy of the game; see the README.
         # The release already exists if it was made on the website.
         run: |
-          sha256sum thunder-brigade-* > SHA256SUMS
+          sha256sum thunder-brigade-*.* > SHA256SUMS
           gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --draft --title "Thunder Brigade $GITHUB_REF_NAME" --notes "$NOTES"
-          gh release upload "$GITHUB_REF_NAME" thunder-brigade-* SHA256SUMS --clobber
+          gh release upload "$GITHUB_REF_NAME" thunder-brigade-*.* SHA256SUMS --clobber
           gh release edit "$GITHUB_REF_NAME" --draft=false
+          gh workflow run updates.yml --ref main || echo "The update site was not refreshed"

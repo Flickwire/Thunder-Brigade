@@ -1,0 +1,42 @@
+# Puts the newest full release where installed Flatpaks look for updates. Apart from
+# the build, as GitHub only lets the main branch change the website. Pre-releases are
+# left out. It needs Pages set to "GitHub Actions" and the FLATPAK_SIGNING_KEY secret.
+name: Updates
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: updates
+jobs:
+  site:
+    runs-on: ubuntu-latest
+    outputs:
+      made: ${{ steps.site.outputs.made }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y flatpak ostree
+      - id: site
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ secrets.FLATPAK_SIGNING_KEY }}
+        run: |
+          gh release download --pattern thunder-brigade-linux-x86_64.flatpak
+          packaging/flatpak/updates.sh site thunder-brigade-linux-x86_64.flatpak site
+          if [ -d site ]; then echo made=yes >> "$GITHUB_OUTPUT"; fi
+      - if: steps.site.outputs.made
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+  publish:
+    needs: site
+    if: needs.site.outputs.made
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - id: pages
+        uses: actions/deploy-pages@v4
