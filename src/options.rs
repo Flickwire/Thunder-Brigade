@@ -9,6 +9,16 @@ use thunder_brigade::input::Intent;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Layout { #[default] Wasd, Original }
 
+/// How finely the ground is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Detail { Low, Medium, #[default] High }
+
+/// The sizes the world can be drawn at in a window of this one, besides its own:
+/// the same shape, and lower.
+pub fn modes((w, h): (u32, u32)) -> impl Iterator<Item = (u32, u32)> {
+    [1080, 800, 720, 600, 480].into_iter().filter(move |&m| m < h).map(move |m| ((w as f32 * (m as f32 / h as f32)).round() as u32, m))
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
@@ -17,6 +27,9 @@ pub struct Options {
     /// Whether briefings are read aloud.
     pub read_aloud: bool,
     pub layout: Layout,
+    pub detail: Detail,
+    /// The height the world is drawn at, or 0 for the window's own.
+    pub video: u32,
     /// Speeds of the mouse and the stick, 50 being the usual, and how much to add
     /// to the stick's own dead zone.
     pub mouse: u8, pub stick: u8, pub dead: u8,
@@ -26,7 +39,7 @@ pub struct Options {
 }
 
 impl Default for Options {
-    fn default() -> Self { Options { effects: 100, music: 100, voice: 100, read_aloud: true, layout: Layout::Wasd, mouse: 50, stick: 50, dead: 0, invert: false, joystick: true, fullscreen: true, scenario: "single player scenarios/venetrop domination".into(), difficulty: 2 } }
+    fn default() -> Self { Options { effects: 100, music: 100, voice: 100, read_aloud: true, layout: Layout::Wasd, detail: Detail::High, video: 0, mouse: 50, stick: 50, dead: 0, invert: false, joystick: true, fullscreen: true, scenario: "single player scenarios/venetrop domination".into(), difficulty: 2 } }
 }
 
 /// Writes a file so that a crash or a full disk can't leave half of one.
@@ -58,7 +71,7 @@ impl Options {
 /// Something the player can ask for with a key or from the menu bar.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Act {
-    Bar, Save, Load, Restart, Pause, Finish, Summary, Exit, View, Map, Volume, Fullscreen, Joystick, Stick, Keys(Layout), Mouse, Weapon(usize), Order(usize), Help, Sensors, Target,
+    Bar, Save, Load, Restart, Pause, Finish, Summary, Exit, View, Map, Volume, Fullscreen, Joystick, Stick, Keys(Layout), Detail(Detail), Video(u32), Mouse, Weapon(usize), Order(usize), Help, Sensors, Target,
     /// The next or the last weapon, and switching the mouse on and off.
     Step(i32), Aim,
     /// Skipping a mission, first asked and then done.
@@ -156,9 +169,14 @@ mod tests {
         assert_eq!((i.aim_rate, i.drive), (vec2(0.0, 1.0), vec2(-1.0, 0.0)));
     }
     #[test]
+    fn video_modes_keep_the_windows_shape() {
+        assert_eq!(modes((2560, 1440)).collect::<Vec<_>>(), [(1920, 1080), (1422, 800), (1280, 720), (1067, 600), (853, 480)]);
+        assert_eq!(modes((1280, 800)).collect::<Vec<_>>(), [(1152, 720), (960, 600), (768, 480)]);
+    }
+    #[test]
     fn old_and_odd_settings_still_load() {
         let o: Options = serde_json::from_str::<Options>(r#"{"music": 250, "difficulty": 9, "layout": "Original", "later": 1}"#).unwrap().tidy();
-        assert_eq!((o.music, o.effects, o.difficulty, o.layout), (100, 100, 4, Layout::Original));
+        assert_eq!((o.music, o.effects, o.difficulty, o.layout, o.detail, o.video), (100, 100, 4, Layout::Original, Detail::High, 0));
         assert_eq!(serde_json::from_str::<Options>(&serde_json::to_string(&o).unwrap()).unwrap(), o);
         assert!((Options::pace(50) - 1.0).abs() < 1e-6 && Options::pace(100) == 4.0);
     }

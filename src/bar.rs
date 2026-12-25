@@ -1,6 +1,7 @@
 //! The menu bar over a battle, and the windows that open from it.
-use crate::{hud::Pen, nav::{Hands, Nav, edit}, options::{Act, Layout, Options}, pages::{self, INK, Inserts, Laid, inside, lay, panel, plain, window}, saves::{Head, NAME}};
+use crate::{hud::Pen, nav::{Hands, Nav, edit}, options::{Act, Detail, Layout, Options, modes}, pages::{self, INK, Inserts, Laid, inside, lay, panel, plain, window}, saves::{Head, NAME}};
 use glam::{Vec2, Vec4, vec2, vec4};
+use std::borrow::Cow;
 use thunder_brigade::assets::page::{BACK, Bit, Book, EXIT, Element, LOAD, NEXT, Page, REPLAY, SAVE, What};
 
 const FONT: &str = "BigHudFont";
@@ -15,27 +16,33 @@ pub enum Ask { Do(Act), Save(String), Open(Head), Again, Leave, Next }
 
 /// What the menus depend on.
 #[derive(Default)]
-pub struct State { pub training: bool, pub done: bool, pub wingmen: bool, pub map: bool, pub guns: Vec<usize> }
+pub struct State { pub training: bool, pub done: bool, pub wingmen: bool, pub map: bool, pub guns: Vec<usize>, pub size: (u32, u32) }
 
-pub struct Item { text: &'static str, key: &'static str, act: Option<Act>, on: bool, mark: &'static str, sub: Vec<Item> }
+pub struct Item { text: Cow<'static, str>, key: &'static str, act: Option<Act>, on: bool, mark: &'static str, sub: Vec<Item> }
 
-fn item(l: Layout, text: &'static str, act: Act, on: bool) -> Item { Item { text, key: l.label(act), act: Some(act), on, mark: "", sub: vec![] } }
+fn item(l: Layout, text: &'static str, act: Act, on: bool) -> Item { Item { text: text.into(), key: l.label(act), act: Some(act), on, mark: "", sub: vec![] } }
 fn marked(i: Item, mark: &'static str, on: bool) -> Item { Item { mark: if on { mark } else { "" }, ..i } }
-/// Something the original has and this doesn't.
-fn missing(text: &'static str) -> Item { Item { text, key: "", act: None, on: false, mark: MORE, sub: vec![] } }
+/// An item that opens a list of its own.
+fn more(text: &'static str, sub: Vec<Item>) -> Item { Item { text: text.into(), key: "", act: None, on: true, mark: MORE, sub } }
 
 pub fn menus(s: &State, o: &Options) -> Vec<(&'static str, Vec<Item>)> {
     let i = |text, act, on| item(o.layout, text, act, on);
     let mut game = vec![i("Exit", Act::Exit, true)];
     if !s.training { game.splice(0..0, [i("Save", Act::Save, true), i("Load", Act::Load, true), i("Restart", Act::Restart, true), i("Pause", Act::Pause, true), i("Finish Mission", Act::Finish, s.done), i("Summary", Act::Summary, true)]); }
     let keys = [("Original", Layout::Original), ("WASD", Layout::Wasd)].map(|(t, l)| marked(i(t, Act::Keys(l), true), DOT, o.layout == l));
+    let detail = [("Low", Detail::Low), ("Medium", Detail::Medium), ("High", Detail::High)].map(|(t, v)| marked(i(t, Act::Detail(v), true), DOT, o.detail == v));
+    // The window's own size first, which also stands for any that is no smaller.
+    let video = [(s.size, 0)].into_iter().chain(modes(s.size).map(|m| (m, m.1))).map(|((w, h), v)| {
+        let text = format!("{w}x{h}").into();
+        marked(Item { text, ..i("", Act::Video(v), true) }, DOT, o.video == v || (v == 0 && o.video >= s.size.1))
+    }).collect();
     let mut v = vec![
         ("Game", game),
         ("View", vec![i("Toggle View", Act::View, true), i("Toggle Map", Act::Map, s.map)]),
         ("Options", vec![
-            i("Volume", Act::Volume, true), missing("Detail Level"), missing("Video Mode"), marked(i("Fullscreen", Act::Fullscreen, true), TICK, o.fullscreen),
+            i("Volume", Act::Volume, true), more("Detail Level", detail.into()), more("Video Mode", video), marked(i("Fullscreen", Act::Fullscreen, true), TICK, o.fullscreen),
             i("Joystick Options", Act::Joystick, true), marked(i("Use Joystick", Act::Stick, true), TICK, o.joystick),
-            Item { text: "Keyboard", key: "", act: None, on: true, mark: MORE, sub: keys.into() }, i("Mouse Options", Act::Mouse, true),
+            more("Keyboard", keys.into()), i("Mouse Options", Act::Mouse, true),
         ]),
         ("Weapon", ["Rockets", "Rail Gun", "Missiles", "Plasma", "Designator", "Mines"].into_iter().enumerate().map(|(n, t)| i(t, Act::Weapon(n), s.guns.contains(&n))).collect()),
     ];
@@ -110,8 +117,8 @@ impl Front {
 /// Where a list of items is drawn: its panel, where names start and where keys do.
 struct Place { r: [f32; 4], text: f32, key: f32 }
 fn place(d: &Pen, x: f32, y: f32, items: &[Item]) -> Place {
-    let w = |f: fn(&Item) -> &'static str| items.iter().map(|i| d.a.width(FONT, f(i))).fold(0.0, f32::max);
-    let (names, keys) = (w(|i| i.text), w(|i| i.key));
+    let w = |f: fn(&Item) -> &str| items.iter().map(|i| d.a.width(FONT, f(i))).fold(0.0, f32::max);
+    let (names, keys) = (w(|i| &i.text), w(|i| i.key));
     let text = x + 17.0;
     let key = text + names + if keys > 0.0 { 7.0 } else { 0.0 };
     Place { r: [x, y, key + keys + 15.0 - x, items.len() as f32 * ROW + 5.0], text, key }
@@ -161,7 +168,8 @@ fn steer(mut b: Bar, menus: &[(&'static str, Vec<Item>)], nav: &Nav, places: imp
         let i = &menus[b.menu].1[i];
         if !i.on { return (Some(b), None); }
         if i.sub.is_empty() { return (None, i.act); }
-        match b.sub { Some(s) => return (None, i.sub[s].act), None => b.sub = Some(0) }
+        // The window, and with it the list of sizes, can change while open.
+        match b.sub { Some(s) => return (None, i.sub.get(s).and_then(|i| i.act)), None => b.sub = Some(0) }
     }
     (Some(b), None)
 }
@@ -175,7 +183,7 @@ fn draw_bar(d: &mut Pen, wide: f32, menus: &[(&'static str, Vec<Item>)], b: Bar)
         for (i, it) in items.iter().enumerate() {
             let y = p.r[1] + 3.0 + i as f32 * ROW;
             let c = match (it.on, Some(i) == pick) { (true, true) => Vec4::ONE, (true, _) => INK, (_, true) => vec4(1.0, 1.0, 1.0, 0.5), _ => FAINT };
-            d.text(FONT, p.text, y, it.text, c);
+            d.text(FONT, p.text, y, &it.text, c);
             d.text(FONT, p.key, y, it.key, c);
             match it.mark { "" => {} MORE => d.text(FONT, p.r[0] + p.r[2] - 14.0, y, MORE, c), m => d.aligned(FONT, p.text, y, 1.0, m, c) }
         }
@@ -353,7 +361,7 @@ mod tests {
         assert_eq!(names(&State::default()), ["Game", "View", "Options", "Weapon", "Misc"]);
         assert_eq!(names(&State { wingmen: true, ..Default::default() })[4], "Wingmen");
         let m = menus(&State { training: true, ..Default::default() }, &Options::default());
-        assert_eq!(m[0].1.iter().map(|i| i.text).collect::<Vec<_>>(), ["Exit"]);
+        assert_eq!(m[0].1.iter().map(|i| &*i.text).collect::<Vec<_>>(), ["Exit"]);
         let m = all();
         assert_eq!(m[3].1.iter().map(|i| i.on).collect::<Vec<_>>(), [false, true, true, false, false, false]);
         assert!(!m[0].1[4].on && menus(&State { done: true, ..Default::default() }, &Options::default())[0].1[4].on);

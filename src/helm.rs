@@ -1,6 +1,6 @@
 //! Between the player's hands and the battle: keys and buttons, the menu bar and
 //! its windows, saving, and the report at the end.
-use crate::{Shell, bar::{Ask, Dials, Front, State, Window}, hud::Pen, map::Map, menu::{Career, Kind, short}, mixer::Audio, nav::{Hands, Nav}, options::{Act, Layout, Options, PAD, WASD_HELP}, report::{self, Extra}, saves::{Battle, Head, Ratings, Resume, Shelf, sum}};
+use crate::{Shell, bar::{Ask, Dials, Front, State, Window}, hud::Pen, map::Map, menu::{Career, Kind, short}, mixer::Audio, nav::{Hands, Nav}, options::{Act, Detail, Layout, Options, PAD, WASD_HELP}, report::{self, Extra}, saves::{Battle, Head, Ratings, Resume, Shelf, sum}};
 use glam::{Vec2, vec2};
 use sdl3::{event::Event as Sdl, mouse::MouseButton};
 use thunder_brigade::{assets::{page::Book, scenario::Bonus, source::Source}, input::{Intent, PadState, deadzone}, sim::{Outcome, Score, World}};
@@ -51,6 +51,8 @@ impl<'a> Helm<'a> {
     /// The battle stands still while a window is open.
     pub fn paused(&self) -> bool { !self.front.windows.is_empty() || (self.halt && self.front.open()) }
     pub fn open(&self) -> bool { self.front.open() }
+    /// How the world is to be drawn.
+    pub fn looks(&self) -> (Detail, u32) { (self.options.detail, self.options.video) }
     pub fn original(&self) -> bool { self.options.layout == Layout::Original }
     pub fn ask(&mut self, a: Act) { self.asks.push(Ask::Do(a)); }
     fn training(&self) -> bool { self.sortie.mission == "training" }
@@ -171,6 +173,8 @@ impl<'a> Helm<'a> {
             Act::Fullscreen => self.options.fullscreen = !self.options.fullscreen,
             Act::Stick => { self.options.joystick = !self.options.joystick; return Some(Deed::Tell(if self.options.joystick { "Joystick" } else { "Keyboard" })); }
             Act::Keys(l) => self.options.layout = l,
+            Act::Detail(v) => self.options.detail = v,
+            Act::Video(v) => self.options.video = v,
             Act::Aim => self.aim = !self.aim,
             Act::Weapon(k) => self.keys.pick = Some(k),
             Act::Step(n) => self.keys.weapon_step = n,
@@ -234,7 +238,7 @@ impl<'a> Helm<'a> {
     /// Draws the bar or the top windows, and works them.
     pub fn draw(&mut self, sh: &Shell, d: &mut Pen, wide: f32, w: &World, map: bool) {
         let playing = w.outcome == Outcome::Playing;
-        let s = State { training: self.training(), done: w.may_finish() && playing, wingmen: w.mission.units.iter().any(|u| u.wingman), map: playing, guns: w.player().guns.iter().map(|g| g.kind).collect() };
+        let s = State { training: self.training(), done: w.may_finish() && playing, wingmen: w.mission.units.iter().any(|u| u.wingman), map: playing, guns: w.player().guns.iter().map(|g| g.kind).collect(), size: sh.window.size_in_pixels() };
         let nav = std::mem::take(&mut self.nav);
         let was = self.front.open();
         (d.dx, d.dy) = (0.0, 0.0);
