@@ -38,7 +38,7 @@ the films; install it and import again to add them.
     ./thunder-brigade
 
 Installers and CD images are unpacked to `~/.local/share/thunder-brigade`
-without being run. An installed folder is read where it is.
+without being run. Your campaign, saves and scenarios are there too, in `player`. An installed folder is read where it is.
 
 ### Steam Deck, ROG Ally and other handhelds
 
@@ -63,7 +63,7 @@ SD card, first let it read that folder:
     flatpak override --user --filesystem=/run/media:ro io.github.flickwire.ThunderBrigade
 
 The CD's films are converted as it's imported; the Flatpak has FFmpeg already. The
-unpacked game and your campaign are in
+unpacked game, and your campaign and saves in the folder `player`, are in
 `~/.var/app/io.github.flickwire.ThunderBrigade/data/thunder-brigade`, and settings
 beside it in `config/thunder-brigade`.
 
@@ -106,6 +106,19 @@ ones in use.
 On the map, click a wingman or their status line, then a target, a place to fly to, or
 your own symbol to call them back. A click on the small view closes the map.
 
+### Scenario editor
+
+*Single Scenario*, *Edit Scenario* opens the selected scenario. *File*, *New* starts one on
+any of the planets. It has the original's menus and keys, and also:
+
+- **R** and **Shift+R** turn a building or your own tank.
+- Nothing is lost: triggers, briefings and comments in a file stay as they are. The
+  original's editor drops them.
+
+Your scenarios are `.sce` files in the folder `player/scenarios`, beside the unpacked game.
+To play one that somebody else made, put it there. Saving never changes your copy of
+the game: a scenario with the same name as one of its own is used instead.
+
 ### Accessibility
 
 Under *Options*, *Accessibility* in the menu bar, all off to begin with:
@@ -129,7 +142,7 @@ open the program. In a terminal, it's the same as on Linux:
 
 The prompt comes back at once, so wait for the line that starts with *Ready*.
 Settings are kept in `%APPDATA%\thunder-brigade`, and the unpacked game and your
-campaign in `%LOCALAPPDATA%\thunder-brigade`.
+campaign, in the folder `player`, in `%LOCALAPPDATA%\thunder-brigade`.
 
 **Not yet tried on real Windows.** It has been run under Wine, with software
 rendering: importing, the menu and a mission work there. Real graphics drivers,
@@ -144,9 +157,10 @@ rules and numbers. It hasn't been played widely yet, so expect rough edges.
 | Works | Missing or different |
 | --- | --- |
 | All 12 planets, tanks, buildings with working doors and turrets | |
-| 30-mission campaign with ranks and medals, 8 single scenarios including instant action | Multiplayer, scenario editor |
+| 30-mission campaign with ranks and medals, 8 single scenarios including instant action | Multiplayer |
 | Mission scripts, enemy commanders, wingmen with orders, all six weapons | |
 | The original's menus, voiced briefings and debriefings, map view, guided training | Controller buttons are rebound in Steam |
+| Scenario editor, with scenarios that also work in the original | Editing multiplayer scenarios |
 | Saving in battle, scenario ratings, volumes, and the original's key layout | Saves from the original can't be loaded |
 | Original sound effects, speech and music | |
 | Company logos, intro and ending films | Those on the original CD need [FFmpeg](https://ffmpeg.org) when you import it |
