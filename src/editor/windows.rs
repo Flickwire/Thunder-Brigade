@@ -328,7 +328,8 @@ impl Form {
         if nav.key == Some(Keycode::Delete) && self.at < self.text.len() { self.text.remove(self.at); }
         // The fonts only have the characters of western Europe, and a scenario
         // file has no way to hold a backslash.
-        for c in nav.text.chars().chain(nav.ok.then_some('\n')).filter(|&c| (c == '\n' || !c.is_control()) && (c as u32) < 256 && c != '\\') {
+        // A controller can't take a line break away again, so it mustn't put one in.
+        for c in nav.text.chars().chain((nav.ok && !nav.pad.2).then_some('\n')).filter(|&c| (c == '\n' || !c.is_control()) && (c as u32) < 256 && c != '\\') {
             if self.text.len() < LONGEST { self.text.insert(self.at, c); self.at += 1; }
         }
         self.at = (self.at as i32 + nav.x).clamp(0, self.text.len() as i32) as usize;
@@ -457,9 +458,13 @@ fn summary(cx: &mut Cx, book: &Book, fill: &Inserts, table: &mut bool) -> Step {
     Step::Stay
 }
 
+/// The name of the information page about a kind of object. Command centres' go
+/// by their initials.
+fn page_of(kind: &str) -> String { format!("{}Info", kind.replace("Command", "CC")) }
+
 /// The information page about a kind of object, and where its model goes.
 fn info(cx: &mut Cx, book: &Book, kind: &str) -> (Step, Option<(String, [f32; 4])>) {
-    let Some(page) = book.find(&format!("{kind}Info")).map(|p| &book.pages[p]) else { return (Step::Close, None) };
+    let Some(page) = book.find(&page_of(kind)).map(|p| &book.pages[p]) else { return (Step::Close, None) };
     let l = lay(book, page, cx.d.a, &Inserts::new());
     // The model's own rectangle reaches below its picture, and may below the text.
     let tall = page.elements.iter().enumerate().filter(|(_, e)| !matches!(e.what, What::Model(_))).filter_map(|(i, _)| l.rect(i)).map(|r| r[1] + r[3]).fold(0.0, f32::max);
@@ -546,6 +551,22 @@ mod tests {
         fn types(&mut self, t: &str) { self.frame(Nav { text: t.into(), ..Default::default() }); }
         fn click(&mut self, x: f32, y: f32) -> Option<Said> { self.hands.at = vec2(x, y); self.frame(Nav { moved: true, click: true, ..Default::default() }) }
         fn names(&self) -> Vec<String> { match &self.w.open.last().unwrap().kind { Kind::Files(f) => f.rows.iter().map(|r| r.0.clone()).collect(), _ => vec![] } }
+    }
+    #[test]
+    fn a_controller_leaves_the_description_as_it_was() {
+        let (_, src) = copy("pad-box");
+        let mut s = Screen::new(src);
+        s.show(Sheet::Options);
+        s.y(-1);
+        assert!(s.w.typing());
+        // A puts no line break in; B leaves the box, and then the window.
+        s.frame(Nav { ok: true, pad: (0, 0, true, false), ..Default::default() });
+        assert!(s.w.typing());
+        s.back();
+        assert!(!s.w.typing() && s.w.open());
+        for _ in 0..9 { s.y(1); }
+        s.ok();
+        assert!(!s.w.open() && s.draft.rules().description == "d" && s.draft.rules().regen_tanks == Draft::parse(SCE).unwrap().rules().regen_tanks);
     }
     fn saved(s: Option<Said>) -> String { match s { Some(Said::Saved(n)) => n, _ => panic!("not saved") } }
 
@@ -730,7 +751,7 @@ mod tests {
         let wrapper = thunder_brigade::assets::cach::Archive::parse(src.read("wrapper.dat").unwrap()).unwrap();
         for p in PICTURES { assert!(wrapper.names.contains_key(p), "{p}"); }
         let book = Book::parse(&wrapper).unwrap();
-        for k in ["UTB", "TTH+", "UTS1+", "MTurret", "TSpaceship"] { assert!(book.find(&format!("{k}Info")).is_some(), "{k}"); }
+        for k in ["UTB", "TTH+", "UTS1+", "MTurret", "TSpaceship", "UCommand"] { assert!(book.find(&page_of(k)).is_some(), "{k}"); }
         assert!(book.find("WrapperScenarioSummary").is_some() && book.find("WrapperScenarioSummary1").is_some());
         for f in scenarios(&src, List::New).into_iter().chain(scenarios(&src, List::Load)) { open(&src, &f.1).unwrap(); }
     }

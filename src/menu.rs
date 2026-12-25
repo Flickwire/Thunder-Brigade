@@ -170,6 +170,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
     let mut tune = 0;
     sh.sdl.mouse().set_relative_mouse_mode(&sh.window, false);
     let typing = sh.video.text_input();
+    let mut hidden = false;
     let mut hands = Hands::new(sh.read_pad(&mut Default::default()));
     let (mut loaded, mut atlas, mut models) = ((vec![], 0), None::<Atlas>, std::collections::HashMap::<String, (f32, f32, f32, f32)>::new());
     let mut chart = map::Chart::new(&r)?;
@@ -198,7 +199,9 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
                 _ => {}
             }
         }
-        if let Some(p) = sh.read_pad(&mut hands.was) { hands.pad(&mut nav, p); }
+        // With none connected, nothing is held.
+        let pad = sh.read_pad(&mut hands.was).unwrap_or_default();
+        hands.pad(&mut nav, pad);
         // A message has the input to itself until it's put away.
         let (nav, real) = if trouble.is_some() { (Nav::default(), nav) } else { (nav, Nav::default()) };
         let dt = clock.elapsed().as_secs_f32().min(0.1);
@@ -290,6 +293,9 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
             }
         }
         holo::trouble(&mut trouble, &mut d, &real, &hands);
+        // The editor draws a pointer of its own for a controller.
+        let hide = matches!(&at, At::Edit(e) if e.pointing());
+        if hide != hidden { sh.sdl.mouse().show_cursor(!hide); hidden = hide; }
         if asks != typing.is_active(&sh.window) { if asks { typing.start(&sh.window) } else { typing.stop(&sh.window) } }
 
         // A model turns in front of the page, so the page goes far behind it.

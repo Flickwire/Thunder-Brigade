@@ -1,14 +1,15 @@
 //! The scenario editor's screen: a map to put things on, with menus of its own.
 mod menus;
+mod pad;
 mod plan;
 mod windows;
-use crate::{hud::Pen, map::{Chart, cells, pick}, nav::{Hands, Nav}, render::{Batch, Renderer}};
-use glam::{Vec2, vec2};
+use crate::{hud::Pen, map::{Chart, cells}, nav::{Hands, Nav}, render::{Batch, Renderer}};
+use glam::{Vec2, Vec4, vec2};
 use menus::{Act, Open, State};
 use plan::{Carry, Deed, Frame, Grip, Plan, grounds, marks, movable, spots};
 use sdl3::keyboard::Keycode;
 use std::{sync::mpsc, thread};
-use thunder_brigade::assets::{draft::{Draft, Thing, What}, page::Book, planet::Picture, scenario::Scenario, source::Source, ui::Atlas};
+use thunder_brigade::assets::{draft::{Draft, Key, Thing, What}, page::Book, planet::Picture, scenario::Scenario, source::Source, ui::Atlas};
 use windows::{After, Said, Sheet, Windows};
 
 /// What the original allows.
@@ -33,7 +34,7 @@ struct Layers { frame: Frame, spots: Option<Vec<(Vec2, f32)>>, grounds: Vec<Vec<
 
 pub struct Editor { draft: Draft, /// As the title shows it: "Untitled" until it's saved.
     name: String, /// The side being edited.
-    team: u8, windows: Windows, menu: Option<Open>, plan: Plan, disclosed: bool, down: bool,
+    team: u8, windows: Windows, menu: Option<Open>, plan: Plan, disclosed: bool, down: bool, stick: pad::Stick,
     /// The planet, and its picture on its way here and then to the graphics card.
     terrain: String, wait: Option<mpsc::Receiver<Result<Picture, String>>>, picture: Option<Picture>, layers: Option<Layers> }
 
@@ -46,12 +47,13 @@ impl Editor {
         Ok(e)
     }
     fn blank() -> Self {
-        Self { draft: Draft::default(), name: String::new(), team: 0, windows: Windows::default(), menu: None, plan: Plan::new(Vec2::ZERO, None), disclosed: false, down: false, terrain: String::new(), wait: None, picture: None, layers: None }
+        Self { draft: Draft::default(), name: String::new(), team: 0, windows: Windows::default(), menu: None, plan: Plan::new(Vec2::ZERO, None), disclosed: false, down: false, stick: Default::default(), terrain: String::new(), wait: None, picture: None, layers: None }
     }
     /// Starts on a scenario: its pilot is selected, in the middle and of the side to edit.
     fn begin(&mut self, src: &Source, draft: Draft, name: String) {
         let terrain = Scenario::parse(&draft.bytes()).map(|s| s.terrain).unwrap_or_default();
         (self.draft, self.name, self.team, self.menu) = (draft, name, 0, None);
+        self.stick.forget();
         let (land, pilot) = (self.plan.land, self.pilot());
         self.team = self.draft.pilot().0.min(2);
         self.plan = Plan::new(pilot.as_ref().map_or(Vec2::ZERO, |t| cells(t.at)), pilot.map(|t| t.key));
@@ -66,6 +68,8 @@ impl Editor {
     /// The turning model that a window shows, and where.
     pub fn model(&self) -> Option<(String, [f32; 4])> { self.windows.model() }
     pub fn typing(&self) -> bool { self.windows.typing() }
+    /// Whether the controller is what points.
+    pub fn pointing(&self) -> bool { self.stick.on }
     /// Whether the map is there to see.
     pub fn ready(&self) -> bool { self.wait.is_none() && self.picture.is_none() }
 
@@ -119,6 +123,11 @@ impl Editor {
         match key { Some(k) => self.plan.chosen = Some(k), None => self.crowded() }
     }
 
+    /// Turns the pilot or a building by sixteenths, as the pilot's arrow has them.
+    fn turn(&mut self, by: f32) {
+        if let Some(t) = self.chosen().filter(|t| matches!(t.what, What::Pilot | What::Building)) { self.draft.turn(t.key, (((t.dir / 22.5).round() + by) * 22.5).rem_euclid(360.0)); }
+    }
+
     /// Keys that work without the menus. True if it's time to leave.
     fn keys(&mut self, nav: &Nav) -> bool {
         if nav.back {
@@ -133,11 +142,56 @@ impl Editor {
             Some(Keycode::Minus | Keycode::KpMinus) => self.plan.zoom(-1),
             Some(Keycode::Period) => self.plan.centre(&self.draft.things()),
             Some(Keycode::F10) => self.menu = Some(Open { item: Some(0), ..Default::default() }),
-            // In sixteenths, as the pilot's arrow has them.
-            Some(Keycode::R) => if let Some(t) = self.chosen().filter(|t| matches!(t.what, What::Pilot | What::Building)) { self.draft.turn(t.key, (((t.dir / 22.5).round() + if nav.shift { -1.0 } else { 1.0 }) * 22.5).rem_euclid(360.0)); },
+            Some(Keycode::R) => self.turn(if nav.shift { -1.0 } else { 1.0 }),
             _ => if let Some(a) = menus::shortcut(&self.state(), nav) { return self.act(a); },
         }
         false
+    }
+
+    /// What the menus and the map make of one frame's input; `busy` is while a window
+    /// has it. Gives whether it's time to leave, what is pointed at and the pointer.
+    #[allow(clippy::too_many_arguments)]
+    fn input(&mut self, a: &Atlas, nav: &Nav, hands: &Hands, mouse: Pointer, screen: (f32, Vec2), busy: bool, dt: f32) -> (bool, Option<Key>, Pointer) {
+        let (s, d) = screen;
+        self.wake(nav, hands, mouse.at);
+        let mut leave = false;
+        let none = Nav::default();
+        let nav = if busy { &none } else { nav };
+        if busy || self.menu.is_some() { self.stick.forget(); } else { self.roam(hands, dt); }
+        // A controller's pointer is for the map; menus and windows go by its buttons.
+        let mut p = if busy || (self.stick.on && self.menu.is_some()) { Pointer::away() } else if self.stick.on { self.stick.pointer(hands) } else { mouse };
+
+        // The menus come before what is under them.
+        let wide = |t: &str| a.width("SmallFont", t);
+        if let Some(o) = self.menu {
+            if !self.skim(o, hands) {
+                let (next, act) = menus::steer(o, &menus::menus(&self.state()), nav, &p, &wide);
+                self.menu = next;
+                if let Some(a) = act { leave |= self.act(a); }
+            }
+            p = Pointer::away();
+        } else if p.pressed && let Some(menu) = menus::over(&wide, p.at) { self.menu = Some(Open { menu, ..Default::default() }); p = Pointer::away(); }
+        else if !busy {
+            // What the controller put there is dealt with apart.
+            let keys = Nav { x: nav.x - nav.pad.0, y: nav.y - nav.pad.1, back: nav.back && !nav.pad.3, wheel: nav.wheel, key: nav.key, alt: nav.alt, shift: nav.shift, ..Default::default() };
+            leave |= self.keys(&keys);
+            if !self.windows.open() && self.menu.is_none() { leave |= self.buttons(hands, screen, dt); }
+        }
+        // Only now, as a key may have opened a window or a menu.
+        if self.windows.open() || self.menu.is_some() { p = Pointer::away(); }
+
+        let things = self.draft.things();
+        let list = marks(&things, self.team);
+        let f = self.plan.frame(s, d);
+        let under = crate::pages::inside(plan::MAP, p.at) && self.plan.carry.is_none();
+        let hit = under.then(|| self.under(a, &f, &things, &list, p.at - f.from)).flatten();
+        match self.plan.step(&p, &f, &things, self.team, hit, dt) {
+            None => {}
+            Some(Deed::Shift(key, at)) => self.draft.shift(key, file(at)),
+            Some(Deed::Put(at)) => self.put(at),
+            Some(Deed::Info) => { self.act(Act::Info); }
+        }
+        (leave, hit, p)
     }
 
     /// One frame: takes the input, and draws all that goes under the map. Gives the
@@ -166,38 +220,13 @@ impl Editor {
                 Some(Said::Go(what)) => leave = self.go(what),
             }
         }
-        let none = Nav::default();
-        let nav = if busy { &none } else { nav };
-        let mut p = if busy { Pointer::away() } else { Pointer::read(d, nav, hands, self.down) };
+        let mouse = Pointer::read(d, nav, hands, self.down);
         self.down = hands.held;
-
-        // The menus come before what is under them.
-        let wide = |t: &str| a.width("SmallFont", t);
-        if let Some(o) = self.menu {
-            let (next, act) = menus::steer(o, &menus::menus(&self.state()), nav, &p, &wide);
-            self.menu = next;
-            if let Some(a) = act { leave |= self.act(a); }
-            p = Pointer::away();
-        } else if p.pressed && let Some(menu) = menus::over(&wide, p.at) { self.menu = Some(Open { menu, ..Default::default() }); p = Pointer::away(); }
-        else { leave |= self.keys(nav); }
-        // Only now, as a key may have opened a window or a menu.
-        if self.windows.open() || self.menu.is_some() { p = Pointer::away(); }
-
-        let mut things = self.draft.things();
-        let list = marks(&things, self.team);
-        let f = self.plan.frame(d.s, vec2(d.dx, d.dy));
-        let shape = |f: usize| a.frames("MapBitmaps").get(f).copied().unwrap_or_default();
-        let under = crate::pages::inside(plan::MAP, p.at) && self.plan.carry.is_none();
-        let hit = under.then(|| pick(&f.view, &list, p.at - f.from, 0.0, |f| vec2(shape(f).w, shape(f).h), |f, q| a.solid(&shape(f), q))).flatten().and_then(|i| list[i].id);
-        match self.plan.step(&p, &f, &things, self.team, hit, dt) {
-            None => {}
-            Some(Deed::Shift(key, at)) => self.draft.shift(key, file(at)),
-            Some(Deed::Put(at)) => self.put(at),
-            Some(Deed::Info) => { self.act(Act::Info); }
-        }
+        let (went, hit, p) = self.input(a, nav, hands, mouse, (d.s, vec2(d.dx, d.dy)), busy, dt);
+        leave |= went;
 
         // What was done shows at once.
-        things = self.draft.things();
+        let things = self.draft.things();
         let list = marks(&things, self.team);
         let state = self.state();
         let f = self.plan.frame(d.s, vec2(d.dx, d.dy));
@@ -205,9 +234,14 @@ impl Editor {
         menus::bar(d, self.menu);
         self.plan.controls(d, p.at, p.down, state.info);
         let mut on = Pen { dx: d.dx + f.from.x, dy: d.dy + f.from.y, ..pen(d) };
-        self.plan.draw(&mut on, &f, &things, &list, hit.and_then(|k| list.iter().position(|m| m.id == Some(k))), p.at, apart);
+        // What is about to be deleted is lit and named, over a bar that fills.
+        let doomed = self.stick.doomed();
+        let lit = doomed.map(|d| d.0).or(hit).and_then(|k| list.iter().position(|m| m.id == Some(k)));
+        self.plan.draw(&mut on, &f, &things, &list, lit, p.at, apart);
+        if let Some((_, part)) = doomed { on.rect(53.0 - f.from.x, 431.0 - f.from.y, 60.0 * part, 2.0, Vec4::ONE); }
         let mut top = pen(d);
         if let Some(o) = self.menu { menus::draw(&mut top, &menus::menus(&state), o); }
+        else if self.stick.on && !self.windows.open() { crate::map::pointer(&mut top, self.stick.at, None); }
         top.b.join(front.b);
         self.layers = Some(Layers { frame: f, spots: (!self.disclosed).then(|| spots(&things, self.team)), grounds: grounds(&things, self.team), under: on.b, top: top.b });
         leave.then(|| self.name.clone())
@@ -238,7 +272,7 @@ fn file(at: Vec2) -> Vec2 { (at * 1024.0).round() }
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn editor() -> Editor {
+    pub(super) fn editor() -> Editor {
         let draft = Draft::parse(b"#Map\r\nTerrain=\"a.dat\"\r\nSky=\"a.sky\"\r\n#Player\r\nCoords=0,0\r\nTank=UTB\r\nFederation=0\r\n#Federation 0\r\n#Federation 1\r\n").unwrap();
         let mut e = Editor { draft, ..Editor::blank() };
         e.deselect();
