@@ -161,7 +161,11 @@ fn toughness(u: &Unit) -> f32 { building(&u.kind).1 }
 fn is_base(u: &Unit) -> bool { u.class == Class::Building && building(&u.kind).0.iter().enumerate().any(|(i, s)| s.doors > 0 && u.stands(i)) }
 
 impl World {
-    /// Whether a side sees a unit right now.
+    /// Whether a side sees any of a group. Those inside a base can only be given away.
+    fn spotted(&self, team: u8, g: usize) -> bool {
+        self.out(g).any(|u| self.sees_now(team, u)) || self.parked.iter().any(|u| self.told(u) && self.ai.groups[g].members.contains(&u.id))
+    }
+    /// Whether a side sees a unit now. The sensors only start after the first update.
     fn sees_now(&self, team: u8, u: &Unit) -> bool { if self.tick / TICK == 0 { u.team == team || self.told(u) } else { self.known_to(team, u.id) > 0 } }
     /// Whether a side knows of a building and believes it stands.
     fn knows(&self, team: u8, u: &Unit) -> bool { self.ai.stands[team as usize % 3].contains(&u.id) }
@@ -468,7 +472,7 @@ impl World {
         };
         anew |= stance != q.stance;
         // Following a group that moves takes fresh directions while it's in sight.
-        let tracks = match q.errand { Errand::Hunt(o) | Errand::Shield(o) => self.out(o).any(|u| self.sees_now(team, u)), _ => false };
+        let tracks = match q.errand { Errand::Hunt(o) | Errand::Shield(o) => self.spotted(team, o), _ => false };
         let speaks = anew || match call { Call::Beat => matches!(stance, Stance::Hide | Stance::Land) || (stance == Stance::Near && tracks), _ => matches!(stance, Stance::Fly | Stance::Near | Stance::Hide) };
         let q = &mut self.ai.groups[g];
         (q.foes, q.stance) = (foes, stance);
@@ -703,7 +707,7 @@ impl World {
         if sum > 1.0 { for t in tasks.iter_mut() { t.share /= sum; } }
         // New enemies in sight.
         for o in (0..self.ai.groups.len()).rev() {
-            if self.ai.groups[o].team == team || tasks.iter().any(|t| !t.over && t.job == Job::Attack(o)) || !self.out(o).any(|u| self.sees_now(team, u)) { continue; }
+            if self.ai.groups[o].team == team || tasks.iter().any(|t| !t.over && t.job == Job::Attack(o)) || !self.spotted(team, o) { continue; }
             let mut t = self.task(Job::Attack(o), self.worth(team, o));
             t.at = self.leader(o).map_or(Vec2::ZERO, |l| flat(l.pos));
             t.need = 1.0 / (1.0 + self.might(o).0);
@@ -714,7 +718,7 @@ impl World {
         // it's looked for instead.
         for k in 0..tasks.len() {
             let Job::Attack(o) = tasks[k].job else { continue };
-            if tasks[k].over || self.ai.groups.iter().any(|g| g.task == tasks[k].id) || self.out(o).any(|u| self.sees_now(team, u)) { continue; }
+            if tasks[k].over || self.ai.groups.iter().any(|g| g.task == tasks[k].id) || self.spotted(team, o) { continue; }
             tasks[k].over = true;
             if toc.recon == 0 || tasks.iter().any(|t| t.job == Job::Search(o)) { continue; }
             let mut t = self.task(Job::Search(o), toc.recon as f32);
@@ -776,7 +780,8 @@ impl World {
         let q = &self.ai.groups[g];
         let (mut tanks, mut walls, mut any, mut heavy) = (0.0, 0.0, false, false);
         for u in self.all().filter(|u| u.tank() && q.members.contains(&u.id)) {
-            let shield = u.plate * u.armour.iter().filter(|a| **a > 0.0).count() as f32;
+            // A plate counts unless it has just been hit, whatever is left of it.
+            let shield = u.plate * u.rest.iter().filter(|r| **r <= 0.0).count() as f32;
             (tanks, walls) = (tanks + 500.0 + 0.6 * shield, walls + 0.3 * shield);
             for k in ROCKETS..=MINE {
                 let Some(s) = armed(u, k) else { continue };
@@ -1933,6 +1938,11 @@ mod tests {
         w.ai.groups[g].task = 0;
         run(&mut w, 13.0);
         assert!(step(&w) == Some(1) && matches!(w.ai.groups[g].errand, Errand::Fly(_)));
+    }
+    #[test]
+    fn a_group_with_a_base_starts_inside_whatever_else_it_says() {
+        let w = world("#Installation D\nCoords=0,60000\nType=UDepot\n#VehicleGroup A\nCoords=5000,60000\nBase=D\nTankType=UTB\nNumber=2\n#VehicleGroup B\nCoords=5000,60000\nBase=Nowhere\nTankType=UTB\nNumber=1\n");
+        assert!(w.parked.len() == 2 && w.parked.iter().all(|u| u.name == "A") && w.units.iter().any(|u| u.name == "B"));
     }
     /// Whatever stands near a building that's known is attacked along with it.
     #[test]

@@ -249,7 +249,7 @@ Group state rules, checked every 4 s and on each command change. `attackers` and
 | TAKE_COVER | 1 toward a hiding place, repeated every 4 s. Looks around the latest attacker at bearings within +-90 degrees of the leader's side (18 degree steps), distances 7168 to distance + 30720 gu in steps of 4000, for ground hidden by more than the leader's height; picks the one nearest the leader. Fallback: 40960 gu away, 45 degrees off the line of retreat |
 | LAND | order 4 for tanks within 20480 gu (320 m) of the base, else order 1 to the base. Support vehicles only drive there. Pads are given by the base (0x41cae0) |
 
-Objective centre for a building list = average position, radius = half diagonal of the bounding box. For a target group = its nearest member, where members the team currently knows count as 10 times nearer.
+Objective centre for a building list = average position, radius = the diagonal of the largest offsets from it on each axis. For a target group = its nearest member, where members the team currently knows count as 10 times nearer.
 
 ### 2.2 Target list (at most 10)
 
@@ -267,7 +267,7 @@ An enemy **tank**, and nothing else (not a bunker), becomes an attacker (0x41de4
 - it damages a member (0x41dca0), or
 - it is within **15360 gu (240 m)** of any member at that member's 16-tick check. No sight line needed. Not done under order 3.
 
-Attackers are forgotten **15 s** after the last such event. The player is ignored, by all lists, once on the automatic flight home at mission end (player flag set in 0x4263d0).
+Attackers are forgotten **15 s** after the last such event, at the next 4 s update. The player is ignored, by all lists, once on the automatic flight home at mission end (player flag set in 0x4263d0).
 
 So a group that is only travelling leaves the player alone unless hit or approached within 240 m.
 
@@ -348,6 +348,23 @@ Every 16 ticks while travelling, if not firing: a group target within 25600 gu (
 
 ## 4. Commander (TOC), main routine 0x4a1280
 
+**The 1998 game writes every decision of its commanders to `tbrigade.log`**: tasks made and dropped, who is assigned to what, plan steps, group states and
+take-offs. The first update of all 37 missions was compared line by line with ours. All but four of about 380 assignments are the same, in nearly the
+same order; three of the four are swaps between equal groups, and one (Terenor Recon, TGroup11) is not explained. Things that log or a second reading put right:
+
+- Everything is gone through **backwards**: groups and buildings that come last in the mission file come first.
+- At the first update no sensor has looked yet, so only what a side gives away (Disclose...) is known, groups inside a base included.
+- A group with `Base=` starts inside it even if it also has coordinates (25 missions).
+- A plan for a named group that isn't in play yet is only added when that group appears.
+- Scores are compared at full precision with a best kept as a 32-bit float, so which of several equals wins depends on rounding. Travel times are rounded to the nearest second.
+- A building that joins an attack, or starts one, brings along all enemy buildings within 100000 gu that no attack has yet, **known or not**.
+- Orders are given once, when a group comes to a task or the task's buildings are added to. Until then it carries on with what it was doing.
+- A plan keeps its place when it is interrupted: the next group takes up the step it was at. When it has run through once its named group is let go, even if it repeats: then any group may take it, or nobody if it was a FixedGroup.
+- A plan makes its group fight back unless it says FightBack(0), trucks too.
+- The player's share also counts the Fly Around task and every live plan, at 1 each, before it is scaled down.
+- Idle and Fly Around are scored by vehicles, not groups. An attack counts the player's group in full.
+- The strength type with launcher support is never used, so designators count for nothing.
+
 A team has one only if its scenario section has #TOC.
 
 ### 4.1 Tendencies and defaults (0x4939c0, key table 0x4f3010)
@@ -391,7 +408,7 @@ Attack (group) ends when the group is dead, or when it was not seen in this upda
 
 ### 4.4 Group strength (0x49c810)
 
-Sum over members. `sh` = working shield sections (0..4) x shield value of the chassis. Weapon terms use the weapon tables.
+Sum over members. `sh` = shield sections (0..4) not hit within the repair delay, whatever is left of them, x shield value of the chassis. Weapon terms use the weapon tables.
 
 | Slot | Against tanks | Against buildings (both types) |
 |---|---|---|

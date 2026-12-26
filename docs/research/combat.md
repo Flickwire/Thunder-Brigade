@@ -273,7 +273,7 @@ Rounds: R rocket, L rail barrels, M missile, P plasma, D designator, N mine, wri
 | SMV Scout | 621 | 97.0 | 20 | 100 | 1 | 1 | 100 | 3.0 | 2.6 | R50:0 M10:0 D2 N10:0 |
 | SMV Scout XR (2 sensors) | 425 | 66.4 | 20 | 100 | 1 | 1 | 200 | 23.0 | 2.6 | R100:0 M30:1 |
 | MAV Sentinel | 364 | 56.9 | 46 | 140 | 1 | 1 | 100 | 10.0 | - | L1:0 M20:0 D1 N20:0 |
-| MAV Centurion | 459 | 71.7 | 46 | 140 | 1 | 1 | 200 | 15.0 | - | L1:1 M40:1 |
+| MAV Centurion | 459 | 71.7 | 46 | 140 | 1 | 1 | 200 | 15.0 | - | L1:0 M40:1 |
 | HMV Chieftain | 352 | 55.0 | 46 | 140 | 1 | 1 | 200 | 15.0 | - | L2:1 M60:1 |
 | HMV Chieftain XP | 330 | 51.6 | 66 | 300 | 1 | 1 | 400 | 25.0 | - | L2:1 M60:1 |
 | MDP Torch | 218 | 34.1 | 46 | 140 | 1 | 1 | 400 | 25.0 | - | M30:1 P1:0 |
