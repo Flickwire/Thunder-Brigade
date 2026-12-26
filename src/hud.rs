@@ -121,7 +121,8 @@ pub struct View<'a> { pub world: &'a World, pub cam: &'a Camera, pub size: (u32,
     pub alerts: &'a [(String, f32)], pub tint: Option<[u8; 3]>, pub alert_tint: Option<[u8; 3]>,
     pub lesson: Option<&'a Training>,
     /// What was used last: a controller, or keys as the original has them.
-    pub pad: bool, pub original: bool,
+    /// The controls it asks for, where the lesson doesn't name them.
+    pub own: &'a str,
     pub access: Access }
 
 /// Returns the see-through layer and the solid one, and where a line fits below
@@ -265,8 +266,7 @@ pub fn draw(a: &Atlas, v: &View) -> (Batch, Batch, f32) {
 
     // Messages, in the original's three places.
     d.dx = 0.0;
-    let own = v.lesson.map(|l| l.controls(v.pad, v.original)).unwrap_or_default();
-    let below = messages(&mut d, &Messages { lesson: v.lesson.map(|l| l.panel()).unwrap_or_default(), own: &own, secondary: v.secondary, primary: v.primary, alerts: v.alerts, hint: v.hint, ink: alert, friend, amber }, wide, k, v.access.captions);
+    let below = messages(&mut d, &Messages { lesson: v.lesson.map(|l| l.panel()).unwrap_or_default(), own: v.own, secondary: v.secondary, primary: v.primary, alerts: v.alerts, hint: v.hint, ink: alert, friend, amber }, wide, k, v.access.captions);
     (d.glass, d.b, below)
 }
 
@@ -534,7 +534,7 @@ mod tests {
         while !lesson.over {
             for size in SHAPES {
                 for pad in [false, true] {
-                    let (own, k) = (lesson.controls(pad, false), big(size.1 / 480.0));
+                    let (own, k) = (lesson.controls(pad, |n| crate::binds::Binds::default().lesson(crate::options::Layout::Wasd, pad, n)), big(size.1 / 480.0));
                     let m = Messages { lesson: lesson.panel(), own: &own, secondary: Some("Enemy sensors are tracking you"), primary: Some("Exercise completed!"), alerts: &alerts, hint: None, ink: ALERT, friend: FRIEND, amber: AMBER };
                     // A lesson's line may end in spaces, which don't show.
                     let wide = size.0 / size.1 * 480.0;

@@ -67,6 +67,10 @@ pub fn parse(data: &[u8]) -> Result<Vec<Step>, String> {
     Ok(steps)
 }
 
+/// What an exercise needs a key or button for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Need { Thrust, Reverse, Strafe, Fire, Weapon, Sensors, Map }
+
 pub struct Training {
     steps: Vec<Step>, at: usize,
     /// Tests under way. One left unfinished carries on into later steps.
@@ -168,24 +172,29 @@ impl Training {
         out
     }
 
-    /// The player's own controls, where they aren't the ones the lesson names.
-    /// Not in the original; the labels are those of its Joystick Options.
-    pub fn controls(&self, pad: bool, original: bool) -> String {
+    /// The player's own controls, where they aren't the ones the lesson names: `of`
+    /// gives them, or nothing. Not in the original; the labels are those of its
+    /// Joystick Options.
+    pub fn controls(&self, pad: bool, of: impl Fn(Need) -> String) -> String {
         let s = &self.steps[self.at];
         let test = s.todo.iter().find_map(|d| match d { Do::Wait(t) => Some(*t), Do::Set(Switch::Checkpoint, true) => Some(Test::Checkpoint), _ => None });
-        let (keys, buttons) = match test {
-            Some(Test::Checkpoint) => ("Thrust: W", "Thrust: left stick    Turn: right stick"),
-            Some(Test::Sensors(_)) => ("", "Toggle sensors: X"),
-            Some(Test::MissileToRail) => ("", "Select weapon: LB / RB"),
-            Some(Test::Destroyed) => ("Fire: LEFT mouse button", "Fire: RT    Select weapon: LB / RB"),
-            Some(Test::Reversing) => ("Reverse thrust: S", "Reverse thrust: left stick back"),
-            Some(Test::Strafing) => ("Strafe: A / D, SPACE / CTRL", "Strafe: left stick, A / B"),
-            Some(Test::MapClosed) => ("", "Toggle Map: left stick click"),
-            None => ("", ""),
+        let line = |name: &str, need, stick: &str| {
+            let t = [if pad { stick } else { "" }.to_string(), of(need)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ");
+            if t.is_empty() { t } else { format!("{name}: {t}") }
         };
-        let enter = if pad && !s.wait { "ENTER: D-pad right" } else { "" };
-        // The lessons themselves name the original's keys.
-        [if pad { buttons } else if original { "" } else { keys }, enter].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("    ")
+        let mut out = match test {
+            Some(Test::Checkpoint) => vec![line("Thrust", Need::Thrust, "left stick"), if pad { "Turn: right stick".into() } else { String::new() }],
+            Some(Test::Sensors(_)) => vec![line("Toggle sensors", Need::Sensors, "")],
+            Some(Test::MissileToRail) => vec![line("Select weapon", Need::Weapon, "")],
+            Some(Test::Destroyed) => vec![line("Fire", Need::Fire, ""), if pad { line("Select weapon", Need::Weapon, "") } else { String::new() }],
+            Some(Test::Reversing) => vec![line("Reverse thrust", Need::Reverse, "left stick back")],
+            Some(Test::Strafing) => vec![line("Strafe", Need::Strafe, "left stick")],
+            Some(Test::MapClosed) => vec![line("Toggle Map", Need::Map, "")],
+            None => vec![],
+        };
+        if pad && !s.wait { out.push("ENTER: D-pad right".into()); }
+        out.retain(|t| !t.is_empty());
+        out.join("    ")
     }
 }
 
@@ -212,6 +221,8 @@ mod tests {
     fn run(w: &mut World, t: &mut Training, secs: f32, i: Intent) -> Vec<Event> { (0..(secs / DT).round() as usize).flat_map(|_| { let mut ev = w.step(&i); t.tick(w, &i, &mut ev); ev }).collect() }
     fn done(e: &[Event]) -> usize { e.iter().filter(|e| matches!(e, Event::Message(m, v) if m == "Exercise completed!" && v == "IngameExerciseCompleted.wav")).count() }
     fn clicks(e: &[Event]) -> usize { e.iter().filter(|e| matches!(e, Event::Sound("WrapperMenuSelect", _))).count() }
+    fn keys(n: Need) -> String { if n == Need::Reverse { "S".into() } else { String::new() } }
+    fn pad(_: Need) -> String { String::new() }
     const REST: Intent = Intent { drive: Vec2::ZERO, aim_rate: Vec2::ZERO, aim_delta: Vec2::ZERO, lift: 0.0, fire: false, precise: false, keys: false, weapon_step: 0, pick: None, next_target: false };
 
     #[test]
@@ -323,13 +334,13 @@ mod tests {
     fn the_panel_keeps_the_originals_words_apart_from_ours() {
         let (mut w, mut t) = start("#\n  Hello.\n#!wait_for_reversing\n  Why.\n\n  Now you.\n#\n  Bye.");
         assert_eq!(t.panel(), [("  Hello.", false), ("  Press ENTER to continue", true)]);
-        assert_eq!((t.controls(false, false), t.controls(true, false)), ("".into(), "ENTER: D-pad right".into()));
+        assert_eq!((t.controls(false, keys), t.controls(true, pad)), ("".into(), "ENTER: D-pad right".into()));
         t.enter(&mut w, &mut vec![]);
         assert_eq!(t.panel(), [("  Why.", false), ("", false), ("  Now you.", true)]);
-        assert_eq!((t.controls(false, false), t.controls(true, false)), ("Reverse thrust: S".into(), "Reverse thrust: left stick back".into()));
-        assert_eq!(t.controls(false, true), "");
+        assert_eq!((t.controls(false, keys), t.controls(true, pad)), ("Reverse thrust: S".into(), "Reverse thrust: left stick back".into()));
+        assert_eq!(t.controls(false, |_| String::new()), "");
         t.next(&mut w, &mut vec![]);
         assert_eq!(t.panel(), [("  Bye.", false), ("  Press ENTER to finish", true)]);
-        assert_eq!((t.controls(false, false), t.controls(true, false)), ("".into(), "ENTER: D-pad right".into()));
+        assert_eq!((t.controls(false, keys), t.controls(true, pad)), ("".into(), "ENTER: D-pad right".into()));
     }
 }

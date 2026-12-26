@@ -219,8 +219,12 @@ fn wording_matches_the_original() {
         "Accessibility", "Distinct Colors", "Large Text", "Captions", "Mouse Options", "Invert:", "Voice:", "Arrow keys or mouse", "Left button", "Right button", "Space / Ctrl", "Strafe up / down",
         "Left stick", "Right stick", "Left stick click", "Right stick click", "Thrust and strafe",
         // The same for lessons, beside the original's text.
-        "Thrust: W", "Thrust: left stick    Turn: right stick", "Reverse thrust: S", "Reverse thrust: left stick back", "Strafe: A / D, SPACE / CTRL", "Strafe: left stick, A / B",
-        "Fire: LEFT mouse button", "Fire: RT    Select weapon: LB / RB", "Select weapon: LB / RB", "Toggle sensors: X", "Toggle Map: left stick click", "ENTER: D-pad right",
+        "Turn: right stick", "left stick back", "left stick", "ENTER: D-pad right",
+        // Changing the controls.
+        "Strafe left", "Strafe right", "Strafe up", "Strafe down", "Turn keys strafe", "Turn left", "Turn right", "Nose up", "Nose down", "Nose up / down", "Mouse on / off", "Previous weapon", "Next weapon",
+        "Middle button", "Button 4", "Button 5", "Wheel up", "Wheel down", "Press a key or mouse button", "Press a controller button", "Taken from", "Reset these controls?", "A: Change    Y: Clear", "Enter: Change    Delete: Clear",
+        // What SDL calls some keys.
+        "Left Ctrl", "Left Alt", "Left Shift",
         // The original has these, but puts them together or draws them in a picture.
         "Press ENTER to continue", "Press ENTER to finish", "fly to",
         // Only printed in a terminal.
@@ -236,7 +240,7 @@ fn wording_matches_the_original() {
     theirs.extend(s.read("wrapper.dat").unwrap());
     let known: std::collections::HashSet<&[u8]> = theirs.split(|b| !(32..127).contains(b)).filter(|t| !t.is_empty()).collect();
     let mut missing = vec![];
-    for file in ["editor/mod", "editor/menus", "editor/plan", "editor/pad", "editor/windows", "ai", "bar", "helm", "holo", "hud", "kit", "map", "menu", "options", "pages", "report", "saves", "sim", "training"] {
+    for file in ["editor/mod", "editor/menus", "editor/plan", "editor/pad", "editor/windows", "ai", "bar", "binds", "helm", "holo", "hud", "kit", "map", "menu", "options", "pages", "report", "saves", "sim", "training"] {
         let Ok(text) = std::fs::read_to_string(format!("{}/src/{file}.rs", env!("CARGO_MANIFEST_DIR"))) else { continue };
         let code = text.split("#[cfg(test)]").next().unwrap();
         for line in code.lines().map(|l| l.split("//").next().unwrap()) {

@@ -2,6 +2,7 @@
 use glam::{Vec2, vec2};
 use sdl3::{event::Event, keyboard::{Keycode, Mod}, mouse::MouseButton, video::Window};
 use std::time::{Duration, Instant};
+use crate::binds::Raw;
 use thunder_brigade::input::PadState;
 
 /// One frame's worth of input.
@@ -14,6 +15,8 @@ pub struct Nav {
     pub text: String, pub erase: usize,
     pub key: Option<Keycode>, /// Held down with it.
     pub alt: bool, pub shift: bool,
+    /// The key or button pressed, whichever it is, for choosing one.
+    pub raw: Option<Raw>,
     /// What of `x`, `y`, `ok` and `back` the controller put there.
     pub pad: (i32, i32, bool, bool),
 }
@@ -36,6 +39,12 @@ impl Hands {
     pub fn new(pad: Option<PadState>) -> Self { Hands { pad: pad.is_some(), was: pad.unwrap_or_default(), before: pad.unwrap_or_default(), ..Default::default() } }
     pub fn event(&mut self, nav: &mut Nav, e: &Event, w: &Window) {
         let size = (w.size_in_pixels().0 as f32 / w.size().0.max(1) as f32, w.size_in_pixels().1 as f32 / w.size().1.max(1) as f32);
+        match e {
+            Event::KeyDown { keycode: Some(k), scancode, repeat: false, .. } => nav.raw = Some(Raw::Key(*k, *scancode)),
+            Event::MouseButtonDown { mouse_btn, .. } => nav.raw = Some(Raw::Mouse(*mouse_btn)),
+            Event::MouseWheel { y, .. } if *y != 0.0 => nav.raw = Some(Raw::Wheel(*y > 0.0)),
+            _ => {}
+        }
         match e {
             Event::KeyDown { keycode: Some(k), keymod, .. } => {
                 self.pad = false;

@@ -1,5 +1,5 @@
 //! The menu bar over a battle, and the windows that open from it.
-use crate::{hud::Pen, nav::{Hands, Nav, edit}, options::{Act, Aid, Detail, Layout, Options, modes, tape_label}, pages::{self, INK, Inserts, Laid, inside, lay, panel, plain, window}, saves::{Head, NAME}};
+use crate::{binds::{self, Binds, Pad, Raw}, hud::Pen, nav::{Hands, Nav, edit}, options::{Act, Aid, Detail, Layout, Options, modes, tape_label}, pages::{self, INK, Inserts, Laid, inside, lay, panel, plain, window}, saves::{Head, NAME}};
 use glam::{Vec2, Vec4, vec2, vec4};
 use std::borrow::Cow;
 use thunder_brigade::assets::page::{BACK, Bit, Book, EXIT, Element, LOAD, NEXT, Page, REPLAY, SAVE, What};
@@ -22,15 +22,15 @@ pub enum Ask { Do(Act), Save(String), Open(Head),
 pub struct State { pub training: bool, pub done: bool, pub wingmen: bool, pub map: bool, /// A recording is being watched.
     pub tape: bool, pub guns: Vec<usize>, pub size: (u32, u32) }
 
-pub struct Item { text: Cow<'static, str>, key: &'static str, act: Option<Act>, on: bool, mark: &'static str, sub: Vec<Item> }
+pub struct Item { text: Cow<'static, str>, key: Cow<'static, str>, act: Option<Act>, on: bool, mark: &'static str, sub: Vec<Item> }
 
-fn item(l: Layout, text: &'static str, act: Act, on: bool) -> Item { Item { text: text.into(), key: l.label(act), act: Some(act), on, mark: "", sub: vec![] } }
+fn item(o: &Options, text: &'static str, act: Act, on: bool) -> Item { Item { text: text.into(), key: o.binds.label(o.layout, act).into(), act: Some(act), on, mark: "", sub: vec![] } }
 fn marked(i: Item, mark: &'static str, on: bool) -> Item { Item { mark: if on { mark } else { "" }, ..i } }
 /// An item that opens a list of its own.
-fn more(text: &'static str, sub: Vec<Item>) -> Item { Item { text: text.into(), key: "", act: None, on: true, mark: MORE, sub } }
+fn more(text: &'static str, sub: Vec<Item>) -> Item { Item { text: text.into(), key: "".into(), act: None, on: true, mark: MORE, sub } }
 
 pub fn menus(s: &State, o: &Options) -> Vec<(&'static str, Vec<Item>)> {
-    let i = |text, act, on| if s.tape { Item { key: tape_label(act), ..item(o.layout, text, act, on) } } else { item(o.layout, text, act, on) };
+    let i = |text, act, on| if s.tape { Item { key: tape_label(act).into(), ..item(o, text, act, on) } } else { item(o, text, act, on) };
     let mut game = vec![i("Exit", Act::Exit, true)];
     if !s.training { game.splice(0..0, [i("Save", Act::Save, true), i("Load", Act::Load, true), i("Restart", Act::Restart, true), i("Pause", Act::Pause, true), i("Finish Mission", Act::Finish, s.done), i("Summary", Act::Summary, true)]); }
     if !s.training && o.record { game.insert(6, i("Recordings", Act::Tapes, true)); }
@@ -49,7 +49,7 @@ pub fn menus(s: &State, o: &Options) -> Vec<(&'static str, Vec<Item>)> {
         ("Options", vec![
             i("Volume", Act::Volume, true), more("Detail Level", detail.into()), more("Video Mode", video), marked(i("Fullscreen", Act::Fullscreen, true), TICK, o.fullscreen),
             i("Joystick Options", Act::Joystick, true), marked(i("Use Joystick", Act::Stick, true), TICK, o.joystick),
-            more("Keyboard", keys.into()), i("Mouse Options", Act::Mouse, true), more("Accessibility", aids.into()), marked(i("Record Battles", Act::Record, true), TICK, o.record),
+            more("Keyboard", keys.into()), i("Controls", Act::Controls, true), i("Mouse Options", Act::Mouse, true), more("Accessibility", aids.into()), marked(i("Record Battles", Act::Record, true), TICK, o.record),
         ]),
         ("Weapon", ["Rockets", "Rail Gun", "Missiles", "Plasma", "Designator", "Mines"].into_iter().enumerate().map(|(n, t)| i(t, Act::Weapon(n), s.guns.contains(&n))).collect()),
     ];
@@ -78,7 +78,10 @@ pub enum Window {
     /// its buttons is chosen.
     Book { title: String, open: Vec<usize>, fill: Inserts, report: bool },
     /// Lines of what a key does.
-    Help(&'static [(&'static str, &'static str)]),
+    Help(Vec<(String, String)>),
+    /// What each key and button does: the row and column chosen, the first row in
+    /// view, whether a press is awaited, and which control has just lost its own.
+    Controls { pick: (usize, usize), first: usize, wait: bool, lost: Option<usize> },
     Dials(Dials, usize),
     /// Saves to choose from. When saving, the last line is for a new one, and a
     /// name can be typed. They may be recordings.
@@ -116,7 +119,7 @@ impl Front {
             let none = Nav::default();
             let mut keep = true;
             let w = &mut self.windows[i];
-            let mut cx = Cx { d, wide, nav: if top { nav } else { &none }, at: if top { at } else { Vec2::splat(-1.0) }, held: hands.held, pad: hands.pad, hot: if top { &mut self.hot } else { &mut None }, grip: &mut self.grip };
+            let mut cx = Cx { d, wide, nav: if top { nav } else { &none }, at: if top { at } else { Vec2::splat(-1.0) }, held: hands.held, pad: hands.pad, press: Pad::pressed(&hands.was, &hands.before), stop: hands.was.pause && !hands.before.pause, hot: if top { &mut self.hot } else { &mut None }, grip: &mut self.grip };
             let a = w.run(&mut cx, book, o, &mut keep);
             if !keep { self.windows.truncate(i); self.hot = None; }
             ask = ask.or(a);
@@ -131,7 +134,7 @@ impl Front {
 struct Place { r: [f32; 4], text: f32, key: f32 }
 fn place(d: &Pen, x: f32, y: f32, items: &[Item]) -> Place {
     let w = |f: fn(&Item) -> &str| items.iter().map(|i| d.a.width(FONT, f(i))).fold(0.0, f32::max);
-    let (names, keys) = (w(|i| &i.text), w(|i| i.key));
+    let (names, keys) = (w(|i| &i.text), w(|i| &i.key));
     let text = x + 17.0;
     let key = text + names + if keys > 0.0 { 7.0 } else { 0.0 };
     Place { r: [x, y, key + keys + 15.0 - x, items.len() as f32 * ROW + 5.0], text, key }
@@ -197,7 +200,7 @@ fn draw_bar(d: &mut Pen, wide: f32, menus: &[(&'static str, Vec<Item>)], b: Bar)
             let y = p.r[1] + 3.0 + i as f32 * ROW;
             let c = match (it.on, Some(i) == pick) { (true, true) => Vec4::ONE, (true, _) => INK, (_, true) => vec4(1.0, 1.0, 1.0, 0.5), _ => FAINT };
             d.text(FONT, p.text, y, &it.text, c);
-            d.text(FONT, p.key, y, it.key, c);
+            d.text(FONT, p.key, y, &it.key, c);
             match it.mark { "" => {} MORE => d.text(FONT, p.r[0] + p.r[2] - 14.0, y, MORE, c), m => d.aligned(FONT, p.text, y, 1.0, m, c) }
         }
     };
@@ -211,7 +214,8 @@ fn draw_bar(d: &mut Pen, wide: f32, menus: &[(&'static str, Vec<Item>)], b: Bar)
 // ---- Windows --------------------------------------------------------------
 
 /// What a window works with for one frame.
-struct Cx<'a, 'b> { d: &'a mut Pen<'b>, wide: f32, nav: &'a Nav, at: Vec2, held: bool, pad: bool, hot: &'a mut Option<usize>, grip: &'a mut bool }
+struct Cx<'a, 'b> { d: &'a mut Pen<'b>, wide: f32, nav: &'a Nav, at: Vec2, held: bool, pad: bool, /// The controller's button pressed now, and whether it was the one for the menu.
+    press: Option<Pad>, stop: bool, hot: &'a mut Option<usize>, grip: &'a mut bool }
 
 /// Lines in the window that lists saves, and how far apart they are.
 const LINES: usize = 7;
@@ -267,6 +271,7 @@ impl Window {
                 if nav.ok || nav.back { *keep = false; }
                 None
             }
+            Window::Controls { pick, first, wait, lost } => controls(cx, o, (pick, first), wait, lost, keep),
             Window::Dials(kind, pick) => { dials(cx, *kind, pick, o, keep); None }
             Window::Files { save, tapes, heads, pick, first, name, fresh } => files(cx, (*save, *tapes), heads, (pick, first), name, fresh, keep),
         }
@@ -356,10 +361,79 @@ fn files(cx: &mut Cx, (save, tapes): (bool, bool), heads: &[Head], (pick, first)
         cx.d.text(FONT, o.x + 3.0, y, t, c);
         if name.is_some() && k == *pick { let x = o.x + 4.0 + cx.d.a.width(FONT, t); cx.d.rect(x, y, 1.0, 13.0, vec4(0.1, 0.1, 0.1, 1.0)); }
     }
-    for (pic, r) in [("GameSBUpArrow", up), ("GameSBDownArrow", down)] { cx.d.frame(pic, inside(r, at) as usize * (1 + cx.held as usize), vec2(r[0], r[1]), Vec4::ONE); }
-    let far = if n > LINES { *first as f32 / (n - LINES) as f32 } else { 0.0 };
-    cx.d.frame("GameSBVerThumb", 0, vec2(o.x + 300.0, o.y + 39.0 + far * 59.0), Vec4::ONE);
+    scroller(cx, [up, down], if n > LINES { *first as f32 / (n - LINES) as f32 } else { 0.0 });
     None
+}
+
+/// The arrows beside a list, and between them how far down it is, from 0 to 1.
+fn scroller(cx: &mut Cx, [up, down]: [[f32; 4]; 2], far: f32) {
+    for (pic, r) in [("GameSBUpArrow", up), ("GameSBDownArrow", down)] { cx.d.frame(pic, inside(r, cx.at) as usize * (1 + cx.held as usize), vec2(r[0], r[1]), Vec4::ONE); }
+    cx.d.frame("GameSBVerThumb", 0, vec2(up[0], up[1] + 39.0 + far * (down[1] - up[1] - 54.0)), Vec4::ONE);
+}
+
+/// Rows of controls in view.
+const ROWS: usize = 14;
+/// The controls, each with two keys and a button. The last row sets them all back.
+fn controls(cx: &mut Cx, o: &mut Options, (pick, first): (&mut (usize, usize), &mut usize), wait: &mut bool, lost: &mut Option<usize>, keep: &mut bool) -> Option<Ask> {
+    const STOPS: [f32; 4] = [150.0, 248.0, 346.0, 460.0];
+    let (nav, at, n) = (cx.nav, cx.at, binds::COUNT + 1);
+    let size = vec2(500.0, (ROWS + 1) as f32 * ROW + 28.0);
+    let org = pages::origin(cx.wide, size);
+    let (org, cross) = window(cx.d, cx.wide, size, "Controls", Some(inside([org.x + size.x - 20.0, org.y - 32.0, 20.0, 20.0], at)));
+    let top = org.y + ROW + 4.0;
+    let end = top + ROWS as f32 * ROW;
+    let (up, down) = ([org.x + 466.0, top, 34.0, 34.0], [org.x + 466.0, end - 34.0, 34.0, 34.0]);
+    let l = o.layout;
+    let mut ask = None;
+    if *wait {
+        let (row, col) = *pick;
+        let press = cx.press;
+        if cx.stop || matches!(nav.raw, Some(Raw::Key(sdl3::keyboard::Keycode::Escape, _))) || (col < 2 && press.is_some()) { *wait = false; }
+        else if col == 2 { if let Some(p) = press { (*lost, *wait) = (o.binds.set_pad(row, p), false); } else if nav.click { *wait = false; } }
+        else if let Some(r) = nav.raw.filter(|r| Binds::fits(row, *r)) { (*lost, *wait) = (o.binds.set(l, row, col, r), false); }
+    } else {
+        let step = nav.y + nav.wheel + (nav.click && inside(down, at)) as i32 - (nav.click && inside(up, at)) as i32;
+        pick.0 = (pick.0 as i32 + step).clamp(0, n as i32 - 1) as usize;
+        pick.1 = (pick.1 as i32 + nav.x).clamp(0, 2) as usize;
+        if step != 0 || nav.x != 0 { *lost = None; }
+        // Where the pointer is: a row, and one of its columns.
+        let over = (0..ROWS).find(|&i| inside([org.x, top + i as f32 * ROW, STOPS[3], ROW], at)).map(|i| *first + i).filter(|i| *i < n);
+        let chosen = if nav.click { over.is_some_and(|i| {
+            let col = (0..3).find(|&c| at.x - org.x >= STOPS[c] && at.x - org.x < STOPS[c + 1]);
+            *pick = (i, col.unwrap_or(pick.1));
+            col.is_some() || i + 1 == n
+        }) } else { nav.ok };
+        if nav.back || (nav.click && inside(cross, at)) { *keep = false; }
+        else if pick.0 + 1 == n { if chosen { (*lost, ask) = (None, Some(Ask::Do(Act::Reset(false)))); } }
+        else if chosen { (*wait, *lost) = (true, None); }
+        else if cx.press == Some(Pad::Y) || matches!(nav.raw, Some(Raw::Key(sdl3::keyboard::Keycode::Delete | sdl3::keyboard::Keycode::Backspace, _))) { o.binds.clear(l, pick.0, pick.1); *lost = None; }
+    }
+    *first = (*first).clamp((pick.0 + 1).saturating_sub(ROWS), pick.0).min(n - ROWS);
+
+    for (x, t) in [(STOPS[0], "Keyboard"), (STOPS[2], "Joystick")] { cx.d.text(FONT, org.x + x + 4.0, org.y, t, pages::TITLE); }
+    for i in *first..*first + ROWS {
+        let y = top + (i - *first) as f32 * ROW;
+        let on = i == pick.0;
+        cx.d.text(FONT, org.x + 3.0, y + 1.0, if i + 1 == n { "Default" } else { binds::name(i) }, if on { Vec4::ONE } else { INK });
+        if i + 1 == n { continue; }
+        let keys = o.binds.keys(l, i);
+        for (c, t) in [keys[0].label(), keys[1].label(), o.binds.pad(i).label().into()].into_iter().enumerate() {
+            let here = on && c == pick.1;
+            if here { cx.d.rect(org.x + STOPS[c], y - 1.0, STOPS[c + 1] - STOPS[c] - 2.0, ROW, vec4(0.1, 0.12, 0.1, 0.6)); }
+            let t = if here && *wait { "..." } else if t.is_empty() { "-" } else { &t };
+            cx.d.text(FONT, org.x + STOPS[c] + 4.0, y + 1.0, t, if here { Vec4::ONE } else { INK });
+        }
+    }
+    let foot: Cow<str> = match (*wait, *lost) {
+        (true, _) if pick.1 == 2 => "Press a controller button".into(),
+        (true, _) => "Press a key or mouse button".into(),
+        (_, Some(i)) => format!("Taken from {}", binds::name(i)).into(),
+        _ if cx.pad => "A: Change    Y: Clear".into(),
+        _ => "Enter: Change    Delete: Clear".into(),
+    };
+    cx.d.aligned(FONT, org.x + size.x / 2.0, end + 9.0, 0.5, &foot, if *wait || lost.is_some() { Vec4::ONE } else { INK });
+    scroller(cx, [up, down], *first as f32 / (n - ROWS) as f32);
+    ask
 }
 
 #[cfg(test)]
@@ -396,6 +470,35 @@ mod tests {
         assert_eq!(go(at(2, 6, Some(0)), Nav { ok: true, ..Default::default() }), (None, Some(Act::Keys(Layout::Original))));
         assert_eq!(go(at(2, 6, Some(0)), Nav { back: true, ..Default::default() }).0, Some(at(2, 6, None)));
         assert_eq!(go(at(2, 6, None), Nav { back: true, ..Default::default() }), (None, None));
+    }
+    #[test]
+    fn a_controller_can_change_its_own_buttons() {
+        use crate::render::Batch;
+        use thunder_brigade::{assets::ui::Atlas, input::PadState};
+        let (a, book, mut o, mut hands) = (Atlas::blank(vec![]), Book::default(), Options::default(), Hands::new(Some(PadState::default())));
+        let mut f = Front::default();
+        f.show(Window::Controls { pick: (0, 2), first: 0, wait: false, lost: None });
+        let rest = PadState::default();
+        // Presses a button and lets go; gives what was asked for.
+        let mut press = |f: &mut Front, o: &mut Options, p: PadState| [p, rest].into_iter().filter_map(|p| {
+            let mut nav = Nav::default();
+            hands.pad(&mut nav, p);
+            let mut d = Pen { b: Batch::new([0.0; 2]), glass: Batch::new([0.0; 2]), a: &a, s: 1.0, dx: 0.0, dy: 0.0 };
+            f.run(&mut d, 640.0, &nav, &hands, &book, &State::default(), o)
+        }).count();
+        let (ok, back, down) = (PadState { climb: true, ..rest }, PadState { descend: true, ..rest }, PadState { dpad: [false, false, true, false], ..rest });
+        for _ in 0..4 { press(&mut f, &mut o, down); }
+        // The button that goes back can be chosen too, and the one for the menu can't.
+        for p in [ok, back] { press(&mut f, &mut o, p); }
+        assert_eq!((o.binds.pad(4), o.binds.pad(5), f.open()), (Pad::B, Pad::None, true));
+        for p in [ok, PadState { pause: true, ..rest }] { press(&mut f, &mut o, p); }
+        assert_eq!((o.binds.pad(4), f.open()), (Pad::B, true));
+        press(&mut f, &mut o, PadState { target: true, ..rest });
+        assert_eq!(o.binds.pad(4), Pad::None);
+        for _ in 0..binds::COUNT { press(&mut f, &mut o, down); }
+        assert_eq!(press(&mut f, &mut o, ok), 1);
+        press(&mut f, &mut o, back);
+        assert!(!f.open());
     }
     #[test]
     fn the_pointer_opens_and_chooses() {

@@ -112,6 +112,11 @@ menu.
 Any controller Steam knows works, and can be remapped. Mouse and stick aim add
 together, so binding gyro to *mouse* works alongside the sticks.
 
+To change what the keys, mouse and controller buttons do, open *Options*, *Controls* in
+the menu bar during a battle. A key that already had a use moves to the new one, and
+*Default* sets everything back. Menus, the map and the scenario editor keep the buttons
+above.
+
 ### Keyboard and mouse
 
 | Control | Action | Control | Action |
@@ -197,12 +202,12 @@ rules and numbers. It hasn't been played widely yet, so expect rough edges.
 | All 12 planets, tanks, buildings with working doors and turrets | |
 | 30-mission campaign with ranks and medals, 8 single scenarios including instant action | Multiplayer |
 | Mission scripts, enemy commanders, wingmen with orders, all six weapons | |
-| The original's menus, voiced briefings and debriefings, map view, guided training | Controller buttons are rebound in Steam |
+| The original's menus, voiced briefings and debriefings, map view, guided training | |
 | Scenario editor, with scenarios that also work in the original | Editing multiplayer scenarios |
 | Saving in battle, scenario ratings, volumes, and the original's key layout | Saves from the original can't be loaded |
 | Original sound effects, speech and music | |
 | Company logos, intro and ending films | Those on the original CD need [FFmpeg](https://ffmpeg.org) when you import it |
-| Controllers, rumble, mouse and keyboard | Native Steam Input actions are [experimental](#steam-input-actions-experimental) |
+| Controllers, rumble, mouse and keyboard, all with controls of your choice | Native Steam Input actions are [experimental](#steam-input-actions-experimental) |
 
 Made on purpose to be different: widescreen and high resolutions, smooth drawing at
 any frame rate, mouse aiming, controller support, a zoom for precise aim, and an outside

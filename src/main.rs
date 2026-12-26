@@ -1,6 +1,7 @@
 // On Windows, no console opens beside the game; `os` joins one that's there.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 mod bar;
+mod binds;
 mod editor;
 mod films;
 mod helm;
@@ -560,10 +561,11 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
         // Everything that may turn up later is drawn once, too small to matter.
         if warm { items.extend(stock.0.keys().map(|n| (n.clone(), Mat4::from_translation(cam.eye + cam.view.inverse().transform_vector3(-Vec3::Z) * 60.0) * Mat4::from_scale(Vec3::splat(0.01)), [0.0; 3]))); }
         let held = helm.access().captions && spoken && sound.talking();
+        let own_keys = lesson.as_ref().map(|l| helm.lesson(l)).unwrap_or_default();
         // The instruments are the player's own.
         let screen = if !own { (Batch::new(atlas.white), Batch::new(atlas.white), 0.0) } else { hud::draw(&atlas, &hud::View {
-            world: &world, cam: &cam, size, map: map.open, alerts: &alerts, tint: sce.hud, alert_tint: sce.alert, lesson: lesson.as_ref(), pad: helm.pad(), original: helm.original(), access: helm.access(),
-            hint: (world.may_finish() && world.outcome == Outcome::Playing && !helm.tape).then_some(if helm.pad() { "Press 'View' to finish" } else { "Press 'F' to finish" }),
+            world: &world, cam: &cam, size, map: map.open, alerts: &alerts, tint: sce.hud, alert_tint: sce.alert, lesson: lesson.as_ref(), own: &own_keys, access: helm.access(),
+            hint: (world.may_finish() && world.outcome == Outcome::Playing && !helm.tape).then(|| helm.finish()).flatten().as_deref(),
             primary: shows(&primary, held).then_some(&primary.0), secondary: shows(&secondary, false).then_some(&secondary.0),
         }) };
         scene.time = world.time;

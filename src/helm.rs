@@ -1,9 +1,9 @@
 //! Between the player's hands and the battle: keys and buttons, the menu bar and
 //! its windows, saving, and the report at the end.
-use crate::{Shell, bar::{Ask, Dials, Front, State, Window}, hud::Pen, map::Map, menu::{Career, Kind, short}, mixer::Audio, nav::{Hands, Nav}, options::{Access, Act, Detail, KEYS_TAPE, Layout, Options, PAD, PAD_TAPE, WASD_HELP, tape_act}, report::{self, Extra}, saves::{Battle, Head, Ratings, Resume, Shelf, sum}, tapes::{self, Item, Rack, Reel}};
+use crate::{Shell, bar::{Ask, Dials, Front, State, Window}, binds::Raw, hud::Pen, map::Map, menu::{Career, Kind, short}, mixer::Audio, nav::{Hands, Nav}, options::{Access, Act, Detail, KEYS_TAPE, Layout, Options, PAD_TAPE, tape_act}, report::{self, Extra}, saves::{Battle, Head, Ratings, Resume, Shelf, sum}, tapes::{self, Item, Rack, Reel}};
 use glam::{Vec2, vec2};
-use sdl3::{event::Event as Sdl, mouse::MouseButton};
-use thunder_brigade::{assets::{page::Book, scenario::Bonus, source::Source}, input::{Intent, PadState, deadzone}, sim::{Doing, Outcome, Score, World}};
+use sdl3::event::Event as Sdl;
+use thunder_brigade::{assets::{page::Book, scenario::Bonus, source::Source}, input::{Intent, PadState, aim_curve, deadzone}, training::{Need, Training}, sim::{Doing, Outcome, Score, World}};
 
 /// The battle at hand, as the menus or a save asked for it.
 pub struct Sortie { pub mission: String, pub kind: Kind, pub difficulty: usize, pub career: Career, pub resume: Option<Resume>,
@@ -30,6 +30,8 @@ pub enum Deed {
 pub struct Helm<'a> {
     src: &'a Source, book: &'a Book, sortie: &'a Sortie, options: &'a mut Options, kept: Options, shelf: Shelf, print: String,
     front: Front, hands: Hands, nav: Nav, asks: Vec<Ask>, keys: Intent,
+    /// Settings that wait to be written until the mouse button is up.
+    unsaved: bool,
     /// Whether the mouse steers, with the original's keys.
     aim: bool,
     /// The bar was opened with a controller, which stops the battle too.
@@ -49,20 +51,25 @@ impl<'a> Helm<'a> {
         // Instant action has no list of best results.
         let single = sortie.kind == Kind::Single && sortie.mission.starts_with("single") && !(sortie.mission.ends_with("instant action") && sortie.difficulty == 0);
         let best = single.then(|| Ratings::load().of(&sortie.mission, &print).first().map_or(0.0, |r| r.rating));
-        Helm { kept: options.clone(), aim: options.layout == Layout::Wasd, src, book, sortie, options, shelf: Shelf::open(), print, front: Front::default(), hands, nav: Nav::default(), asks: vec![], keys: Intent::default(), halt: false, captured: None, over: 0.0, told: false, why: String::new(), skipped: false, best, tape: false, rack: Rack::open(), tapes: vec![] }
+        Helm { kept: options.clone(), aim: options.layout == Layout::Wasd, src, book, sortie, options, shelf: Shelf::open(), print, front: Front::default(), hands, nav: Nav::default(), asks: vec![], keys: Intent::default(), unsaved: false, halt: false, captured: None, over: 0.0, told: false, why: String::new(), skipped: false, best, tape: false, rack: Rack::open(), tapes: vec![] }
     }
 
     /// The pad as it is now, so a button held since loading isn't a new press.
     pub fn rest(&mut self, sh: &mut Shell) { self.hands.was = sh.read_pad(&mut Default::default()).unwrap_or_default(); }
-    /// The controller was used last, so prompts name its buttons.
-    pub fn pad(&self) -> bool { self.hands.pad }
     /// The battle stands still while a window is open.
     pub fn paused(&self) -> bool { !self.front.windows.is_empty() || (self.halt && self.front.open()) }
     pub fn open(&self) -> bool { self.front.open() }
     /// How the world is to be drawn.
     pub fn looks(&self) -> (Detail, u32) { (self.options.detail, self.options.video) }
     pub fn access(&self) -> Access { self.options.access }
-    pub fn original(&self) -> bool { self.options.layout == Layout::Original }
+    /// The controls that a lesson asks for.
+    pub fn lesson(&self, l: &Training) -> String { let pad = self.hands.pad; l.controls(pad, |n: Need| self.options.binds.lesson(self.options.layout, pad, n)) }
+    /// How to finish the mission, if anything does that.
+    pub fn finish(&self) -> Option<String> {
+        let (b, a) = (&self.options.binds, Act::Finish);
+        let t = if self.hands.pad { b.label_pad(a).to_string() } else { b.label(self.options.layout, a) };
+        (!t.is_empty()).then(|| format!("Press '{t}' to finish"))
+    }
     pub fn ask(&mut self, a: Act) { self.asks.push(Ask::Do(a)); }
     fn training(&self) -> bool { self.sortie.mission == "training" }
     fn campaign(&self) -> Option<usize> { if let Kind::Campaign(i) = self.sortie.kind { Some(i) } else { None } }
@@ -76,24 +83,30 @@ impl<'a> Helm<'a> {
         if !open { self.nav = Nav { moved: self.nav.moved, ..Default::default() }; }
         match e {
             // The bar takes the arrows, Enter and Escape; other keys keep working.
-            Sdl::KeyDown { keycode: Some(k), keymod, repeat: false, .. } if self.front.windows.is_empty() && !(open && *k == sdl3::keyboard::Keycode::Escape) => {
-                if let Some(a) = if self.tape { tape_act(*k, *keymod) } else { self.options.layout.act(*k, *keymod) } { self.halt = false; self.ask(a); }
+            Sdl::KeyDown { keycode: Some(k), scancode, keymod, repeat: false, .. } if self.front.windows.is_empty() && !(open && *k == sdl3::keyboard::Keycode::Escape) => {
+                if let Some(a) = if self.tape { tape_act(*k, *keymod) } else { self.options.binds.act(self.options.layout, Raw::Key(*k, *scancode), *keymod) } { self.halt = false; self.ask(a); }
             }
             Sdl::MouseMotion { xrel, yrel, .. } if !open && !map && self.aim => {
                 self.keys.keys = false;
                 let pace = 0.0022 * Options::pace(self.options.mouse);
                 self.keys.aim_delta += vec2(*xrel, if self.options.invert { *yrel } else { -*yrel }) * pace;
             }
-            Sdl::MouseButtonDown { mouse_btn: MouseButton::Right, .. } if !open && !map && self.options.layout == Layout::Original => self.ask(Act::Aim),
+            Sdl::MouseButtonDown { mouse_btn, .. } if !open && !map => self.click(Raw::Mouse(*mouse_btn)),
+            Sdl::MouseWheel { y, .. } if !open && !map && *y != 0.0 => self.click(Raw::Wheel(*y > 0.0)),
             _ => {}
         }
+    }
+
+    /// What a mouse button asks for. While a recording plays, that's only the pointer.
+    fn click(&mut self, r: Raw) {
+        if let Some(a) = self.options.binds.act(self.options.layout, r, sdl3::keyboard::Mod::NOMOD).filter(|a| !self.tape || *a == Act::Aim) { self.ask(a); }
     }
 
     /// How the player flies in this frame.
     pub fn intent(&mut self, sh: &mut Shell, map: &mut Map) -> Intent {
         let open = self.front.open();
         let (keys, mouse) = (sh.events.keyboard_state(), sh.events.mouse_state());
-        let held = self.options.layout.held(|s| keys.is_scancode_pressed(s), |b| !map.open && mouse.is_mouse_button_pressed(b));
+        let held = self.options.binds.held(self.options.layout, |s| keys.is_scancode_pressed(s), |b| !map.open && mouse.is_mouse_button_pressed(b));
         // Turning with keys takes the mouse out of play, as in the original.
         if held.aim_rate != Vec2::ZERO { self.keys.keys = true; if self.options.layout == Layout::Original { self.aim = false; } }
         if self.options.layout == Layout::Original { self.keys.keys = !self.aim; }
@@ -105,7 +118,10 @@ impl<'a> Helm<'a> {
         if open { intent = Intent { drive: held.drive, keys: one.keys, ..Default::default() }; }
         if let Some(all) = sh.read_pad(&mut self.hands.was) {
             let was = self.hands.was;
-            let mut now = if open { all } else { map.buttons(all, &was) };
+            // The map has buttons of its own, and only the one that opens it can change.
+            let b = &self.options.binds;
+            let own = |p: PadState| PadState { map: b.down_pad(Act::Map, &p), ..p };
+            let mut now = if open { all } else if self.tape || !self.options.joystick { map.buttons(all, &was) } else { PadState { map: all.map, ..map.buttons(own(all), &own(was)) } };
             for v in [&mut now.left, &mut now.right] { *v = deadzone(*v, self.options.dead as f32 * 0.004); }
             let pressed = |f: fn(&PadState) -> bool| f(&now) && !f(&was);
             if open {
@@ -119,13 +135,13 @@ impl<'a> Helm<'a> {
                     intent = intent.merge(i);
                     for (f, a) in [(pressed(|p| p.sensors), Act::Pause), (pressed(|p| p.dpad[3]), Act::Pace(-1)), (pressed(|p| p.dpad[1]), Act::Pace(1)), (pressed(|p| p.prev), Act::Tank(-1)), (pressed(|p| p.next), Act::Tank(1)), (pressed(|p| p.camera), Act::View), (pressed(|p| p.target), Act::Free)] { if f { self.ask(a); } }
                 } else if self.options.joystick {
-                    let mut i = now.intent(&was);
+                    let mut i = Intent { drive: now.left, aim_rate: aim_curve(now.right), ..Default::default() }.merge(self.options.binds.held_pad(self.options.layout, &now));
                     i.aim_rate = (i.aim_rate * Options::pace(self.options.stick)).clamp(Vec2::NEG_ONE, Vec2::ONE);
                     intent = intent.merge(i);
-                    if pressed(|p| p.camera) { self.ask(Act::View); }
-                    if pressed(|p| p.sensors) { self.ask(Act::Sensors); }
-                    if pressed(|p| p.restart) { self.ask(Act::Finish); }
-                    if let Some(i) = (0..4).find(|&i| now.dpad[i] && !was.dpad[i]) { self.ask(if self.training() && i == 1 { Act::Onward } else { Act::Order(i) }); }
+                    // The map sees to its own button.
+                    let acts: Vec<Act> = self.options.binds.acts_pad(&now, &was).filter(|a| *a != Act::Map).collect();
+                    for a in acts { self.ask(a); }
+                    if self.training() && pressed(|p| p.dpad[1]) { self.ask(Act::Onward); }
                 }
                 self.hands.was = all;
             }
@@ -153,9 +169,10 @@ impl<'a> Helm<'a> {
             sound.levels(self.options);
             if self.options.fullscreen != self.kept.fullscreen { let _ = sh.window.set_fullscreen(self.options.fullscreen); }
             if self.options.layout != self.kept.layout { self.aim = self.options.layout == Layout::Wasd; }
-            if !self.hands.held { self.options.save(); }
+            self.unsaved = true;
             self.kept = self.options.clone();
         }
+        if self.unsaved && !self.hands.held { self.options.save(); self.unsaved = false; }
         out
     }
     /// Whether to record this battle: the lessons aren't.
@@ -181,8 +198,8 @@ impl<'a> Helm<'a> {
                 Act::Tank(n) => return Some(Deed::Tank(n)),
                 Act::Free => return Some(Deed::Free),
                 Act::Pace(n) => return Some(Deed::Pace(n)),
-                Act::Help => { self.front.show(Window::Help(if self.hands.pad { &PAD_TAPE } else { &KEYS_TAPE })); return None; }
-                Act::Bar | Act::Restart | Act::Exit | Act::View | Act::Volume | Act::Mouse | Act::Joystick | Act::Fullscreen | Act::Stick | Act::Keys(_) | Act::Detail(_) | Act::Video(_) | Act::Aid(_) | Act::Aim | Act::Record => {}
+                Act::Help => { self.front.show(Window::Help((if self.hands.pad { &PAD_TAPE[..] } else { &KEYS_TAPE }).iter().map(|r| (r.0.into(), r.1.into())).collect())); return None; }
+                Act::Bar | Act::Restart | Act::Exit | Act::View | Act::Volume | Act::Mouse | Act::Joystick | Act::Fullscreen | Act::Stick | Act::Keys(_) | Act::Controls | Act::Reset(_) | Act::Detail(_) | Act::Video(_) | Act::Aid(_) | Act::Aim | Act::Record => {}
                 _ => return None,
             }
         }
@@ -205,10 +222,13 @@ impl<'a> Helm<'a> {
                 if !open.is_empty() { self.front.show(Window::Book { title: format!("{} Summary", self.name()), open, fill: report::summary(self.book, w, self.campaign().is_some()), report: false }); }
             }
             Act::Help => match (self.hands.pad, self.options.layout, self.book.find("IngameHelpSingle")) {
-                (true, ..) => self.front.show(Window::Help(&PAD)),
-                (_, Layout::Original, Some(p)) => self.front.show(Window::Book { title: "Help".into(), open: vec![p], fill: Default::default(), report: false }),
-                _ => self.front.show(Window::Help(&WASD_HELP)),
+                // The original's own page, as long as it's true.
+                (false, Layout::Original, Some(p)) if self.options.binds.fresh(Layout::Original) => self.front.show(Window::Book { title: "Help".into(), open: vec![p], fill: Default::default(), report: false }),
+                (pad, l, _) => self.front.show(Window::Help(self.options.binds.help(l, pad))),
             },
+            Act::Controls => self.front.show(Window::Controls { pick: (0, if self.hands.pad { 2 } else { 0 }), first: 0, wait: false, lost: None }),
+            Act::Reset(false) => self.front.show(Window::Note { text: "Reset these controls?".into(), ok: Some(Act::Reset(true)), cross: true }),
+            Act::Reset(true) => self.options.binds.reset(self.options.layout),
             Act::Volume => self.front.show(Window::Dials(Dials::Volume, 0)),
             Act::Mouse => self.front.show(Window::Dials(Dials::Mouse, 0)),
             Act::Joystick => self.front.show(Window::Dials(Dials::Joystick, 0)),
