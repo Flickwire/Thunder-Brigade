@@ -1,6 +1,6 @@
 //! The Campaign and Scenario Setup screens: menus that open side by side on a
 //! glass pane, with lists of saves, scenarios and ratings.
-use crate::{hud::Pen, menu::{Career, short, title}, nav::{Hands, Nav, edit}, options::Options, pages::{inside, note}, report::{SIDES, sides}, saves::{Head, NAME, Ratings, Resume, Shelf, sum}};
+use crate::{hud::Pen, menu::{Career, short, title}, nav::{Hands, Nav, edit}, options::Options, pages::{inside, note}, report::{SIDES, sides}, saves::{Head, NAME, Ratings, Resume, Shelf, sum}, tapes::{self, Item, Rack, Reel}};
 use glam::{Vec2, Vec4, vec2, vec4};
 use thunder_brigade::{assets::{scenario::Scenario, source::Source}, sim::DIFFICULTIES};
 
@@ -14,6 +14,9 @@ const TOP: f32 = 200.0;
 /// Rows of a list, and of a list of ratings.
 const LINES: usize = 9;
 const RATED: usize = 8;
+
+/// The way to the recordings, which the original hasn't.
+const TAPES: &str = "Recordings";
 
 /// A message, and whether it was there before this frame's input.
 pub type Trouble = Option<(String, bool)>;
@@ -30,13 +33,14 @@ pub fn trouble(t: &mut Trouble, d: &mut Pen, nav: &Nav, hands: &Hands) -> bool {
 }
 
 /// What the player asked for that leaves this screen.
-pub enum Go { Main, Edit(String), Decorations, Brief(usize), Play(String), Battle(Option<usize>, Resume) }
+pub enum Go { Main, Edit(String), Decorations, Brief(usize), Play(String), Battle(Option<usize>, Resume), Watch(Box<Reel>) }
 
 struct Column { items: Vec<(&'static str, bool)>, pick: usize }
 enum Over {
     /// Saves or scenarios to choose from. When saving, the last row is for a new
     /// one, and a name can be typed.
-    List { saves: bool, rows: Vec<Head>, pick: usize, first: usize, name: Option<String> },
+    List { saves: bool, rows: Vec<Head>, pick: usize, first: usize, name: Option<String>, /// If they are recordings.
+        tapes: Vec<Item> },
     Ratings { rows: Vec<(String, f32)>, first: usize },
     Pilot(String),
     Best { name: String, rating: f32, time: f32 },
@@ -90,6 +94,9 @@ impl Holo {
             self.info = [title(k.src, &k.options.scenario), who, mates, format!("Difficulty: {}", DIFFICULTIES[k.options.difficulty])].map(|t| (t, String::new())).into();
             vec![("Play Scenario", s.is_some()), ("Load Scenario", true), ("Edit Scenario", s.is_some()), ("Scenario Ratings", !k.ratings.of(&k.options.scenario, &self.print).is_empty()), ("Exit To Main Menu", true)]
         };
+        let mut items = items;
+        // Only for those who have asked for recordings.
+        if k.options.record { items.insert(items.len() - 1, (TAPES, !Rack::open().list().is_empty())); }
         match self.columns.first_mut() { Some(c) => c.items = items, None => self.columns.push(Column { items, pick: 0 }) }
     }
 
@@ -106,13 +113,20 @@ impl Holo {
 
     /// Acts on a menu item. `Err` is something to tell the player.
     fn choose(&mut self, i: usize, k: &mut Desk) -> Result<Option<Go>, String> {
-        let list = |rows: Vec<Head>, pick: usize| Some(Over::List { saves: false, rows, pick, first: 0, name: None });
+        let list = |rows: Vec<Head>, pick: usize| Some(Over::List { saves: false, rows, pick, first: 0, name: None, tapes: vec![] });
+        let name = self.columns.last().map_or("", |c| c.items[i].0);
+        if name == TAPES {
+            let tapes = Rack::open().list();
+            if tapes.is_empty() { return Ok(None); }
+            self.over = Some(Over::List { saves: false, rows: tapes.iter().map(|t| Head::named(t.label())).collect(), pick: 0, first: 0, name: None, tapes });
+            return Ok(None);
+        }
         match (self.campaign, self.columns.len(), i) {
             (true, 1, 0) => self.columns.push(Column { items: vec![("Play Mission", k.career.done < k.missions.len()), ("Replay Mission", k.career.done > 0), ("Difficulty Level", true), ("Exit", true)], pick: 0 }),
             (false, 1, 0) => self.columns.push(Column { items: vec![("Start Game", true), ("Load Game", !self.here(k).is_empty()), ("Difficulty Level", true), ("Exit", true)], pick: 0 }),
             (true, 1, 1) => self.over = Some(Over::Pilot(String::new())),
             (true, 1, 2) => self.over = list(k.shelf.list(|h| h.pilot.is_some()), 0),
-            (true, 1, 3) => { let rows = k.shelf.list(|h| h.pilot.is_some()); self.over = Some(Over::List { saves: true, pick: rows.len(), rows, first: 0, name: None }); }
+            (true, 1, 3) => { let rows = k.shelf.list(|h| h.pilot.is_some()); self.over = Some(Over::List { saves: true, pick: rows.len(), rows, first: 0, name: None, tapes: vec![] }); }
             (true, 1, 4) => return Ok(Some(Go::Decorations)),
             (true, 1, 5) => self.over = Some(Over::Ratings { rows: k.missions.iter().map(|m| short(m)).zip(k.career.ratings.iter().copied()).collect(), first: 0 }),
             (true, 1, _) => { self.leave(k.career)?; return Ok(Some(Go::Main)); }
@@ -252,7 +266,7 @@ impl Holo {
                 }
                 if out || nav.back || nav.ok { sound("WrapperMenuBack"); self.over = None; }
             }
-            Over::List { saves, rows, pick, first, name } => {
+            Over::List { saves, rows, pick, first, name, tapes } => {
                 let n = rows.len() + *saves as usize;
                 let row = |i: usize| [350.0, TOP + i as f32 * 20.0, 175.0, 20.0];
                 let (step, out) = arrows(d, nav, hands, at, 525.0, 346.0, n, LINES, *first);
@@ -282,6 +296,10 @@ impl Holo {
                 }
                 if !chosen { return Ok(None); }
                 sound("WrapperMenuSelect");
+                if let Some(t) = tapes.get(*pick).cloned() {
+                    self.over = None;
+                    return Ok(Some(Go::Watch(Box::new(Rack::load(&t, |m| tapes::print(k.src, m))?))));
+                }
                 if *saves {
                     let Some(t) = name else { *name = Some(match rows.get(*pick) { Some(h) => h.name.clone(), None if hands.pad => k.shelf.fresh(&k.career.title()), None => String::new() }); return Ok(None) };
                     let t = if t.trim().is_empty() { k.shelf.fresh(&k.career.title()) } else { t.trim().into() };

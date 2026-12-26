@@ -1,7 +1,7 @@
 //! Fixed-step game simulation: no rendering, no device input, deterministic,
 //! and serialisable so a battle can be saved. The rules are the original's, which
 //! ran ten times a second; this runs faster, so rates are per second here.
-use crate::{assets::scenario::{Condition, Kind as When, Scenario, Unit as Spawn}, input::Intent, kit::{self, building, spec}, shape::Shape, terrain::Terrain};
+use crate::{assets::scenario::{Condition, Kind as When, Scenario, Unit as Spawn}, input::Intent, kit::{self, building, spec}, same::Same, shape::Shape, terrain::Terrain};
 pub use crate::kit::{DESIGNATOR, Gun, MINE, MISSILE, PLASMA, RAIL, ROCKETS, WEAPONS};
 use glam::{Mat4, Vec2, Vec3, vec2, vec3};
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,9 @@ use std::collections::{HashMap, HashSet};
 mod ai;
 #[path = "blend.rs"]
 mod blend;
+#[path = "tape.rs"]
+pub mod tape;
+pub use tape::Doing;
 
 pub const DT: f32 = 1.0 / 120.0;
 /// Steps in one of the original's ticks.
@@ -116,11 +119,11 @@ impl Default for Unit {
     }
 }
 
-pub fn forward(yaw: f32, pitch: f32) -> Vec3 { vec3(-yaw.sin() * pitch.cos(), pitch.sin(), -yaw.cos() * pitch.cos()) }
-pub fn right(yaw: f32) -> Vec3 { vec3(yaw.cos(), 0.0, -yaw.sin()) }
+pub fn forward(yaw: f32, pitch: f32) -> Vec3 { vec3(-yaw.sinf() * pitch.cosf(), pitch.sinf(), -yaw.cosf() * pitch.cosf()) }
+pub fn right(yaw: f32) -> Vec3 { vec3(yaw.cosf(), 0.0, -yaw.sinf()) }
 /// Game units (x east, y north) to engine metres (x east, z south).
 pub fn to_engine(p: Vec2) -> Vec2 { vec2(p.x, -p.y) / 64.0 }
-fn flat(v: Vec3) -> f32 { v.x.hypot(v.z) }
+fn flat(v: Vec3) -> f32 { v.x.hypotf(v.z) }
 
 impl Unit {
     fn spawn(id: u32, s: &Spawn, t: &Terrain, chance: f32) -> Self {
@@ -249,7 +252,7 @@ impl Unit {
     fn faces(&self, at: Vec3, two: bool) -> Vec<Face> {
         let p = self.to_local(at) - self.to_local(self.centre());
         // Turned from the nose, to the right.
-        let a = p.x.atan2(-p.z).to_degrees();
+        let a = p.x.atan2f(-p.z).to_degrees();
         let side = if a >= 0.0 { Face::Right } else { Face::Left };
         let end = if a.abs() < 90.0 { Face::Front } else { Face::Back };
         if two { vec![end, side] } else if !(36.0..=144.0).contains(&a.abs()) { vec![end] } else { vec![side] }
@@ -338,7 +341,7 @@ impl Unit {
         let nose = forward(self.yaw, self.pitch);
         self.vel *= 1.0 - DRAG * DT;
         // Braking takes a ninth of the speed every tenth of a second.
-        let (push, hold) = if i.drive.y == BRAKE { (0.0, 0.89f32.powf(DT * 10.0)) } else { (i.drive.y, 1.0) };
+        let (push, hold) = if i.drive.y == BRAKE { (0.0, 0.89f32.power(DT * 10.0)) } else { (i.drive.y, 1.0) };
         if self.stall <= 0.0 { self.vel = self.vel * hold + (nose * push + right(self.yaw) * i.drive.x) * top * THRUST * DT; }
         if i.lift != 0.0 { self.vel.y += i.lift * top * THRUST * DT; }
         let now = self.vel.length();
@@ -391,14 +394,14 @@ impl Unit {
             let (a, b) = (t.height(self.pos.x + r.x, self.pos.z + r.z), t.height(self.pos.x - r.x, self.pos.z - r.z));
             let high = self.pos.y - (a + b) / 2.0;
             // Close to the ground it lies along it.
-            self.felt.y = ((a - b) / (2.0 * self.radius)).atan() * (1.0 - (high - 4.7) / 10.9).clamp(0.0, 1.0);
+            self.felt.y = ((a - b) / (2.0 * self.radius)).atanf() * (1.0 - (high - 4.7) / 10.9).clamp(0.0, 1.0);
         }
         self.roll += (0.436 * self.spin.x.clamp(-1.0, 1.0) - self.felt.y - self.roll).clamp(-0.42, 0.42) * 1.25 * DT;
         self.roll = self.roll.clamp(-0.436, 0.436);
         let pace = flat(self.vel);
         if lifting || pace < 0.6 { return; }
         let way = self.vel * vec3(1.0, 0.0, 1.0) / pace;
-        if feel { self.felt.z = if near { 0.0 } else { (1..10).map(|n| { let d = n as f32 * 7.8125; let p = self.pos + way * d; ((t.height(p.x, p.z) - self.pos.y) / d).atan() }).fold(f32::MIN, f32::max) }; }
+        if feel { self.felt.z = if near { 0.0 } else { (1..10).map(|n| { let d = n as f32 * 7.8125; let p = self.pos + way * d; ((t.height(p.x, p.z) - self.pos.y) / d).atanf() }).fold(f32::MIN, f32::max) }; }
         let want = (self.felt.z * way.dot(forward(self.yaw, 0.0))).clamp(-0.87, 0.87);
         // The pilot's own aim holds for three seconds, then lets go over four.
         let hold = (1.0 - (self.level - 3.0) / 4.0).clamp(0.0, 1.0);
@@ -442,8 +445,8 @@ impl Shot {
     fn place(&self, d: f32) -> Vec3 {
         let Some(a) = self.arc else { return self.from + self.dir * d };
         let turn = a.radius * a.angle;
-        let on = |t: f32| self.from + self.dir * (a.radius * t.sin()) + a.side * (a.radius * (1.0 - t.cos()));
-        if d < turn { on(d / a.radius) } else { on(a.angle) + (self.dir * a.angle.cos() + a.side * a.angle.sin()) * (d - turn) }
+        let on = |t: f32| self.from + self.dir * (a.radius * t.sinf()) + a.side * (a.radius * (1.0 - t.cosf()));
+        if d < turn { on(d / a.radius) } else { on(a.angle) + (self.dir * a.angle.cosf() + a.side * a.angle.sinf()) * (d - turn) }
     }
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -603,6 +606,9 @@ pub struct World {
     next_id: u32,
     #[serde(skip)]
     before: Option<blend::Before>,
+    /// The recording being made, if any.
+    #[serde(skip)]
+    pub tape: Option<tape::Tape>,
 }
 
 /// An empty battle, without ground or mission: what a save is read over.
@@ -613,7 +619,7 @@ impl Default for World {
             target: None, target_locked: false, waypoint: None, outcome: Outcome::Playing, accomplished: false, boarding: false, fallen: None, time: 0.0, difficulty: 2, saves: 0,
             active_sensors: true, command: Command::FireAtWill, orders: HashMap::new(), rules: Default::default(), standing: Default::default(),
             sight: HashMap::new(), shown: HashMap::new(), visible: HashSet::new(), known: HashSet::new(), tracked: false, seen: HashSet::new(), lights: HashMap::new(), ai: Default::default(), finished: HashSet::new(),
-            totals: [[0; 4]; 2], wingmen: 0, fastest: 0.0, tick: 0, fired: 0, seed: 0x2F6E_2B1, next_id: 0, before: None,
+            totals: [[0; 4]; 2], wingmen: 0, fastest: 0.0, tick: 0, fired: 0, seed: 0x2F6E_2B1, next_id: 0, before: None, tape: None,
         }
     }
 }
@@ -1030,7 +1036,7 @@ impl World {
         let from = l.pos + Vec3::Y * 10.0;
         let way = to - from;
         // Turning takes a while, and the path must clear the hills.
-        let turn = { let a = right(l.yaw - l.barrel.x).dot(way).atan2(forward(l.yaw - l.barrel.x, 0.0).dot(way)); a.abs().to_degrees() / 25.0 };
+        let turn = { let a = right(l.yaw - l.barrel.x).dot(way).atan2f(forward(l.yaw - l.barrel.x, 0.0).dot(way)); a.abs().to_degrees() / 25.0 };
         let n = (flat(way) / 100.0).ceil().max(1.0) as u32;
         let ridge = (0..=n).map(|i| { let p = from + way * (i as f32 / n as f32); self.terrain.rough(p.x, p.z) }).fold(f32::MIN, f32::max);
         let high = (from.y.max(self.terrain.height(to.x, to.z) + 23.4) + 234.4).max(ridge + 78.1);
@@ -1061,9 +1067,9 @@ impl World {
                 let side = (to - dir * to.dot(dir)).normalize_or(Vec3::Y);
                 let (x, y) = (to.dot(dir), to.dot(side).max(1e-3));
                 let r = gun.turn.min(0.98 * (x * x + y * y) / (2.0 * y));
-                let angle = (x.atan2(r - y) - (r / x.hypot(r - y)).min(1.0).acos()).rem_euclid(std::f32::consts::TAU);
+                let angle = (x.atan2f(r - y) - (r / x.hypotf(r - y)).min(1.0).acosf()).rem_euclid(std::f32::consts::TAU);
                 s.arc = Some(Arc { side, radius: r, angle });
-                length = r * angle + (to - dir * (r * angle.sin()) - side * (r * (1.0 - angle.cos()))).length();
+                length = r * angle + (to - dir * (r * angle.sinf()) - side * (r * (1.0 - angle.cosf()))).length();
                 let next = gun.time(length, self.fastest);
                 let done = (next - when).abs() < 0.05;
                 when = next;
@@ -1116,6 +1122,7 @@ impl World {
     }
 
     pub fn step(&mut self, intent: &Intent) -> Vec<Event> {
+        self.tape_step(intent);
         self.note();
         let mut ev = vec![];
         self.blasts.retain_mut(|b| { b.age += DT; b.age < b.kind.time() });
@@ -1214,8 +1221,8 @@ impl World {
         let guess = { let mut x = (volley as u32).wrapping_mul(0x9E37_79B9) ^ u.id.wrapping_mul(0x85EB_CA6B) ^ 0x5bd1; chance(&mut x) * 2.0 - 1.0 };
         let time = f.centre().distance(muzzle) / kit::BUNKER.top;
         let to = f.centre() + f.vel * time * (1.0 + 0.5 * guess) - muzzle;
-        let bearing = -(right(u.yaw).dot(to)).atan2(forward(u.yaw, 0.0).dot(to));
-        let want = vec2(-bearing, (to.y / to.length().max(1.0)).asin().clamp(-0.873, 0.873));
+        let bearing = -(right(u.yaw).dot(to)).atan2f(forward(u.yaw, 0.0).dot(to));
+        let want = vec2(-bearing, (to.y / to.length().max(1.0)).asinf().clamp(-0.873, 0.873));
         let turn = 0.436 * DT;
         let mut off = want - u.barrel;
         off.x = (off.x + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
@@ -1247,15 +1254,15 @@ impl World {
         // 31 m/s each second; drifting sideways dies away.
         let want = (0.5 * to.length()).min(u.top_speed());
         let pace = if pace <= want { (pace + 31.25 * DT).min(want) } else { want };
-        u.vel = (u.vel - dir * u.vel.dot(dir)) * 0.85f32.powf(DT * 10.0) + dir * pace;
+        u.vel = (u.vel - dir * u.vel.dot(dir)) * 0.85f32.power(DT * 10.0) + dir * pace;
         let ease = |v: f32, by: f32| v - v.clamp(-by * DT, by * DT);
         // Lines up with the door, three degrees each second.
-        let off = (u.yaw - out.x.atan2(out.z) + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+        let off = (u.yaw - out.x.atan2f(out.z) + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
         u.yaw += ease(off, 0.0524) - off;
         (u.pitch, u.roll, u.spin) = (ease(u.pitch, 0.0873), ease(u.roll, 0.0873), Vec2::ZERO);
         u.pos += u.vel * DT;
         u.pos.y = u.pos.y.max(self.terrain.height(u.pos.x, u.pos.z) - u.belly() + 0.5);
-        if shut && (u.pos.x - inside.x).hypot(u.pos.z - inside.z) < 4.6875 { self.doors[k].closing = true; }
+        if shut && (u.pos.x - inside.x).hypotf(u.pos.z - inside.z) < 4.6875 { self.doors[k].closing = true; }
     }
 
     /// Whether a unit is on its way in by a door.
@@ -1290,7 +1297,7 @@ impl World {
                     if d.open >= 1.0 && let Some(i) = self.parked.iter().position(|u| u.id == id) {
                         // It runs straight out for 1.4 seconds before it can be steered.
                         let mut u = self.parked.remove(i);
-                        (u.pos, u.yaw, u.vel, u.leaving) = (inside, (-out.x).atan2(-out.z), out * 31.25, 1.4);
+                        (u.pos, u.yaw, u.vel, u.leaving) = (inside, (-out.x).atan2f(-out.z), out * 31.25, 1.4);
                         self.units.push(u);
                         self.muster();
                     }

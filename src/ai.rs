@@ -229,7 +229,7 @@ impl World {
                 else { (c.drive.y, c.aim_rate.x) = (BRAKE, d.dot(flat(right(u.yaw))).signum()); }
             }
             Dock::Turn(_) => {
-                let off = (-flat(out).dot(flat(right(u.yaw)))).atan2(-flat(out).dot(nose(u.yaw)));
+                let off = (-flat(out).dot(flat(right(u.yaw)))).atan2f(-flat(out).dot(nose(u.yaw)));
                 let d = &self.doors[k];
                 if off.abs() < 5f32.to_radians() && d.user == Some(u.id) && d.open > 0.993 { self.units[i].dock = Some(Dock::Enter(k)); }
                 else { (c.drive.y, c.aim_rate.x) = (BRAKE, (off * 0.917).clamp(-0.4, 0.4)); }
@@ -663,7 +663,7 @@ impl World {
         let mut w = toc.defend as f32 * (1.0 - f) + toc.attack as f32 * f + toc.target as f32 * (1.0 - near(true) / 1562.5).max(0.0);
         // Grows for two minutes after a hit and then stops, as in the original.
         let since = (self.time - foe.last_hit) / 120.0;
-        w += toc.vengeance as f32 * (((foe.hits as f32 + 1.0).ln() + if foe.hits > 0 && since <= 1.0 { 2.0 * since } else { 0.0 }) / 7.0).min(1.0);
+        w += toc.vengeance as f32 * (((foe.hits as f32 + 1.0).lnf() + if foe.hits > 0 && since <= 1.0 { 2.0 * since } else { 0.0 }) / 7.0).min(1.0);
         if self.all().any(|u| u.target && foe.members.contains(&u.id)) { w += 0.5 * toc.target as f32; }
         w
     }
@@ -971,7 +971,7 @@ impl World {
                 if d.0 < 0 || d.1 < 0 || d.0 >= n.0 || d.1 >= n.1 { continue; }
                 let slant = if k < 4 { 1.0 } else { std::f32::consts::SQRT_2 };
                 // Slopes beyond 15 degrees cost more, up to four times at 40.
-                let steep = ((((ground(d) - h) / (slant * square)).atan().to_degrees() - 15.0) / 25.0).clamp(0.0, 1.0);
+                let steep = ((((ground(d) - h) / (slant * square)).atanf().to_degrees() - 15.0) / 25.0).clamp(0.0, 1.0);
                 let bad = if !q.wary { 0 } else if let Some(m) = danger { m[at(d)] as u32 } else { self.danger(q.team, d) };
                 // Eighths, to keep whole numbers.
                 let new = so_far + (8.0 * (32.0 * slant * (1.0 + 3.0 * steep) + bad as f32)) as u32;
@@ -1410,7 +1410,7 @@ fn cluster(all: &[(u32, Vec2)], wide: f32) -> Vec<Vec<u32>> {
 /// How to turn and tilt to point at something: most of the way in one go.
 fn point(me: &Unit, at: Vec3) -> Vec2 {
     let d = at - me.centre();
-    let (side, up) = (d.dot(right(me.yaw)).atan2(d.dot(forward(me.yaw, 0.0))), d.y.atan2(flat(d).length()) - me.aim());
+    let (side, up) = (d.dot(right(me.yaw)).atan2f(d.dot(forward(me.yaw, 0.0))), d.y.atan2f(flat(d).length()) - me.aim());
     vec2(side * 3.211 / 4.0, up * 2.865 / 4.0).clamp(Vec2::NEG_ONE, Vec2::ONE)
 }
 /// How to turn so as to pass a point no further off than `near`, at full thrust;

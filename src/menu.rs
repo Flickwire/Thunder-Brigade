@@ -1,6 +1,6 @@
 //! The main menu, briefings, debriefings and information pages, and the pilot's
 //! record, drawn with the original's art in the original's places.
-use crate::{Shell, editor::Editor, holo::{self, Desk, Go, Holo, Trouble}, hud::Pen, map, mixer::Audio, nav::{Hands, Nav}, options::{Options, replace, set_aside}, pages::{Inserts, inside, lay}, render::{Batch, Camera, Layers, Renderer, Scene, perspective}, report, saves::{Ratings, Resume, Shelf}};
+use crate::{Shell, editor::Editor, holo::{self, Desk, Go, Holo, Trouble}, hud::Pen, map, mixer::Audio, nav::{Hands, Nav}, options::{Options, replace, set_aside}, pages::{Inserts, inside, lay}, render::{Batch, Camera, Layers, Renderer, Scene, perspective}, report, saves::{Ratings, Resume, Shelf}, tapes::Reel};
 use glam::{Mat4, Vec2, Vec3, Vec4, vec2, vec3, vec4};
 use sdl3::{event::{Event as Sdl, WindowEvent}, keyboard::Keycode};
 use serde::{Deserialize, Serialize};
@@ -84,7 +84,7 @@ impl Career {
 pub enum Kind { Single, Campaign(usize) }
 /// `resume` is a saved battle to go on with. The campaign has `Ended` once its
 /// last debriefing has been read.
-pub enum Choice { Play { mission: String, kind: Kind, difficulty: usize, resume: Option<Resume> }, Ended, Quit }
+pub enum Choice { Play { mission: String, kind: Kind, difficulty: usize, resume: Option<Resume> }, Watch(Box<Reel>), Ended, Quit }
 
 /// What to open the menus on. A scenario may come with a result for the list of
 /// the best ones.
@@ -213,6 +213,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
         let click = |t: &str| sound.play(t, 0.6);
         let mut go: Option<At> = None;
         let mut play: Option<(String, Kind, Option<Resume>)> = None;
+        let mut reel = None;
         let (mut model, mut asks, mut over) = (None, false, None);
         match &mut at {
             At::Main { pick, dot, leave } => {
@@ -258,6 +259,7 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
                     Some(Go::Decorations) => go = Some(At::Read(Box::new(Reader { open: book.find("Decorations").into_iter().collect(), ..Reader::new(None) }))),
                     Some(Go::Brief(i)) => match brief(src, &missions[i], Kind::Campaign(i)) { Ok(b) => go = Some(b), Err(e) => trouble = unreadable(&e) },
                     Some(Go::Edit(m)) => match playable(src, &m).and_then(|_| Editor::open(src, &m)) { Ok(e) => go = Some(At::Edit(Box::new(e))), Err(e) => trouble = unreadable(&e) },
+                    Some(Go::Watch(r)) => reel = Some(r),
                     Some(Go::Play(m)) => play = Some((m, Kind::Single, None)),
                     Some(Go::Battle(c, r)) => play = Some((r.battle.mission.clone(), c.map_or(Kind::Single, Kind::Campaign), Some(r))),
                 }
@@ -354,6 +356,11 @@ pub fn run(sh: &mut Shell, src: &Source, wrapper: &Archive, sound: &Audio, caree
         frame += 1;
         if let Some(f) = &sh.shot && frame >= 3 && !matches!(&at, At::Edit(e) if !e.ready()) && (over.is_none() || matches!(&at, At::Read(p) if p.brief.as_ref().and_then(|b| b.map.as_ref()).is_none_or(|m| m.ready()))) { fs::write(f, r.capture(size)).map_err(|e| e.to_string())?; return Ok(Choice::Quit); }
         sh.window.gl_swap_window();
+        if let Some(r2) = reel {
+            typing.stop(&sh.window);
+            loading(sh, &mut r, wrapper)?;
+            return Ok(Choice::Watch(r2));
+        }
         if let Some((mission, kind, resume)) = play {
             typing.stop(&sh.window);
             loading(sh, &mut r, wrapper)?;

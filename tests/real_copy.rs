@@ -225,6 +225,8 @@ fn wording_matches_the_original() {
         "Press ENTER to continue", "Press ENTER to finish", "fly to",
         // Only printed in a terminal.
         "Your campaign record (", ") can't be read:", "Invalid training script file training.ini",
+        // Recordings.
+        "Record Battles", "Save Recording", "Next Tank", "Previous Tank", "Free Camera", "Slower / Faster", "Previous / next tank", "Move the free camera", "Free camera up / down", "Move faster", "Flying keys", "Left / Right", "B / N", ", / .", "This recording plays differently in this version.",
         // Files.
         "instant action", "scenario templates/", "campaign scenarios/", "single player", "single player scenarios/instant action", "single player scenarios/venetrop domination",
     ];
@@ -332,4 +334,42 @@ fn training_can_be_finished() {
     assert!(!t.over && !w.accomplished);
     t.enter(&mut w, &mut vec![]);
     assert!(t.over && w.outcome == Outcome::Playing);
+}
+
+/// A recording has to play out as the battle did, in any mission.
+#[test]
+fn every_recording_plays_the_same() {
+    use thunder_brigade::{input::Intent, sim::{Command, Doing, Order, tape::{Entry, entries}}};
+    let Some(s) = game() else { return };
+    let only = std::env::var("THUNDER_BRIGADE_ONLY").unwrap_or_default();
+    let list: Vec<String> = s.list().map(|f| f.0.to_string()).filter(|f| f.ends_with(".sce") && !f.starts_with("training") && f.contains(&only)).collect();
+    let models = &Archive::parse(s.read("3dmodels.dat").unwrap()).unwrap();
+    std::thread::scope(|t| for part in list.chunks(list.len().div_ceil(2).max(1)) { let s = &s; t.spawn(move || for f in part {
+        let m = Scenario::parse(&s.read(f).unwrap()).unwrap();
+        let p = Planet::parse(s.read(&format!("planets/{}.lcs", m.terrain)).unwrap()).unwrap();
+        let mut stock = Stock::default();
+        for u in std::iter::once(&m.player).chain(&m.units) { stock.add(models, &u.kind, u.team).unwrap(); }
+        let mut a = World::new(Terrain::from_planet(&p), m.clone(), 2, Standing::default());
+        a.shape(|k, t| stock.shape(k, t));
+        a.scout();
+        // From a little way in, as a battle that was saved.
+        for _ in 0..777 { a.step(&Intent::default()); }
+        let start = a.record().unwrap();
+        a.units[0].armour = [1e9; 4];
+        let mate = a.units.iter().find(|u| u.wingman).map(|u| u.id);
+        let foe = a.units.iter().find(|u| u.team != a.units[0].team).map(|u| u.id);
+        for n in 0..(90.0 / DT) as u32 {
+            let k = n as f32 * 0.01;
+            a.step(&Intent { drive: glam::vec2(k.sin() * 0.3, 1.0), aim_rate: glam::vec2((k * 0.3).sin(), (k * 0.7).cos() * 0.2), aim_delta: glam::vec2((n % 7) as f32 * 1e-4, 0.0), fire: n % 300 < 200, weapon_step: (n % 500 == 0) as i32, next_target: n % 700 == 0, ..Default::default() });
+            match n { 1000 => { a.does(Doing::Wing(Command::CoverMe)); } 2000 => { a.does(Doing::Sensors); } 3000 => if let (Some(i), Some(t)) = (mate, foe) { a.does(Doing::Send(i, Order::Attack(t))); }, 4001 => { a.does(Doing::Save); } 5000 => if let Some(i) = mate { a.does(Doing::Recall(i)); }, _ => {} }
+        }
+        let tape = a.tape.as_ref().unwrap().track().take();
+        let mut b: World = serde_json::from_slice(&start).unwrap();
+        b.resume(Terrain::from_planet(&p), m);
+        b.units[0].armour = [1e9; 4];
+        let mut checks = 0;
+        for e in entries(&tape) { match e { Entry::Step(i) => { b.step(&i); } Entry::Does(d) => { b.does(d); } Entry::Check(n) => { assert_eq!(n, b.print(), "{f}: differs at {:.0}s", b.time); checks += 1; } } }
+        assert_eq!((a.print(), a.time.to_bits()), (b.print(), b.time.to_bits()), "{f}");
+        if std::env::var_os("THUNDER_BRIGADE_VERBOSE").is_some() { println!("{f}: start {} KB, tape {} KB, {checks} checks, {:.0}s", start.len() / 1024, tape.len() / 1024, b.time); }
+    }); });
 }

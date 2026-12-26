@@ -1,6 +1,6 @@
 [package]
 name = "thunder-brigade"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "MIT"
 description = "Unofficial native Linux remake of Thunder Brigade (1998), played from your own copy"
@@ -8,8 +8,9 @@ repository = "https://github.com/Flickwire/thunder-brigade"
 keywords = ["thunder-brigade", "game", "remake", "hovertank", "steamdeck"]
 
 [dependencies]
-glam = { version = "0.34.4", features = ["serde"] }
+glam = { version = "0.34.4", features = ["serde", "libm"] }
 glow = "0.18.0"
+libm = "0.2"
 lewton = "0.10.2"
 lzma-rust2 = "0.27.0"
 miniz_oxide = "0.9"

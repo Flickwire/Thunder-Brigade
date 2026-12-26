@@ -1,12 +1,14 @@
 //! Between the player's hands and the battle: keys and buttons, the menu bar and
 //! its windows, saving, and the report at the end.
-use crate::{Shell, bar::{Ask, Dials, Front, State, Window}, hud::Pen, map::Map, menu::{Career, Kind, short}, mixer::Audio, nav::{Hands, Nav}, options::{Access, Act, Detail, Layout, Options, PAD, WASD_HELP}, report::{self, Extra}, saves::{Battle, Head, Ratings, Resume, Shelf, sum}};
+use crate::{Shell, bar::{Ask, Dials, Front, State, Window}, hud::Pen, map::Map, menu::{Career, Kind, short}, mixer::Audio, nav::{Hands, Nav}, options::{Access, Act, Detail, KEYS_TAPE, Layout, Options, PAD, PAD_TAPE, WASD_HELP, tape_act}, report::{self, Extra}, saves::{Battle, Head, Ratings, Resume, Shelf, sum}, tapes::{self, Item, Rack, Reel}};
 use glam::{Vec2, vec2};
 use sdl3::{event::Event as Sdl, mouse::MouseButton};
-use thunder_brigade::{assets::{page::Book, scenario::Bonus, source::Source}, input::{Intent, PadState, deadzone}, sim::{Outcome, Score, World}};
+use thunder_brigade::{assets::{page::Book, scenario::Bonus, source::Source}, input::{Intent, PadState, deadzone}, sim::{Doing, Outcome, Score, World}};
 
 /// The battle at hand, as the menus or a save asked for it.
-pub struct Sortie { pub mission: String, pub kind: Kind, pub difficulty: usize, pub career: Career, pub resume: Option<Resume> }
+pub struct Sortie { pub mission: String, pub kind: Kind, pub difficulty: usize, pub career: Career, pub resume: Option<Resume>,
+    /// A recording to watch instead of fighting.
+    pub reel: Option<Reel> }
 
 /// What is left for the battle itself to do.
 pub enum Deed {
@@ -21,6 +23,8 @@ pub enum Deed {
     Tell(&'static str),
     /// A save to go on with: a pilot, a battle or both.
     Load(Option<Career>, Option<Resume>),
+    /// A recording to watch, or what to do with the one that plays.
+    Watch(Item), Keep(String), Hold, Tank(i32), Free, Pace(i32),
 }
 
 pub struct Helm<'a> {
@@ -34,6 +38,8 @@ pub struct Helm<'a> {
     over: f32, told: bool,
     pub why: String, pub skipped: bool,
     best: Option<f32>,
+    /// A recording is being watched, and those on the list.
+    pub tape: bool, rack: Rack, tapes: Vec<Item>,
 }
 
 impl<'a> Helm<'a> {
@@ -43,7 +49,7 @@ impl<'a> Helm<'a> {
         // Instant action has no list of best results.
         let single = sortie.kind == Kind::Single && sortie.mission.starts_with("single") && !(sortie.mission.ends_with("instant action") && sortie.difficulty == 0);
         let best = single.then(|| Ratings::load().of(&sortie.mission, &print).first().map_or(0.0, |r| r.rating));
-        Helm { kept: options.clone(), aim: options.layout == Layout::Wasd, src, book, sortie, options, shelf: Shelf::open(), print, front: Front::default(), hands, nav: Nav::default(), asks: vec![], keys: Intent::default(), halt: false, captured: None, over: 0.0, told: false, why: String::new(), skipped: false, best }
+        Helm { kept: options.clone(), aim: options.layout == Layout::Wasd, src, book, sortie, options, shelf: Shelf::open(), print, front: Front::default(), hands, nav: Nav::default(), asks: vec![], keys: Intent::default(), halt: false, captured: None, over: 0.0, told: false, why: String::new(), skipped: false, best, tape: false, rack: Rack::open(), tapes: vec![] }
     }
 
     /// The pad as it is now, so a button held since loading isn't a new press.
@@ -71,7 +77,7 @@ impl<'a> Helm<'a> {
         match e {
             // The bar takes the arrows, Enter and Escape; other keys keep working.
             Sdl::KeyDown { keycode: Some(k), keymod, repeat: false, .. } if self.front.windows.is_empty() && !(open && *k == sdl3::keyboard::Keycode::Escape) => {
-                if let Some(a) = self.options.layout.act(*k, *keymod) { self.halt = false; self.ask(a); }
+                if let Some(a) = if self.tape { tape_act(*k, *keymod) } else { self.options.layout.act(*k, *keymod) } { self.halt = false; self.ask(a); }
             }
             Sdl::MouseMotion { xrel, yrel, .. } if !open && !map && self.aim => {
                 self.keys.keys = false;
@@ -108,7 +114,11 @@ impl<'a> Helm<'a> {
             } else {
                 if all != PadState::default() { self.hands.pad = true; }
                 if pressed(|p| p.pause) { self.asks.push(Ask::Do(Act::Bar)); self.halt = true; }
-                if self.options.joystick {
+                if self.tape {
+                    let i = Intent { aim_rate: now.intent(&was).aim_rate * Options::pace(self.options.stick), drive: now.left, lift: now.climb as i32 as f32 - now.descend as i32 as f32, fire: now.rt > 0.25, precise: now.lt > 0.25, ..Default::default() };
+                    intent = intent.merge(i);
+                    for (f, a) in [(pressed(|p| p.sensors), Act::Pause), (pressed(|p| p.dpad[3]), Act::Pace(-1)), (pressed(|p| p.dpad[1]), Act::Pace(1)), (pressed(|p| p.prev), Act::Tank(-1)), (pressed(|p| p.next), Act::Tank(1)), (pressed(|p| p.camera), Act::View), (pressed(|p| p.target), Act::Free)] { if f { self.ask(a); } }
+                } else if self.options.joystick {
                     let mut i = now.intent(&was);
                     i.aim_rate = (i.aim_rate * Options::pace(self.options.stick)).clamp(Vec2::NEG_ONE, Vec2::ONE);
                     intent = intent.merge(i);
@@ -134,6 +144,8 @@ impl<'a> Helm<'a> {
                 Ask::Next => out.push(Deed::Next),
                 Ask::Save(name) => if let Err(e) = self.save(&name, w) { self.note(&e); },
                 Ask::Open(h) => match self.load(&h) { Ok(d) => out.push(d), Err(e) => self.note(&e) },
+                Ask::Tape(i) => out.extend(self.tapes.get(i).cloned().map(Deed::Watch)),
+                Ask::Keep(name) => out.push(Deed::Keep(name)),
                 Ask::Do(a) => out.extend(self.act(a, w)),
             }
         }
@@ -146,18 +158,45 @@ impl<'a> Helm<'a> {
         }
         out
     }
-    fn note(&mut self, t: &str) { self.front.show(Window::Note { text: t.into(), ok: None, cross: false }); }
+    /// Whether to record this battle: the lessons aren't.
+    pub fn records(&self) -> bool { self.options.record && !self.tape && !self.training() }
+    /// What a recording's file says of this battle.
+    pub fn head(&self) -> tapes::Head { tapes::Head { mission: self.sortie.mission.clone(), campaign: self.campaign(), difficulty: self.sortie.difficulty, scenario: self.print.clone(), ..Default::default() } }
+    pub fn note(&mut self, t: &str) { self.front.show(Window::Note { text: t.into(), ok: None, cross: false }); }
 
     fn act(&mut self, a: Act, w: &World) -> Option<Deed> {
         let playing = w.outcome == Outcome::Playing;
         // Lessons can't be saved, repeated or finished.
         if self.training() && matches!(a, Act::Save | Act::Load | Act::Restart | Act::Finish | Act::Summary | Act::Skip | Act::Order(_)) { return None; }
+        if self.tape {
+            match a {
+                Act::Save => {
+                    let named = self.rack.list().into_iter().filter(|t| !t.head.name.is_empty()).map(|t| Head::named(t.head.name)).collect::<Vec<_>>();
+                    let name = self.name();
+                    let fresh = (1..).map(|n| { let end = format!(" {n}"); name.chars().take(crate::saves::NAME - end.len()).collect::<String>() + &end }).find(|n| !named.iter().any(|h| h.name == *n)).unwrap();
+                    self.front.show(Window::files(true, true, named, fresh));
+                    return None;
+                }
+                Act::Pause => return Some(Deed::Hold),
+                Act::Tank(n) => return Some(Deed::Tank(n)),
+                Act::Free => return Some(Deed::Free),
+                Act::Pace(n) => return Some(Deed::Pace(n)),
+                Act::Help => { self.front.show(Window::Help(if self.hands.pad { &PAD_TAPE } else { &KEYS_TAPE })); return None; }
+                Act::Bar | Act::Restart | Act::Exit | Act::View | Act::Volume | Act::Mouse | Act::Joystick | Act::Fullscreen | Act::Stick | Act::Keys(_) | Act::Detail(_) | Act::Video(_) | Act::Aid(_) | Act::Aim | Act::Record => {}
+                _ => return None,
+            }
+        }
         match a {
             Act::Bar => self.front.toggle(),
+            Act::Record => self.options.record = !self.options.record,
+            Act::Tapes => {
+                self.tapes = self.rack.list();
+                self.front.show(Window::files(false, true, self.tapes.iter().map(|t| Head::named(t.label())).collect(), String::new()));
+            }
             Act::Save | Act::Load => {
                 let save = a == Act::Save;
                 let heads = match self.campaign() { Some(_) => self.shelf.list(|h| h.pilot.is_some()), None => self.shelf.list(|h| h.battle.as_ref().is_some_and(|b| b.campaign.is_none() && b.mission == self.sortie.mission)) };
-                self.front.show(Window::files(save, heads, self.shelf.fresh(&self.name())));
+                self.front.show(Window::files(save, false, heads, self.shelf.fresh(&self.name())));
             }
             Act::Pause => if self.front.windows.is_empty() && playing { self.note("Game Paused"); },
             Act::Summary => {
@@ -198,14 +237,14 @@ impl<'a> Helm<'a> {
         None
     }
 
+    pub fn keep(&mut self, reel: &std::path::Path, name: &str) { if let Err(e) = self.rack.keep(reel, name) { self.note(&e); } }
     fn save(&self, name: &str, w: &mut World) -> Result<(), String> {
         let mut pilot = self.campaign().map(|_| self.sortie.career.clone());
         // After a win the record is what counts, not the battle.
         if let (Outcome::Won, Some(p), Some(i)) = (w.outcome, &mut pilot, self.campaign()) { p.won(i, &self.score(w), &prizes(w)); return self.shelf.save(name, pilot, None); }
-        w.saves += 1;
-        w.settle();
+        w.does(Doing::Save);
         let battle = Battle { mission: self.sortie.mission.clone(), campaign: self.campaign(), difficulty: w.difficulty, time: w.time, scenario: self.print.clone(), sum: String::new() };
-        self.shelf.save(name, pilot, Some((battle, w))).inspect_err(|_| w.saves -= 1)
+        self.shelf.save(name, pilot, Some((battle, w))).inspect_err(|_| { w.does(Doing::Unsave); })
     }
     fn load(&self, h: &Head) -> Result<Deed, String> {
         let (pilot, mut battle) = Shelf::load(h, |m| self.src.read(&format!("{m}.sce")).ok().map(|d| sum(&d)))?;
@@ -243,7 +282,7 @@ impl<'a> Helm<'a> {
     /// Draws the bar or the top windows, and works them.
     pub fn draw(&mut self, sh: &Shell, d: &mut Pen, wide: f32, w: &World, map: bool) {
         let playing = w.outcome == Outcome::Playing;
-        let s = State { training: self.training(), done: w.may_finish() && playing, wingmen: w.mission.units.iter().any(|u| u.wingman), map: playing, guns: w.player().guns.iter().map(|g| g.kind).collect(), size: sh.window.size_in_pixels() };
+        let s = State { training: self.training(), done: w.may_finish() && playing, wingmen: w.mission.units.iter().any(|u| u.wingman), map: playing, tape: self.tape, guns: w.player().guns.iter().map(|g| g.kind).collect(), size: sh.window.size_in_pixels() };
         let nav = std::mem::take(&mut self.nav);
         let was = self.front.open();
         (d.dx, d.dy) = (0.0, 0.0);

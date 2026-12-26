@@ -53,12 +53,14 @@ pub struct Options {
     /// to the stick's own dead zone.
     pub mouse: u8, pub stick: u8, pub dead: u8,
     pub invert: bool, pub joystick: bool, pub fullscreen: bool,
+    /// Whether battles are recorded.
+    pub record: bool,
     /// The last single scenario, and its difficulty.
     pub scenario: String, pub difficulty: usize,
 }
 
 impl Default for Options {
-    fn default() -> Self { Options { effects: 100, music: 100, voice: 100, read_aloud: true, layout: Layout::Wasd, detail: Detail::High, access: Access::default(), video: 0, mouse: 50, stick: 50, dead: 0, invert: false, joystick: true, fullscreen: true, scenario: "single player scenarios/venetrop domination".into(), difficulty: 2 } }
+    fn default() -> Self { Options { effects: 100, music: 100, voice: 100, read_aloud: true, layout: Layout::Wasd, detail: Detail::High, access: Access::default(), video: 0, mouse: 50, stick: 50, dead: 0, invert: false, joystick: true, fullscreen: true, record: false, scenario: "single player scenarios/venetrop domination".into(), difficulty: 2 } }
 }
 
 /// Puts a damaged file aside, under a name not yet taken, in case the player can mend it.
@@ -103,7 +105,23 @@ pub enum Act {
     Skip, Skipped,
     /// Goes on with a lesson.
     Onward,
+    /// Recordings: whether to make them, and the list of them.
+    Record, Tapes,
+    /// While one plays: another tank, the free camera, and slower or faster.
+    Tank(i32), Free, Pace(i32),
 }
+
+/// The keys while a recording plays. The rest is for the free camera.
+const TAPE: [(Act, Keycode, &str); 13] = [
+    (Act::Save, Keycode::F2, "F2"), (Act::Restart, Keycode::F4, "F4"), (Act::Pause, Keycode::P, "P"), (Act::View, Keycode::I, "I"), (Act::View, Keycode::V, "I"), (Act::Free, Keycode::F, "F"),
+    (Act::Tank(1), Keycode::N, "N"), (Act::Tank(-1), Keycode::B, "B"), (Act::Pace(-1), Keycode::Comma, ","), (Act::Pace(1), Keycode::Period, "."),
+    (Act::Help, Keycode::F1, "F1"), (Act::Bar, Keycode::Escape, "Esc"), (Act::Bar, Keycode::F10, "F10"),
+];
+pub fn tape_act(k: Keycode, m: Mod) -> Option<Act> {
+    if k == Keycode::X && m.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD) { return Some(Act::Exit); }
+    TAPE.iter().find(|e| e.1 == k).map(|e| e.0)
+}
+pub fn tape_label(a: Act) -> &'static str { if a == Act::Exit { "Ctrl+X" } else { TAPE.iter().find(|e| e.0 == a).map_or("", |e| e.2) } }
 
 /// Keys of the original, and what differs with `Wasd`. Letters used for flying
 /// there keep their place, so some items of the menu bar go without a key.
@@ -169,6 +187,14 @@ pub const PAD: [(&str, &str); 15] = [
 pub const WASD_HELP: [(&str, &str); 14] = [
     ("Arrow keys or mouse", "Turn"), ("W", "Thrust forwards"), ("S", "Thrust backwards"), ("A / D", "Strafe"), ("Space / Ctrl", "Strafe up / down"), ("Left button", "Fire"), ("Right button", "Zoom"), ("Q / E", "Select weapon"), ("Tab", "Toggle Sensor Active/Passive"),
     ("T", "Lock Target"), ("I", "Toggle View"), ("M", "Toggle Map"), ("", ""), ("Esc", "Menu"),
+];
+
+/// What there is to do while a recording plays, with a controller and with keys.
+pub const PAD_TAPE: [(&str, &str); 9] = [
+    ("X", "Pause"), ("Left / Right", "Slower / Faster"), ("LB / RB", "Previous / next tank"), ("Right stick click", "Toggle View"), ("Y", "Free Camera"), ("Sticks", "Move the free camera"), ("A / B", "Free camera up / down"), ("RT", "Move faster"), ("LT", "Zoom"),
+];
+pub const KEYS_TAPE: [(&str, &str); 8] = [
+    ("P", "Pause"), (", / .", "Slower / Faster"), ("B / N", "Previous / next tank"), ("I", "Toggle View"), ("F", "Free Camera"), ("Flying keys", "Move the free camera"), ("Fire", "Move faster"), ("Right button", "Zoom"),
 ];
 
 #[cfg(test)]

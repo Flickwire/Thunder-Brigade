@@ -45,19 +45,22 @@ pub struct Resume { pub battle: Battle, pub world: Box<World> }
 fn first_line(p: &Path) -> std::io::Result<Vec<u8>> { let mut l = vec![]; BufReader::new(fs::File::open(p)?).read_until(b'\n', &mut l)?; Ok(l) }
 pub fn sum(d: &[u8]) -> String { Sha256::digest(d).iter().take(16).map(|b| format!("{b:02x}")).collect() }
 
+/// A name as part of a file's: letters and figures stay, the rest is spelled out.
+pub fn safe(name: &str) -> String {
+    let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || " _-".contains(c) { c.to_string() } else { format!("%{:02X}", c as u32) }).collect();
+    // Names that differ only in capitals would share a file on some systems.
+    let mark = if name.chars().any(|c| c.is_ascii_uppercase()) { format!(" {}", &sum(name.as_bytes())[..6]) } else { String::new() };
+    safe + &mark
+}
+pub fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
+
 /// A folder of saves. Tests have their own.
 pub struct Shelf(PathBuf);
 
 impl Shelf {
     pub fn open() -> Self { Shelf(crate::player("saves")) }
 
-    /// The file for a name: letters and figures stay, the rest is spelled out.
-    fn file(&self, name: &str) -> PathBuf {
-        let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || " _-".contains(c) { c.to_string() } else { format!("%{:02X}", c as u32) }).collect();
-        // Names that differ only in capitals would share a file on some systems.
-        let mark = if name.chars().any(|c| c.is_ascii_uppercase()) { format!(" {}", &sum(name.as_bytes())[..6]) } else { String::new() };
-        self.0.join(format!("save {safe}{mark}.save"))
-    }
+    fn file(&self, name: &str) -> PathBuf { self.0.join(format!("save {}.save", safe(name))) }
 
     /// All saves that `want` picks, newest first. Damaged ones are always among
     /// them, by the name of their file, and say what's wrong when they are opened.
@@ -93,8 +96,7 @@ impl Shelf {
             Some((mut b, w)) => { let body = serde_json::to_vec(w).map_err(|e| e.to_string())?; b.sum = sum(&body); (Some(b), body) }
             None => (None, vec![]),
         };
-        let date = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let mut data = serde_json::to_vec(&Head { version: VERSION, name: name.into(), date, pilot, battle, ..Default::default() }).map_err(|e| e.to_string())?;
+        let mut data = serde_json::to_vec(&Head { version: VERSION, name: name.into(), date: now(), pilot, battle, ..Default::default() }).map_err(|e| e.to_string())?;
         data.push(b'\n');
         data.extend(body);
         replace(&self.file(name), &data).map_err(|e| if e.kind() == std::io::ErrorKind::StorageFull { "Disk full".into() } else { eprintln!("{}: {e}", self.file(name).display()); "File write error".to_string() })

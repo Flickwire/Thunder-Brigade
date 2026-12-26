@@ -9,7 +9,7 @@ use sdl3::{event::Event as Sdl, keyboard::Keycode, mouse::MouseButton, video::Wi
 use thunder_brigade::{
     assets::{planet::Picture, scenario::{Page, Scenario, coords}, ui::{APART, Atlas}},
     input::PadState,
-    sim::{Class, Order, Unit, World, to_engine},
+    sim::{Doing, Class, Order, Unit, World, to_engine},
     terrain::CELL,
 };
 use std::{sync::mpsc, thread};
@@ -193,9 +193,9 @@ fn order(w: &mut World, chosen: &mut Option<u32>, m: Option<&Mark>, at: Vec2) {
     if let Some(m) = m && m.crew.is_some() { *chosen = m.id; return; }
     let Some(id) = chosen.take() else { return };
     match (action(m), m.and_then(|m| m.id)) {
-        ("return", _) => w.recall(id),
-        ("attack", Some(foe)) => { w.orders.insert(id, Order::Attack(foe)); }
-        _ => { let (x, z) = (at.x * CELL, -at.y * CELL); w.orders.insert(id, Order::FlyTo(vec3(x, w.terrain.height(x, z), z))); }
+        ("return", _) => { w.does(Doing::Recall(id)); }
+        ("attack", Some(foe)) => { w.does(Doing::Send(id, Order::Attack(foe))); }
+        _ => { let (x, z) = (at.x * CELL, -at.y * CELL); let to = vec3(x, w.terrain.height(x, z), z); w.does(Doing::Send(id, Order::FlyTo(to))); }
     }
 }
 

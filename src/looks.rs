@@ -260,8 +260,7 @@ fn strip(a: &Atlas, cam: &Camera, p: &Piece, frame: usize, shift: Vec3, out: &mu
 
 /// Sounds that go on: what is flying, turning, opening or scanning near the ear.
 /// Each comes with a key of its own, a place and a change in decibels.
-pub fn hums(w: &World, was: &mut HashMap<u32, glam::Vec2>, dt: f32) -> Vec<(u64, &'static str, Vec3, f32)> {
-    let ear = w.player().pos;
+pub fn hums(w: &World, ear: Vec3, was: &mut HashMap<u32, glam::Vec2>, dt: f32) -> Vec<(u64, &'static str, Vec3, f32)> {
     let mut out = vec![];
     for s in w.shots.iter().filter(|s| s.weapon == MISSILE && s.pos.distance(ear) < FAR) { out.push((1 << 40 | s.number as u64, "MissileFly01", s.pos, 0.0)); }
     for s in w.strikes.iter().filter(|s| s.at != s.from) { out.push((2 << 40 | s.owner as u64, "MissileFly01", s.at, 0.0)); }

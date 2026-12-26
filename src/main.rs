@@ -23,6 +23,7 @@ mod saves;
 mod setup;
 #[cfg(feature = "steam")]
 mod steam;
+mod tapes;
 
 use glam::{Mat4, Vec3, vec2, vec3};
 use thunder_brigade::{
@@ -30,7 +31,7 @@ use thunder_brigade::{
     input::{Intent, PadState},
     pads::Pads,
     shape::{AXES, Stock, placed, sections},
-    sim::{PLASMA, Class, Command, DT, Event, Outcome, MISSILE, RAIL, Score, Standing, World, forward, right},
+    sim::{PLASMA, Class, Command, DT, Doing, Event, Outcome, MISSILE, RAIL, Score, Standing, Unit, World, forward, right},
     terrain::{CELL, Terrain},
     training::{self, Training},
 };
@@ -41,6 +42,7 @@ use mixer::Audio;
 use options::{Act, Options};
 use saves::Resume;
 use profile::{Facts, Part, Profile};
+use tapes::{Free, Rack, Reel, Watch};
 use render::{Batch, Camera, Layers, Renderer, Scene, perspective};
 use sdl3::{event::{Event as Sdl, WindowEvent}, video::{GLContext, Window}};
 use std::{fs, path::PathBuf, time::Instant};
@@ -57,6 +59,9 @@ const HELP: &str = "thunder-brigade: a native engine that plays from your own co
   --profile with either of these              time every frame of a battle, in a file beside
                                              error.log
   --no-vsync with either of these             draw as many frames as possible, for tests
+  thunder-brigade watch <file>                    play a recording, one of those in
+                                             `recordings` beside error.log; with --check,
+                                             only see if it still plays the same
   thunder-brigade survey                          show which files are understood
 
 Developer options for play: --shot <file.ppm> --frames <n> --auto --chase --map <zoom> --point <x,y>
@@ -76,6 +81,8 @@ fn main() {
         Some("missions") => open_copy().map(|s| for m in missions(&s) { println!("{m}") }),
         Some("survey") => open_copy().map(|s| print!("{}", survey::report(&survey::run(&s)))),
         Some("play") => play(&args[1..]),
+        Some("watch") if args.iter().any(|a| a == "--check") => open_copy().and_then(|s| args[1..].iter().filter(|a| *a != "--check").try_for_each(|f| tapes::check(&s, f.as_ref()).map(|t| println!("{t}")))),
+        Some("watch") if args.len() > 1 => play(&[&["--watch".to_string()], &args[1..]].concat()),
         None => guard(|| start(&[], false)),
         Some("--window" | "--nointro" | "--profile" | "--no-vsync") => guard(|| start(&args, false)),
         // Windows: a copy was dropped on the program's icon.
@@ -208,11 +215,16 @@ fn play(args: &[String]) -> Res<()> {
     let mut sh = Shell::open(&sound, !options.fullscreen, value("--shot").is_some() || value("--clip").is_some(), value("--size").and_then(|s| { let (w, h) = s.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?)) }))?;
     sh.profile = flag("--profile");
     sh.vsync = !flag("--no-vsync");
+    if let Some(f) = value("--watch") {
+        let reel = tapes::read(f.as_ref(), |m| tapes::print(&src, m))?;
+        return watched(battle(&mut sh, &src, &sound, &mut options, viewing(reel), args)?, |r| battle(&mut sh, &src, &sound, &mut options, viewing(r), &[]));
+    }
     // Naming a mission goes straight to it.
     if let Some(want) = args.first().filter(|a| !a.starts_with("--")).map(|a| a.to_ascii_lowercase()) {
         let mission = missions(&src).into_iter().find(|m| m.contains(&want)).ok_or(format!("No mission matches '{want}'. Try: thunder-brigade missions"))?;
         let difficulty = value("--difficulty").map_or(Ok(2), |v| v.parse().ok().filter(|d| *d < 5).ok_or("--difficulty takes 0 to 4"))?;
-        return battle(&mut sh, &src, &sound, &mut options, Sortie { mission, kind: Kind::Single, difficulty, career: Career::default(), resume: None }, args).map(|_| ());
+        let sortie = Sortie { mission, kind: Kind::Single, difficulty, career: Career::default(), resume: None, reel: None };
+        return watched(battle(&mut sh, &src, &sound, &mut options, sortie, args)?, |r| battle(&mut sh, &src, &sound, &mut options, viewing(r), &[]));
     }
     let wrapper = Archive::parse(read("wrapper.dat")?)?;
     // What goes wrong with saves is shown in the menu, and the game goes on.
@@ -229,7 +241,8 @@ fn play(args: &[String]) -> Res<()> {
             Some(s) => s,
             None => {
                 match menu::run(&mut sh, &src, &wrapper, &sound, &mut career, &mut options, at, trouble.take())? {
-                    Choice::Play { mission, kind, difficulty, resume } => Sortie { mission, kind, difficulty, career: career.clone(), resume },
+                    Choice::Play { mission, kind, difficulty, resume } => Sortie { mission, kind, difficulty, career: career.clone(), resume, reel: None },
+                    Choice::Watch(r) => viewing(*r),
                     Choice::Ended => { if films && !films::play(&mut sh, &src, &sound, &films::ENDING)? { return Ok(()); } at = Start::List(true, None); continue }
                     Choice::Quit => return Ok(()),
                 }
@@ -247,9 +260,10 @@ fn play(args: &[String]) -> Res<()> {
             (End::Quit(win), kind) => { if keep_win(&mut career, kind, win) { let _ = career.save(); } return Ok(()) }
             (End::Load(pilot, battle), kind) => {
                 if let Some(p) = pilot { career = p; trouble = career.save().err(); }
-                if let Some(r) = battle { next = Some(Sortie { mission: r.battle.mission.clone(), kind: r.battle.campaign.map_or(Kind::Single, Kind::Campaign), difficulty: r.battle.difficulty, career: career.clone(), resume: Some(r) }); }
+                if let Some(r) = battle { next = Some(Sortie { mission: r.battle.mission.clone(), kind: r.battle.campaign.map_or(Kind::Single, Kind::Campaign), difficulty: r.battle.difficulty, career: career.clone(), resume: Some(r), reel: None }); }
                 Start::List(kind != Kind::Single, None)
             }
+            (End::Watch(r), kind) => { next = Some(viewing(*r)); Start::List(kind != Kind::Single, None) }
             (End::Won(score, awards), Kind::Campaign(i)) => {
                 career.won(i, &score, &awards);
                 trouble = career.save().err();
@@ -268,7 +282,12 @@ fn play(args: &[String]) -> Res<()> {
 
 /// How a battle was left: for a save to go on with, or with a win and its awards.
 /// Quitting the program may come with a win too.
-enum End { Quit(Option<(Score, Vec<Bonus>)>), Left, Load(Option<Career>, Option<Resume>), Won(Score, Vec<Bonus>) }
+enum End { Quit(Option<(Score, Vec<Bonus>)>), Left, Load(Option<Career>, Option<Resume>), Won(Score, Vec<Bonus>), Watch(Box<Reel>) }
+
+/// Shows the recordings that are asked for, one after another.
+fn watched(mut end: End, mut show: impl FnMut(Reel) -> Res<End>) -> Res<()> { while let End::Watch(r) = end { end = show(*r)?; } Ok(()) }
+/// What there is to a recording besides the battle.
+fn viewing(r: Reel) -> Sortie { Sortie { mission: r.head.mission.clone(), kind: r.head.campaign.map_or(Kind::Single, Kind::Campaign), difficulty: r.head.difficulty.min(4), career: Career::default(), resume: None, reel: Some(r) } }
 
 /// Records a campaign mission won before the program was closed, with no button
 /// of its report pressed. True if the record changed.
@@ -297,14 +316,24 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
     let mut stock = Stock::default();
     for u in std::iter::once(&sce.player).chain(&sce.units) { stock.add(&models, &u.kind, u.team)?; }
     for n in looks::MODELS { stock.load(&models, n)?; }
-    let resume = sortie.resume.take();
+    let (resume, reel) = (sortie.resume.take(), sortie.reel.take());
     let sortie = &sortie;
     let standing = if sortie.kind == Kind::Single { Standing::default() } else { sortie.career.standing() };
     let start = |stock: &Stock| { let mut w = World::new(Terrain::from_planet(&planet), sce.clone(), sortie.difficulty, standing.clone()); w.shape(|kind, team| stock.shape(kind, team)); w };
-    let mut world = match resume { Some(r) => { let mut w = *r.world; w.resume(Terrain::from_planet(&planet), sce.clone()); w.ease(sortie.difficulty); w } None => start(&stock) };
+    let mut watch = None;
+    let mut world = match (resume, reel) {
+        (_, Some(r)) => {
+            let (t, mut w) = Watch::new(r)?;
+            w.resume(Terrain::from_planet(&planet), sce.clone());
+            watch = Some(t);
+            w
+        }
+        (Some(r), _) => { let mut w = *r.world; w.resume(Terrain::from_planet(&planet), sce.clone()); w.ease(sortie.difficulty); w }
+        _ => start(&stock),
+    };
     world.scout();
     // The training mission is led by the lessons in the player's copy.
-    let mut lesson = if sortie.mission == "training" { Some(Training::new(training::parse(&read("training.ini")?)?, &mut world)) } else { None };
+    let mut lesson = if sortie.mission == "training" && watch.is_none() { Some(Training::new(training::parse(&read("training.ini")?)?, &mut world)) } else { None };
     if let Some(l) = &mut lesson { for _ in 1..value("--lesson").and_then(|n| n.parse().ok()).unwrap_or(1) { l.next(&mut world, &mut vec![]); } }
     if let Some(p) = value("--pitch").and_then(|p| p.parse::<f32>().ok()) { world.units[0].pitch = p.to_radians(); }
     let tune = sce.tracks.first().copied().unwrap_or(6);
@@ -335,6 +364,10 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
     let mut chase = flag("--chase");
     let mut eye = Eye { out: chase as u8 as f32, ..Default::default() };
     let mut helm = Helm::new(sh, src, &book, sortie, options);
+    helm.tape = watch.is_some();
+    // Where a recording is seen from, in case its tank goes.
+    let mut spot = Free { at: Vec3::ZERO, yaw: 0.0, pitch: 0.0 };
+    let (mut recorder, mut unable) = (None::<tapes::Recorder>, false);
     let mut alerts: Vec<(String, f32)> = vec![];
     let (mut primary, mut secondary) = ((String::new(), 0.0f32), (String::new(), 0.0f32));
     // Whether the message shown is the one being spoken.
@@ -347,31 +380,37 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
     helm.rest(sh);
     // Kept between frames, as a frame may be too short for a sim tick.
     let mut intent = Intent::default();
-    let mut timer = sh.profile.then(|| watch(sh, &r, &sortie.mission, helm.looks())).transpose().unwrap_or_else(|e| { eprintln!("{e}"); None });
+    // Frames that nobody sees, for the graphics card to get ready for the rest.
+    let mut warmth = (!offline).then(Warmth::new);
+    let timed = |sh: &Shell, r: &Renderer, helm: &Helm| sh.profile.then(|| time(sh, r, &sortie.mission, helm.looks())).transpose().unwrap_or_else(|e| { eprintln!("{e}"); None });
+    let mut timer = if offline { timed(sh, &r, &helm) } else { None };
 
     loop {
+        let warm = warmth.is_some();
         let (mut finish, mut sensors, mut command, mut onward) = (false, false, None, false);
-        let events: Vec<Sdl> = std::mem::take(&mut carried).into_iter().chain(sh.events.poll_iter()).collect();
+        // What is pressed meanwhile waits, or is as stale as what came before.
+        let events: Vec<Sdl> = if warm { vec![] } else { std::mem::take(&mut carried).into_iter().chain(sh.events.poll_iter()).collect() };
         for e in &events {
             // The map has the mouse to itself.
             let taken = !helm.open() && !offline && map.event(e, &sh.window);
             helm.event(e, &sh.window, taken || map.open);
             if sh.pads.event(e) { helm.ask(Act::Pause); }
             match e {
-                Sdl::Quit { .. } => return Ok(End::Quit((world.outcome == Outcome::Won).then(|| (helm.score(&world), helm::prizes(&world))))),
+                Sdl::Quit { .. } => return Ok(End::Quit((world.outcome == Outcome::Won && !helm.tape).then(|| (helm.score(&world), helm::prizes(&world))))),
                 // Also covers opening the Steam overlay.
-                Sdl::Window { win_event: WindowEvent::FocusLost, .. } if !offline => helm.ask(Act::Pause),
+                Sdl::Window { win_event: WindowEvent::FocusLost, .. } if !offline && watch.as_ref().is_none_or(|t| !t.hold) => helm.ask(Act::Pause),
                 _ => {}
             }
         }
         let had_map = map.open;
-        intent = intent.then(helm.intent(sh, &mut map));
+        if !warm { intent = intent.then(helm.intent(sh, &mut map)); }
         for deed in helm.decide(sh, &mut world, sound) {
             match deed {
-                Deed::Leave | Deed::Next => return Ok(if world.outcome == Outcome::Won { End::Won(helm.score(&world), helm::prizes(&world)) } else { End::Left }),
+                Deed::Leave | Deed::Next => return Ok(if world.outcome == Outcome::Won && !helm.tape { End::Won(helm.score(&world), helm::prizes(&world)) } else { End::Left }),
                 Deed::Load(pilot, battle) => return Ok(End::Load(pilot, battle)),
                 Deed::Restart => {
-                    world = start(&stock);
+                    (recorder, unable) = (None, false);
+                    world = match &mut watch { Some(t) => { let mut w = t.restart()?; w.resume(Terrain::from_planet(&planet), sce.clone()); w } None => start(&stock) };
                     world.scout();
                     looks.clear();
                     map.close();
@@ -383,10 +422,20 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
                     (primary.1, secondary.1, spoken) = (0.0, 0.0, false);
                     alerts.clear();
                 }
-                Deed::Skip => { helm.skipped = true; world.outcome = Outcome::Won; }
+                Deed::Skip => { helm.skipped = true; world.does(Doing::Skip); }
+                Deed::Watch(t) => {
+                    // It may be of this very battle, so that is finished first.
+                    if let Some(mut r) = recorder.take() { r.note(&world); }
+                    match Rack::load(&t, |m| tapes::print(src, m)) { Ok(r) => return Ok(End::Watch(Box::new(r))), Err(e) => helm.note(&e) }
+                }
+                Deed::Keep(name) => if let Some(t) = &watch { helm.keep(&t.path, &name); },
+                Deed::Hold => if let Some(t) = &mut watch { t.hold = !t.hold; },
+                Deed::Tank(n) => if let Some(t) = &mut watch { t.turn(&world, n); eye = Eye { out: eye.out, ..Default::default() }; },
+                Deed::Free => if let Some(t) = &mut watch { t.free = if t.free.is_some() { None } else { Some(spot) }; },
+                Deed::Pace(n) => if let Some(t) = &mut watch { t.faster(n); },
                 Deed::Finish => finish = true,
                 Deed::Sensors => sensors = true,
-                Deed::View => if world.rules.outside && world.rules.movement { chase = !chase },
+                Deed::View => if helm.tape || (world.rules.outside && world.rules.movement) { chase = !chase },
                 Deed::Map => map.toggle(!map.open),
                 Deed::Onward => onward = true,
                 Deed::Order(i) => command = Some(i),
@@ -405,26 +454,33 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
 
         let dt = if offline { 1.0 / 30.0 } else { last.elapsed().as_secs_f32().min(0.1) };
         last = Instant::now();
-        if !paused { acc += dt; }
+        // A recording can stand still while the camera moves on.
+        let still = paused || watch.as_ref().is_some_and(|t| t.hold);
+        if helm.records() != recorder.is_some() && !paused && !unable && world.outcome == Outcome::Playing {
+            (recorder, world.tape) = (None, None);
+            if helm.records() { match Rack::open().record(&mut world, helm.head()) { Ok(r) => recorder = Some(r), Err(e) => { unable = true; helm.note(&e); } } }
+        }
+        let dt = if warm { 0.0 } else { dt };
+        if !still { acc += dt * watch.as_ref().map_or(1.0, Watch::speed); }
         let mut happened = vec![];
         let mut steps = 0;
         if let Some(t) = &mut timer { t.lap(Part::Input); }
-        if finish && !paused { happened = world.finish(); }
+        if finish && !paused { happened = world.does(Doing::Finish); }
         if onward && !paused && let Some(l) = &mut lesson { l.enter(&mut world, &mut happened); }
-        if sensors && !paused && world.rules.movement { world.active_sensors = !world.active_sensors; }
+        if sensors && !paused && world.rules.movement { world.does(Doing::Sensors); }
         if let Some(i) = command && !paused {
-            happened.push(world.order_wing([Command::FireAtWill, Command::GroupFire, Command::CoverMe, Command::CeaseFire][i]));
+            happened.extend(world.does(Doing::Wing([Command::FireAtWill, Command::GroupFire, Command::CoverMe, Command::CeaseFire][i])));
         }
         while acc >= DT || !happened.is_empty() {
             if happened.is_empty() {
                 acc -= DT;
-                happened = world.step(&intent);
+                happened = match &mut watch { Some(t) => t.step(&mut world), None => world.step(&intent) };
                 if let Some(l) = &mut lesson { l.tick(&mut world, &intent, &mut happened); }
-                intent = intent.held_only();
+                if watch.is_none() { intent = intent.held_only(); }
                 steps += 1;
                 if let Some(t) = &mut timer { t.lap(Part::Step); }
             }
-            let (ear, yaw) = (world.player().pos, world.player().yaw);
+            let (ear, yaw) = if helm.tape { (spot.at, spot.yaw) } else { (world.player().pos, world.player().yaw) };
             if world.outcome == Outcome::Playing { helm.why.clear(); }
             let (mut worded, mut voiced) = (false, false);
             let captions = helm.access().captions;
@@ -453,32 +509,41 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
                     Event::Selected(n) => { secondary = (format!("{n} selected"), 2.5); sound.play("WrapperWeaponSel2", 0.5); (0.0, 0.12, 30) }
                     Event::Ended(_) => (0.8, 0.8, 500),
                 };
-                sh.rumble(rumble);
+                if !helm.tape { sh.rumble(rumble); }
             }
             spoken = speaks(spoken, worded, voiced);
             if let Some(t) = &mut timer { t.lap(Part::Events); }
         }
+        if let Some(r) = &mut recorder { r.note(&world); }
+        if let Some(t) = &mut watch && t.lost == Some(false) { t.lost = Some(true); helm.note("This recording plays differently in this version."); }
         if lesson.as_ref().is_some_and(|l| l.over) { return Ok(End::Left); }
         let p = world.player();
         // The engine follows the controls, not the speed.
-        let work = intent.drive.length().hypot(intent.lift).min(1.0);
+        let hand = watch.as_ref().map_or(intent, |t| t.now);
+        let work = hand.drive.length().hypot(hand.lift).min(1.0);
         effort += (work - effort).clamp(-0.667 * dt, 0.667 * dt);
-        sound.engine((world.outcome == Outcome::Playing && p.alive()).then_some((p.kind.as_str(), effort)));
-        if !paused { sound.hums(&looks::hums(&world, &mut turning, dt), p.pos, p.yaw); }
+        let own = watch.as_ref().is_none_or(|t| t.own(&world));
+        sound.engine((world.outcome == Outcome::Playing && p.alive() && own && !warm).then_some((p.kind.as_str(), effort)));
+        if !still && !warm { let (ear, yaw) = if helm.tape { (spot.at, spot.yaw) } else { (p.pos, p.yaw) }; sound.hums(&looks::hums(&world, ear, &mut turning, dt), ear, yaw); }
         shake = (shake - dt * 5.0).max(0.0);
         for t in [&mut primary.1, &mut secondary.1] { *t -= dt; }
         alerts.retain_mut(|a| { a.1 -= dt; a.1 > 0.0 });
-        if helm.wind_up(&world, dt) { sound.music(track(src, if world.outcome == Outcome::Won { 4 } else { 5 })); }
+        if !helm.tape && helm.wind_up(&world, dt) { sound.music(track(src, if world.outcome == Outcome::Won { 4 } else { 5 })); }
 
         let size = sh.window.size_in_pixels();
         // Shown between the last two steps, by the time left over.
         let real = world.blend(if offline { 1.0 } else { acc / DT });
-        eye.step(&world, chase, if paused { 0.0 } else { dt });
-        let cam = eye.camera(&world, size, shake, intent.precise && world.rules.movement);
+        let precise = if watch.is_some() { hand.precise && own && !chase || intent.precise } else { intent.precise && world.rules.movement };
+        if let Some(t) = &mut watch && !paused { t.fly(&world, &intent, dt, spot); intent = intent.held_only(); }
+        let seen = watch.as_ref().and_then(|t| world.unit(t.who)).unwrap_or(world.player());
+        eye.step(&world, seen, chase, if paused { 0.0 } else { dt });
+        let cam = match watch.as_ref().and_then(|t| t.free) { Some(f) => free_camera(&f, size, precise), None => eye.camera(seen, world.time, size, if own { shake } else { 0.0 }, precise) };
+        if watch.is_some() { let look = cam.view.inverse().transform_vector3(-Vec3::Z); spot = Free { at: cam.eye, yaw: (-look.x).atan2(-look.z), pitch: look.y.clamp(-1.0, 1.0).asin() }; }
         let mut items = vec![];
         looks.follow(&world, &cam);
-        let far = world.player().alive() && cam.eye.distance(world.player().pos) > world.player().radius;
-        for u in world.units.iter().skip(!far as usize).chain(world.wrecks.iter().chain(&world.ruins).filter(|u| u.class != Class::Vehicle)) {
+        // What the eye is in can't be seen from there.
+        let far = |u: &Unit| u.alive() && cam.eye.distance(u.pos) > u.radius;
+        for u in world.units.iter().enumerate().filter(|(i, u)| (*i > 0 && u.id != seen.id) || far(u)).map(|(_, u)| u).chain(world.wrecks.iter().chain(&world.ruins).filter(|u| u.class != Class::Vehicle)) {
             if u.class == Class::Vehicle { items.push((u.kind.clone(), u.stance() * AXES, [0.0; 3])); continue; }
             let at = Mat4::from_translation(u.pos) * Mat4::from_rotation_y(u.yaw);
             let set = sections(&u.kind, u.team);
@@ -492,20 +557,34 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
             }
         }
         items.extend(looks.models(&world));
+        // Everything that may turn up later is drawn once, too small to matter.
+        if warm { items.extend(stock.0.keys().map(|n| (n.clone(), Mat4::from_translation(cam.eye + cam.view.inverse().transform_vector3(-Vec3::Z) * 60.0) * Mat4::from_scale(Vec3::splat(0.01)), [0.0; 3]))); }
         let held = helm.access().captions && spoken && sound.talking();
-        let screen = hud::draw(&atlas, &hud::View {
+        // The instruments are the player's own.
+        let screen = if !own { (Batch::new(atlas.white), Batch::new(atlas.white), 0.0) } else { hud::draw(&atlas, &hud::View {
             world: &world, cam: &cam, size, map: map.open, alerts: &alerts, tint: sce.hud, alert_tint: sce.alert, lesson: lesson.as_ref(), pad: helm.pad(), original: helm.original(), access: helm.access(),
-            hint: (world.may_finish() && world.outcome == Outcome::Playing).then_some(if helm.pad() { "Press 'View' to finish" } else { "Press 'F' to finish" }),
+            hint: (world.may_finish() && world.outcome == Outcome::Playing && !helm.tape).then_some(if helm.pad() { "Press 'View' to finish" } else { "Press 'F' to finish" }),
             primary: shows(&primary, held).then_some(&primary.0), secondary: shows(&secondary, false).then_some(&secondary.0),
-        });
+        }) };
         scene.time = world.time;
         let below = screen.2;
         let s = size.1 as f32 / 480.0;
         let mut pen = hud::Pen { b: screen.1, glass: screen.0, a: &atlas, s, dx: 0.0, dy: 0.0 };
+        if let Some(t) = &watch {
+            let wide = size.0 as f32 / s;
+            // On a dark ground, as the sky can be bright.
+            let mut say = |x: f32, y: f32, part: f32, text: &str| {
+                let w = atlas.width("SmallFont", text);
+                pen.rect(x - w * part - 5.0, y - 3.0, w + 10.0, 19.0, glam::vec4(0.0, 0.0, 0.0, 0.45));
+                pen.aligned("SmallFont", x, y, part, text, glam::Vec4::ONE);
+            };
+            say(wide - 10.0, 24.0, 1.0, &t.line(&world));
+            if !own && t.free.is_none() { say(wide / 2.0, 456.0, 0.5, &if seen.callsign.is_empty() { hud::title(&seen.kind) } else { format!("{}, {}", seen.callsign, hud::title(&seen.kind)) }); }
+        }
         helm.draw(sh, &mut pen, size.0 as f32 / s, &world, map.open);
         let (glass, screen) = (pen.glass, pen.b);
         scene.lamps = looks.lamps(&world, &cam, scene.light);
-        scene.beam = world.active_sensors && world.player().alive() && scene.light < 1.0;
+        scene.beam = own && world.active_sensors && world.player().alive() && scene.light < 1.0;
         let (detail, video) = helm.looks();
         (r.detail, r.scale) = (detail, if video > 0 && video < size.1 { video as f32 / size.1 as f32 } else { 1.0 });
         let (fx, none) = (looks.draw(&world, &cam, &atlas), Batch::new(atlas.white));
@@ -519,7 +598,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
             map.ground(&r, &world, size)?;
             r.over(size, &symbols, all);
             r.port = Some(at);
-            r.draw(small, &eye.camera(&world, small, shake, intent.precise && world.rules.movement), &scene, Some(&world.terrain), &items, &Layers { fx: &fx, glass: &none, hud: &none })?;
+            r.draw(small, &eye.camera(world.player(), world.time, small, shake, precise), &scene, Some(&world.terrain), &items, &Layers { fx: &fx, glass: &none, hud: &none })?;
             r.port = None;
             for b in [&over, &screen, &pointer] { r.over(size, b, all); }
         } else {
@@ -542,6 +621,16 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
             fs::write(f, r.capture(size)).map_err(|e| e.to_string())?;
             return Ok(End::Quit(None));
         }
+        if let Some(w) = &mut warmth {
+            if !w.done(&r) { continue; }
+            // Now the battle can begin, and only now does its time run.
+            warmth = None;
+            carried.extend(sh.events.poll_iter().filter(keep_queued));
+            helm.rest(sh);
+            last = Instant::now();
+            timer = timed(sh, &r, &helm);
+            continue;
+        }
         sh.window.gl_swap_window();
         if let Some(t) = &mut timer {
             let p = world.player();
@@ -551,7 +640,7 @@ fn battle(sh: &mut Shell, src: &Source, sound: &Audio, options: &mut Options, mu
 }
 
 /// Starts timing a battle, and notes what it runs on.
-fn watch(sh: &Shell, r: &Renderer, mission: &str, (detail, video): (options::Detail, u32)) -> Res<Profile> {
+fn time(sh: &Shell, r: &Renderer, mission: &str, (detail, video): (options::Detail, u32)) -> Res<Profile> {
     use glow::HasContext;
     let (w, h) = sh.window.size_in_pixels();
     let hz = sh.window.get_display().and_then(|d| d.get_mode()).map_or("unknown".into(), |m| format!("{:.0} Hz", m.refresh_rate));
@@ -594,6 +683,39 @@ fn autopilot(w: &World) -> Intent {
     Intent { weapon_step: if foe.is_some() { slot as i32 - p.slot as i32 } else { 0 }, drive: vec2(side, if far > 260.0 { 1.0 } else if far < 140.0 { -0.5 } else { 0.25 }).clamp_length_max(1.0), aim_rate: vec2((err * 3.0).clamp(-1.0, 1.0), (pitch * 3.0).clamp(-1.0, 1.0)), fire: foe.is_some() && err.abs() < 0.05 && to.length() < 900.0, ..Default::default() }
 }
 
+/// Drawing a battle before it is shown. Graphics drivers put off much of their work
+/// until something is first drawn, which would hold up the first half second.
+struct Warmth { begun: Instant, times: Vec<f32>, last: Instant }
+impl Warmth {
+    fn new() -> Self { Warmth { begun: Instant::now(), times: vec![], last: Instant::now() } }
+    /// Waits for the frame, and says whether they have settled.
+    fn done(&mut self, r: &Renderer) -> bool {
+        use glow::HasContext;
+        // SAFETY: the battle's context is current.
+        unsafe { r.gl.finish(); }
+        self.times.push(self.last.elapsed().as_secs_f32() * 1000.0);
+        self.last = Instant::now();
+        // On slow cards all take long, so there is an end to it.
+        settled(&self.times) || self.begun.elapsed().as_secs_f32() > 0.4
+    }
+}
+/// Whether the last few of these are much the same.
+fn settled(ms: &[f32]) -> bool {
+    let Some(l) = ms.len().checked_sub(6).filter(|n| *n >= 6).map(|n| &ms[n..]) else { return false };
+    let (low, high) = l.iter().fold((f32::MAX, 0.0f32), |(a, b), v| (a.min(*v), b.max(*v)));
+    high <= low * 1.5 + 0.5
+}
+
+fn free_camera(f: &Free, size: (u32, u32), precise: bool) -> Camera {
+    let turn = Mat4::from_rotation_y(f.yaw) * Mat4::from_rotation_x(f.pitch);
+    Camera { eye: f.at, view: (Mat4::from_translation(f.at) * turn).inverse(), proj: lens(size, precise) }
+}
+/// 80 degrees across on the original's 4:3 screen; wider screens see more.
+fn lens(size: (u32, u32), precise: bool) -> Mat4 {
+    let fov: f32 = if precise { 34.0 } else { 64.4 };
+    perspective(fov.to_radians(), size.0 as f32 / size.1.max(1) as f32, 1.0, 16000.0)
+}
+
 /// Where the player looks from: the nose of the tank, or behind it. Changing
 /// between the two takes a second.
 #[derive(Default)]
@@ -609,13 +731,12 @@ fn headroom(ground: impl Fn(f32, f32) -> f32, behind: Vec3, inside: Vec3, room: 
     around.into_iter().chain(between).fold(0.0, f32::max)
 }
 impl Eye {
-    fn step(&mut self, w: &World, chase: bool, dt: f32) {
+    fn step(&mut self, w: &World, p: &Unit, chase: bool, dt: f32) {
         // It stays where it was when the tank was lost, or just behind.
-        if !w.player().alive() { return; }
+        if !p.alive() { return; }
         self.out = (self.out + if chase { dt } else { -dt }).clamp(0.0, 1.0);
         // The eye sits below the gun, so it looks up a little at what is near.
-        let p = w.player();
-        let want = w.target.and_then(|id| w.unit(id)).filter(|_| self.out == 0.0).map_or(0.0, |t| ((-p.belly() - 0.8) / (t.centre().distance(p.pos) - t.radius).max(1.0)).atan().clamp(0.0, 0.0873));
+        let want = w.target.and_then(|id| w.unit(id)).filter(|_| self.out == 0.0 && p.id == w.player().id).map_or(0.0, |t| ((-p.belly() - 0.8) / (t.centre().distance(p.pos) - t.radius).max(1.0)).atan().clamp(0.0, 0.0873));
         self.lift += (want - self.lift).clamp(-0.0087 * dt, 0.0262 * dt);
         // The original lets the outside view sink into hills. Here it eases up in
         // time, and at worst is pushed out at once.
@@ -626,13 +747,12 @@ impl Eye {
         self.rise = self.rise.max(headroom(ground, behind, inside, 1.5));
     }
     /// The eye's place inside the tank, and behind it as in the original.
-    fn places(p: &thunder_brigade::sim::Unit) -> (Vec3, Vec3) {
+    fn places(p: &Unit) -> (Vec3, Vec3) {
         let nose = p.bounds().map_or(-8.0, |b| b.0.z);
         let inside = p.stance().transform_point3(vec3(0.0, p.belly() + 0.78, 0.7 * nose));
         (inside, inside - forward(p.yaw, (p.pitch - 0.5236).atan()) * 5.0 * p.radius)
     }
-    fn camera(&self, w: &World, size: (u32, u32), shake: f32, precise: bool) -> Camera {
-        let p = w.player();
+    fn camera(&self, p: &Unit, time: f32, size: (u32, u32), shake: f32, precise: bool) -> Camera {
         // Behind, it stays level sideways, so that the tank can be seen to lean.
         let (inside, behind) = Self::places(p);
         let behind = behind + Vec3::Y * self.rise;
@@ -641,17 +761,23 @@ impl Eye {
         let near = if p.alive() { inside } else { p.pos - forward(p.yaw, p.pitch) * p.radius };
         let (eye, pitch, roll) = (near.lerp(behind, self.out), (p.pitch + self.lift) * (1.0 - self.out) + down * self.out, p.roll * 0.5 * (1.0 - self.out));
         // It is thrown from side to side ten times a second.
-        let jolt = shake.to_radians() * if (w.time * 10.0) as i64 % 2 == 0 { 1.0 } else { -1.0 };
+        let jolt = shake.to_radians() * if (time * 10.0) as i64 % 2 == 0 { 1.0 } else { -1.0 };
         let turn = Mat4::from_rotation_y(p.yaw - jolt) * Mat4::from_rotation_x(pitch + jolt) * Mat4::from_rotation_z(-roll - jolt);
-        // 80 degrees across on the original's 4:3 screen; wider screens see more.
-        let fov: f32 = if precise { 34.0 } else { 64.4 };
-        Camera { eye, view: (Mat4::from_translation(eye) * turn).inverse(), proj: perspective(fov.to_radians(), size.0 as f32 / size.1.max(1) as f32, 1.0, 16000.0) }
+        Camera { eye, view: (Mat4::from_translation(eye) * turn).inverse(), proj: lens(size, precise) }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn warming_up_ends_when_frames_settle() {
+        assert!(!settled(&[1.0; 11]) && settled(&[1.0; 12]));
+        let mut v = vec![30.0, 25.0, 1.0, 8.0, 1.0, 7.0, 1.0, 1.1, 0.9, 1.0, 6.0, 1.0];
+        assert!(!settled(&v));
+        v.extend([1.0, 1.2, 0.8, 1.0, 1.0, 1.1]);
+        assert!(settled(&v));
+    }
 
     #[test]
     fn the_players_files_are_gathered_once() {

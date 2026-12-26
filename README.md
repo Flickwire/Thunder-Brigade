@@ -154,6 +154,20 @@ Under *Options*, *Accessibility* in the menu bar, all off to begin with:
 - **Captions:** spoken messages stay on the screen until the voice ends, on a dark
   ground, and the missile alarm is written out.
 
+### Recordings
+
+Turn on *Record Battles* under *Options* in the menu bar, and battles are recorded from
+then on. *Recordings*, in the *Game* menu and in the campaign and scenario screens, plays
+them again: from any tank or a free camera, slower, faster or paused. The last ten are
+kept, and any that you save under a name.
+
+They are small files, a few dozen KB each, in `recordings` beside the unpacked game. One
+is a great help with a bug report. A recording needs the same mission file, and may play
+differently in another version of the game, which it then says. To see if one still plays
+the same without watching it:
+
+    ./thunder-brigade watch --check "battle 1798245282-00.tape"
+
 ### Windows
 
 Get `thunder-brigade-windows-x86_64.zip` from [Releases](../../releases) and unpack
@@ -199,7 +213,8 @@ with `--nointro`, or set `DisableIntro=1` in the copy's `tbrigade.ini`.
 
 Not working on your copy? Please open an issue saying which edition you have, and
 paste the output of `thunder-brigade survey`.
-If the game stopped by itself, add `error.log`, which is beside the unpacked game.
+If the game stopped by itself, add `error.log`, which is beside the unpacked game, and a
+recording if you have one.
 
 Too slow, or not smooth? Start the game with `--profile` (in Steam, add it at the end of
 the *Launch Options*), play until it happens, and quit. Every battle then leaves a file in

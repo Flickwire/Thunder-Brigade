@@ -1,5 +1,5 @@
 //! The menu bar over a battle, and the windows that open from it.
-use crate::{hud::Pen, nav::{Hands, Nav, edit}, options::{Act, Aid, Detail, Layout, Options, modes}, pages::{self, INK, Inserts, Laid, inside, lay, panel, plain, window}, saves::{Head, NAME}};
+use crate::{hud::Pen, nav::{Hands, Nav, edit}, options::{Act, Aid, Detail, Layout, Options, modes, tape_label}, pages::{self, INK, Inserts, Laid, inside, lay, panel, plain, window}, saves::{Head, NAME}};
 use glam::{Vec2, Vec4, vec2, vec4};
 use std::borrow::Cow;
 use thunder_brigade::assets::page::{BACK, Bit, Book, EXIT, Element, LOAD, NEXT, Page, REPLAY, SAVE, What};
@@ -12,11 +12,15 @@ const MORE: &str = "\u{bb}";
 const ROW: f32 = 16.0;
 
 /// What the player decided.
-pub enum Ask { Do(Act), Save(String), Open(Head), Again, Leave, Next }
+pub enum Ask { Do(Act), Save(String), Open(Head),
+    /// A recording: one of the list to play, and a name for the one that plays.
+    Tape(usize), Keep(String),
+    Again, Leave, Next }
 
 /// What the menus depend on.
 #[derive(Default)]
-pub struct State { pub training: bool, pub done: bool, pub wingmen: bool, pub map: bool, pub guns: Vec<usize>, pub size: (u32, u32) }
+pub struct State { pub training: bool, pub done: bool, pub wingmen: bool, pub map: bool, /// A recording is being watched.
+    pub tape: bool, pub guns: Vec<usize>, pub size: (u32, u32) }
 
 pub struct Item { text: Cow<'static, str>, key: &'static str, act: Option<Act>, on: bool, mark: &'static str, sub: Vec<Item> }
 
@@ -26,9 +30,11 @@ fn marked(i: Item, mark: &'static str, on: bool) -> Item { Item { mark: if on { 
 fn more(text: &'static str, sub: Vec<Item>) -> Item { Item { text: text.into(), key: "", act: None, on: true, mark: MORE, sub } }
 
 pub fn menus(s: &State, o: &Options) -> Vec<(&'static str, Vec<Item>)> {
-    let i = |text, act, on| item(o.layout, text, act, on);
+    let i = |text, act, on| if s.tape { Item { key: tape_label(act), ..item(o.layout, text, act, on) } } else { item(o.layout, text, act, on) };
     let mut game = vec![i("Exit", Act::Exit, true)];
     if !s.training { game.splice(0..0, [i("Save", Act::Save, true), i("Load", Act::Load, true), i("Restart", Act::Restart, true), i("Pause", Act::Pause, true), i("Finish Mission", Act::Finish, s.done), i("Summary", Act::Summary, true)]); }
+    if !s.training && o.record { game.insert(6, i("Recordings", Act::Tapes, true)); }
+    if s.tape { game = vec![i("Save", Act::Save, true), i("Restart", Act::Restart, true), i("Exit", Act::Exit, true)]; }
     let keys = [("Original", Layout::Original), ("WASD", Layout::Wasd)].map(|(t, l)| marked(i(t, Act::Keys(l), true), DOT, o.layout == l));
     let detail = [("Low", Detail::Low), ("Medium", Detail::Medium), ("High", Detail::High)].map(|(t, v)| marked(i(t, Act::Detail(v), true), DOT, o.detail == v));
     let aids = [("Distinct Colors", Aid::Colors, o.access.colors), ("Large Text", Aid::Large, o.access.large), ("Captions", Aid::Captions, o.access.captions)].map(|(t, a, on)| marked(i(t, Act::Aid(a), true), TICK, on));
@@ -43,10 +49,16 @@ pub fn menus(s: &State, o: &Options) -> Vec<(&'static str, Vec<Item>)> {
         ("Options", vec![
             i("Volume", Act::Volume, true), more("Detail Level", detail.into()), more("Video Mode", video), marked(i("Fullscreen", Act::Fullscreen, true), TICK, o.fullscreen),
             i("Joystick Options", Act::Joystick, true), marked(i("Use Joystick", Act::Stick, true), TICK, o.joystick),
-            more("Keyboard", keys.into()), i("Mouse Options", Act::Mouse, true), more("Accessibility", aids.into()),
+            more("Keyboard", keys.into()), i("Mouse Options", Act::Mouse, true), more("Accessibility", aids.into()), marked(i("Record Battles", Act::Record, true), TICK, o.record),
         ]),
         ("Weapon", ["Rockets", "Rail Gun", "Missiles", "Plasma", "Designator", "Mines"].into_iter().enumerate().map(|(n, t)| i(t, Act::Weapon(n), s.guns.contains(&n))).collect()),
     ];
+    if s.tape {
+        v[1].1 = vec![i("Toggle View", Act::View, true), i("Next Tank", Act::Tank(1), true), i("Previous Tank", Act::Tank(-1), true), i("Free Camera", Act::Free, true)];
+        v[3] = ("Speed", vec![i("Pause", Act::Pause, true), i("Slower", Act::Pace(-1), true), i("Faster", Act::Pace(1), true)]);
+        v.push(("Misc", vec![i("Help", Act::Help, true)]));
+        return v;
+    }
     if s.wingmen { v.push(("Wingmen", ORDERS.iter().enumerate().map(|(n, t)| i(t, Act::Order(n), true)).collect())); }
     v.push(("Misc", vec![i("Help", Act::Help, true), i("Toggle Sensors", Act::Sensors, true), i("Lock Target", Act::Target, true)]));
     v
@@ -69,8 +81,8 @@ pub enum Window {
     Help(&'static [(&'static str, &'static str)]),
     Dials(Dials, usize),
     /// Saves to choose from. When saving, the last line is for a new one, and a
-    /// name can be typed.
-    Files { save: bool, heads: Vec<Head>, pick: usize, first: usize, name: Option<String>, fresh: String },
+    /// name can be typed. They may be recordings.
+    Files { save: bool, tapes: bool, heads: Vec<Head>, pick: usize, first: usize, name: Option<String>, fresh: String },
 }
 
 /// The bar and the windows, the last one on top.
@@ -206,7 +218,7 @@ const LINES: usize = 7;
 const PITCH: f32 = 21.0;
 
 impl Window {
-    pub fn files(save: bool, heads: Vec<Head>, fresh: String) -> Self { Window::Files { save, pick: 0, first: 0, name: None, heads, fresh } }
+    pub fn files(save: bool, tapes: bool, heads: Vec<Head>, fresh: String) -> Self { Window::Files { save, tapes, pick: 0, first: 0, name: None, heads, fresh } }
 
     fn run(&mut self, cx: &mut Cx, book: &Book, o: &mut Options, keep: &mut bool) -> Option<Ask> {
         let (nav, at) = (cx.nav, cx.at);
@@ -256,7 +268,7 @@ impl Window {
                 None
             }
             Window::Dials(kind, pick) => { dials(cx, *kind, pick, o, keep); None }
-            Window::Files { save, heads, pick, first, name, fresh } => files(cx, *save, heads, (pick, first), name, fresh, keep),
+            Window::Files { save, tapes, heads, pick, first, name, fresh } => files(cx, (*save, *tapes), heads, (pick, first), name, fresh, keep),
         }
     }
 }
@@ -310,19 +322,19 @@ fn dials(cx: &mut Cx, kind: Dials, pick: &mut usize, set: &mut Options, keep: &m
     if nav.back || (nav.ok && !ticked) || (nav.click && inside(r, at)) { *keep = false; }
 }
 
-fn files(cx: &mut Cx, save: bool, heads: &[Head], (pick, first): (&mut usize, &mut usize), name: &mut Option<String>, fresh: &str, keep: &mut bool) -> Option<Ask> {
+fn files(cx: &mut Cx, (save, tapes): (bool, bool), heads: &[Head], (pick, first): (&mut usize, &mut usize), name: &mut Option<String>, fresh: &str, keep: &mut bool) -> Option<Ask> {
     let (nav, at) = (cx.nav, cx.at);
     let n = heads.len() + save as usize;
     let size = vec2(334.0, 147.0);
     let o = pages::origin(cx.wide, size);
     let hit = [o.x + size.x - 20.0, o.y - 32.0, 20.0, 20.0];
-    let (o, r) = window(cx.d, cx.wide, size, if save { "Save Game" } else { "Load Game" }, Some(inside(hit, at)));
+    let (o, r) = window(cx.d, cx.wide, size, match (save, tapes) { (true, false) => "Save Game", (false, false) => "Load Game", (true, _) => "Save Recording", _ => "Recordings" }, Some(inside(hit, at)));
     let (up, down) = ([o.x + 300.0, o.y, 34.0, 34.0], [o.x + 300.0, o.y + 113.0, 34.0, 34.0]);
     let line = |i: usize| [o.x, o.y + i as f32 * PITCH, 298.0, PITCH];
     if let Some(t) = name {
         edit(t, nav, NAME);
         if nav.back { *name = None; }
-        else if nav.ok { let t = t.trim().to_string(); *keep = false; return Some(Ask::Save(if t.is_empty() { fresh.into() } else { t })); }
+        else if nav.ok { let t = t.trim().to_string(); *keep = false; let t = if t.is_empty() { fresh.into() } else { t }; return Some(if tapes { Ask::Keep(t) } else { Ask::Save(t) }); }
     } else {
         let step = nav.y + nav.wheel + (nav.click && inside(down, at)) as i32 - (nav.click && inside(up, at)) as i32;
         *pick = (*pick as i32 + step).clamp(0, n.max(1) as i32 - 1) as usize;
@@ -330,7 +342,7 @@ fn files(cx: &mut Cx, save: bool, heads: &[Head], (pick, first): (&mut usize, &m
         if nav.click && let Some(i) = over { *pick = *first + i; }
         if nav.back || (nav.click && inside(r, at)) { *keep = false; }
         else if n > 0 && (nav.ok || (nav.click && over.is_some())) {
-            if !save { *keep = false; return Some(Ask::Open(heads[*pick].clone())); }
+            if !save { *keep = false; return Some(if tapes { Ask::Tape(*pick) } else { Ask::Open(heads[*pick].clone()) }); }
             // A controller can't type, so it gets a name to start from.
             *name = Some(match heads.get(*pick) { Some(h) => h.name.clone(), None if cx.pad => fresh.into(), None => String::new() });
         }
@@ -363,6 +375,10 @@ mod tests {
         assert_eq!(names(&State { wingmen: true, ..Default::default() })[4], "Wingmen");
         let m = menus(&State { training: true, ..Default::default() }, &Options::default());
         assert_eq!(m[0].1.iter().map(|i| &*i.text).collect::<Vec<_>>(), ["Exit"]);
+        // Recordings are only heard of once they are wanted.
+        let lists = |tape, record| menus(&State { tape, ..Default::default() }, &Options { record, ..Default::default() })[0].1.iter().any(|i| i.text == "Recordings");
+        assert_eq!([lists(false, false), lists(false, true), lists(true, true)], [false, true, false]);
+        assert_eq!(names(&State { tape: true, wingmen: true, ..Default::default() }), ["Game", "View", "Options", "Speed", "Misc"]);
         let m = all();
         assert_eq!(m[3].1.iter().map(|i| i.on).collect::<Vec<_>>(), [false, true, true, false, false, false]);
         assert!(!m[0].1[4].on && menus(&State { done: true, ..Default::default() }, &Options::default())[0].1[4].on);

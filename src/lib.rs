@@ -4,6 +4,7 @@ pub mod assets;
 pub mod input;
 pub mod kit;
 pub mod pads;
+pub mod same;
 pub mod shape;
 pub mod sim;
 pub mod terrain;
