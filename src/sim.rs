@@ -167,6 +167,8 @@ impl Unit {
         if self.dead { return None; }
         Some(self.hubs.iter().enumerate().find(|h| self.stands(h.0)).map_or_else(|| self.centre(), |h| self.to_world(*h.1)))
     }
+    /// The height it is placed at. A building's is that of the origin of its model.
+    pub(crate) fn seat(&self) -> f32 { if self.class == Class::Vehicle { self.pos.y } else { self.hubs.first().map_or(self.pos.y, |h| self.pos.y + h.y) } }
     /// Corners around everything that still stands.
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> { self.boxes.iter().filter(|b| self.stands(b.section)).map(|b| (b.low, b.high)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) }
     pub fn stands(&self, section: usize) -> bool { self.sections.get(section).is_none_or(|p| !p.down) }
