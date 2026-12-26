@@ -204,11 +204,12 @@ impl Unit {
     pub fn gun(&self) -> Option<Gun> { self.guns.get(self.slot).copied() }
     /// Whether a weapon is in one piece and has anything to fire.
     pub fn usable(&self, slot: usize) -> bool { self.guns.get(slot).is_some_and(|g| g.barrels > 0 && (g.rounds == 0 || self.ammo[slot] > 0)) }
-    /// What the HUD shows for a slot: rounds left, or recharge out of 100.
+    /// What the HUD shows for a slot: rounds left, or 100 if it can fire and 0 if not.
+    /// A laser that works is always ready, even while a missile is on its way.
     pub fn rounds(&self, slot: usize) -> f32 {
         let Some(g) = self.guns.get(slot) else { return 0.0 };
         if g.rounds > 0 { return self.ammo[slot] as f32; }
-        if slot == self.slot { 100.0 * (self.since_shot / g.reload).clamp(0.0, 1.0) } else { 100.0 }
+        if g.barrels > 0 && (g.kind == DESIGNATOR || (self.since_shot >= g.reload && self.energy >= g.energy)) { 100.0 } else { 0.0 }
     }
     /// The share of a kind of equipment that still works.
     pub fn works(&self, gear: Gear) -> f32 {
@@ -466,6 +467,11 @@ pub struct Blast { pub pos: Vec3, pub age: f32, pub size: f32, pub kind: BlastKi
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Mine { pub pos: Vec3, fall: f32, pub team: u8, pub owner: u32, pub damage: f32, pub age: f32 }
+const NO_LAUNCHER: &str = "No missile launchers available";
+/// What is said of a weapon that is broken or used up.
+fn gone(kind: usize) -> &'static str {
+    match kind { ROCKETS => "There are no Hyper-Velocity Rockets left", MISSILE => "There are no missiles left", MINE => "There are no mines left", RAIL => "Rail Gun is not functional", PLASMA => "Plasma Cannon is not functional", _ => "Laser Designator is not functional" }
+}
 /// A long-range missile on its way to a designated point.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -477,6 +483,8 @@ pub struct Strike {
     wait: f32, high: f32,
     /// How much of the way it gets before enemy satellites destroy it.
     caught: Option<f32>,
+    /// The launcher it comes from.
+    by: u32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Outcome { #[default] Playing, Won, Lost }
@@ -1016,10 +1024,9 @@ impl World {
                 // Only one missile at a time answers to each laser.
                 if self.strikes.iter().any(|s| s.owner == id) { return None; }
                 let Some(p) = self.spot(i) else { return None };
-                let launcher = self.units.iter().filter(|l| l.team == team && l.kind.ends_with("Launcher")).min_by(|a, b| { let d = |u: &Unit| (u.pos.x - p.x).abs() + (u.pos.z - p.z).abs(); d(a).total_cmp(&d(b)) });
-                let Some(l) = launcher else {
+                let Some(l) = self.launcher_for(team, p) else {
                     self.units[i].since_shot = 0.0;
-                    if i == 0 { ev.push(Event::Notice("No missile launchers available".into())); }
+                    if i == 0 { ev.push(Event::Alert(NO_LAUNCHER.into())); }
                     return None;
                 };
                 let strike = self.launch(l, p, team, id);
@@ -1047,8 +1054,14 @@ impl World {
         // The pilot is warned of missiles, if anything is there to see them.
         if g.kind == MISSILE && target == Some(self.units[0].id) && i != 0 && self.units[0].active { ev.push(Event::Warning("Alarm05")); }
         let u = &mut self.units[i];
+        if i == 0 && !u.usable(u.slot) { ev.push(Event::Alert(gone(g.kind).into())); }
         if i == 0 && !u.usable(u.slot) && let Some(n) = (0..u.guns.len()).filter(|&n| u.usable(n)).min_by_key(|&n| u.guns[n].kind) { u.slot = n; ev.push(Event::Selected(WEAPONS[u.guns[n].kind].name)); }
         Some(())
+    }
+    /// The launcher that answers to a side's lasers at a point.
+    fn launcher_for(&self, team: u8, p: Vec3) -> Option<&Unit> {
+        let d = |u: &Unit| (u.pos.x - p.x).abs() + (u.pos.z - p.z).abs();
+        self.units.iter().filter(|l| l.team == team && l.kind.ends_with("Launcher")).min_by(|a, b| d(a).total_cmp(&d(b)))
     }
     /// Where a tank's laser meets the ground or a building.
     fn spot(&self, i: usize) -> Option<Vec3> {
@@ -1074,7 +1087,7 @@ impl World {
             let t = (-qb - root.max(0.0).sqrt()) / qa;
             (root >= 0.0 && (0.0..=1.0).contains(&t)).then_some(t)
         }).reduce(f32::min).map(|t| t.clamp(0.08, 0.92));
-        Strike { pos: to, first: to, at: from, from, team, owner, eta: total + turn, total, wait: turn, high, caught }
+        Strike { pos: to, first: to, at: from, from, team, owner, eta: total + turn, total, wait: turn, high, caught, by: l.id }
     }
 
     /// Works out a shot's whole flight, and what it will meet.
@@ -1159,7 +1172,7 @@ impl World {
         let p = &mut self.units[0];
         if let Some(i) = intent.pick.and_then(|k| p.guns.iter().position(|g| g.kind == k)) {
             if p.usable(i) { p.slot = i; ev.push(Event::Selected(WEAPONS[p.guns[i].kind].name)); }
-            else { ev.push(Event::Notice(match p.guns[i].kind { ROCKETS => "There are no Hyper-Velocity Rockets left", MISSILE => "There are no missiles left", MINE => "There are no mines left", RAIL => "Rail Gun is not functional", PLASMA => "Plasma Cannon is not functional", _ => "Laser Designator is not functional" }.into())); }
+            else { ev.push(Event::Notice(gone(p.guns[i].kind).into())); }
         }
         if intent.weapon_step != 0 && !p.guns.is_empty() {
             let n = p.guns.len() as i32;
@@ -1570,7 +1583,23 @@ impl World {
             // A countdown is heard at the target for the last seconds.
             if s.eta > 3.71 && s.eta - DT <= 3.71 && s.caught.is_none() { ev.push(Event::Sound("WeapLaserCount2", s.pos)); }
             s.eta -= DT;
-            if s.wait > 0.0 { s.wait -= DT; self.strikes.push(s); continue; }
+            if s.wait > 0.0 {
+                // Once a second it's seen to that there's still someone to ask for it,
+                // and a launcher to send it. Another may have to take over.
+                if self.tick.is_multiple_of(10 * TICK) {
+                    if self.unit(s.owner).is_none() && !self.parked.iter().any(|u| u.id == s.owner) { continue; }
+                    if self.unit(s.by).is_none() {
+                        let Some(l) = self.launcher_for(s.team, s.first) else {
+                            if s.owner == 0 { ev.push(Event::Alert(NO_LAUNCHER.into())); }
+                            continue;
+                        };
+                        s = self.launch(l, s.first, s.team, s.owner);
+                    }
+                }
+                s.wait -= DT;
+                self.strikes.push(s);
+                continue;
+            }
             // It goes where the laser points, if that stays near the first mark.
             if self.tick.is_multiple_of(8 * TICK) {
                 let laser = self.units.iter().position(|u| u.id == s.owner && u.alive() && u.gun().is_some_and(|g| g.kind == DESIGNATOR && g.barrels > 0)).and_then(|i| self.spot(i)).filter(|p| p.distance(s.first) < 560.0);
@@ -1724,6 +1753,22 @@ mod tests {
         }
         run(&mut w, 0.1, Intent::default());
         assert_eq!(w.awaited(me), None);
+    }
+    #[test]
+    fn a_request_goes_to_the_next_launcher_or_is_called_off() {
+        let mut w = world("#Federation 0\n#Installation A\nCoords=0,-60000\nDir=180\nType=ULauncher\n#Installation B\nCoords=0,-90000\nDir=180\nType=ULauncher\n");
+        (w.units[0].slot, w.units[0].since_shot, w.units[0].pitch) = (2, 60.0, -0.2);
+        run(&mut w, 0.1, FIRE);
+        // The laser reads the same all the while.
+        assert_eq!((w.strikes.len(), w.player().rounds(2)), (1, 100.0));
+        let lose = |w: &mut World| { let id = w.strikes[0].by; let k = w.units.iter().position(|u| u.id == id).unwrap(); w.units.remove(k); id };
+        let first = lose(&mut w);
+        run(&mut w, 1.1, Intent::default());
+        assert!(w.strikes.len() == 1 && w.strikes[0].by != first && w.strikes[0].wait > 0.0);
+        lose(&mut w);
+        let mut said = vec![];
+        for _ in 0..132 { said.extend(w.step(&Intent::default())); }
+        assert!(w.strikes.is_empty() && said.contains(&Event::Alert("No missile launchers available".into())));
     }
     #[test]
     fn missiles_run_out_and_the_rail_gun_recharges() {

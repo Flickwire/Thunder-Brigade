@@ -139,9 +139,10 @@ pub fn draw(a: &Atlas, v: &View) -> (Batch, Batch, f32) {
     let k = if v.access.large { big(s) } else { 1.0 };
     let project = |at: Vec3| { let c = vp * at.extend(1.0); (c.w > 1.0).then(|| vec2((c.x / c.w * 0.5 + 0.5) * wide, (0.5 - c.y / c.w * 0.5) * 480.0)) };
 
-    // Crosshair along the gun line, so it is right in both views. The laser
-    // designator has a mark of its own in its place.
-    if let Some(at) = project(p.centre() + forward(p.yaw, p.aim()) * 900.0) {
+    // The crosshair is always in the middle, as in the original, in the outside view
+    // too. The laser designator has a mark of its own in its place.
+    {
+        let at = vec2(wide / 2.0, 240.0);
         if p.gun().is_some_and(|g| g.kind == DESIGNATOR) {
             designator(&mut d, at, w.awaited(p.id), ink, k);
         } else {

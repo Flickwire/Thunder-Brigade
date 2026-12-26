@@ -131,6 +131,8 @@ Easiest only, for shots by the player's own tank at other federations: no shape 
 - Launcher: the working launcher of the same federation with the smallest |dx| + |dy| to the aim point (0x4294e0). If none, the
   request is dropped with a message. The launcher turns 25 degrees/s in both axes and fires when within 1 degree (0x415590,
   0x4150a0). No reload was found.
+- While the missile hasn't left, the request is looked at again once a second (0x4290b0): with the launcher gone it passes to the
+  nearest of the rest, which has to turn first; with none left, or its owner gone, it is dropped, the player being told as above.
 - Path (0x43bae0): cruise height = the higher of launcher height and (ground at target + 1500 units), plus 15000 units, raised so
   that it is at least 5000 units above all ground on the way (sampled every 1000 units). Climb and descent sections average
   20 degrees or steeper and are at least 2000 units long horizontally. Targets nearer than 3000 units are pushed out to 4000.
