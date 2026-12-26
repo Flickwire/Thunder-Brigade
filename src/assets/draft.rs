@@ -517,7 +517,7 @@ mod tests {
         assert_eq!((t[0].at, t[0].dir, t[0].team, &t[0].kind), (s.player.pos, s.player.dir, s.player.team, &s.player.kind));
         for (t, u) in t[1..].iter().zip(&s.units) {
             let what = if u.wingman { What::Wingman } else if u.building { What::Building } else { What::Tank };
-            let at = u.base.as_ref().map_or(u.pos, |b| s.units.iter().find(|x| x.building && &x.name == b).map_or(Vec2::ZERO, |x| x.pos));
+            let at = u.base.as_ref().filter(|_| u.pos == Vec2::ZERO).map_or(u.pos, |b| s.units.iter().find(|x| x.building && &x.name == b).map_or(Vec2::ZERO, |x| x.pos));
             assert_eq!((t.what, &t.kind, t.team, t.at, t.dir, t.target), (what, &u.kind, u.team, at, u.dir, u.target));
         }
     }

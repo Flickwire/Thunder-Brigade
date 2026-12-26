@@ -127,7 +127,12 @@ struct Danger { known: Vec<(u32, Vec3)>, at: BTreeMap<u32, u32>, edition: u32,
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Ai { groups: Vec<Group>, pilots: BTreeMap<u32, Pilot>, tasks: [Vec<Task>; 3], made: u32, danger: [Danger; 3],
+pub struct Ai { groups: Vec<Group>, pilots: BTreeMap<u32, Pilot>, tasks: [Vec<Task>; 3], made: u32,
+    /// The plans that have been taken up, by their place in the mission's list.
+    begun: BTreeSet<usize>,
+    /// Sides that something new has turned up for.
+    pub(super) stirred: [bool; 3],
+    danger: [Danger; 3],
     /// Buildings each side believes to stand, rightly or not.
     stands: [BTreeSet<u32>; 3],
     /// What each bunker can see, from where, as a share of the danger. The ground
@@ -157,7 +162,7 @@ fn is_base(u: &Unit) -> bool { u.class == Class::Building && building(&u.kind).0
 
 impl World {
     /// Whether a side sees a unit right now.
-    fn sees_now(&self, team: u8, u: &Unit) -> bool { self.known_to(team, u.id) > 0 }
+    fn sees_now(&self, team: u8, u: &Unit) -> bool { if self.tick / TICK == 0 { u.team == team || self.told(u) } else { self.known_to(team, u.id) > 0 } }
     /// Whether a side knows of a building and believes it stands.
     fn knows(&self, team: u8, u: &Unit) -> bool { self.ai.stands[team as usize % 3].contains(&u.id) }
     /// A unit on the field, or a fallen building that this side hasn't seen fall.
@@ -166,7 +171,7 @@ impl World {
     pub(super) fn survey(&mut self) {
         for side in 0..3u8 {
             let s = side as usize;
-            let up: Vec<u32> = self.units.iter().filter(|u| u.class != Class::Vehicle && self.known_to(side, u.id) > 0).map(|u| u.id).collect();
+            let up: Vec<u32> = self.units.iter().filter(|u| u.class != Class::Vehicle && self.sees_now(side, u)).map(|u| u.id).collect();
             let down: Vec<u32> = self.wrecks.iter().filter(|u| u.class != Class::Vehicle && self.knows(side, u) && (u.team == side || self.surveys(side, u))).map(|u| u.id).collect();
             self.ai.stands[s].extend(up);
             for id in down { self.ai.stands[s].remove(&id); }
@@ -322,9 +327,9 @@ impl World {
 
     /// Sorts vehicles into groups by name. The player leads the first.
     pub(super) fn muster(&mut self) {
-        let v: Vec<(u32, u8, String, bool)> = self.all().filter(|u| u.class == Class::Vehicle).map(|u| (u.id, u.team, u.name.clone(), u.tank())).collect();
+        let v: Vec<(u32, u8, String, bool)> = self.units.iter().chain(&self.away).chain(&self.parked).filter(|u| u.alive() && u.class == Class::Vehicle).map(|u| (u.id, u.team, u.name.clone(), u.tank())).collect();
         for (id, team, name, tank) in v {
-            let g = self.ai.groups.iter().position(|g| g.team == team && g.name == name).unwrap_or_else(|| { self.ai.groups.push(Group { team, name, last_hit: -100.0, ..Default::default() }); self.ai.groups.len() - 1 });
+            let g = self.ai.groups.iter().position(|g| g.team == team && g.name == name).unwrap_or_else(|| { self.ai.groups.push(Group { team, name, last_hit: -110.7, ..Default::default() }); self.ai.groups.len() - 1 });
             self.ai.groups[g].fights |= tank;
             if !self.ai.groups[g].members.contains(&id) { self.ai.groups[g].members.push(id); }
         }
@@ -562,7 +567,11 @@ impl World {
         }
         if t.is_multiple_of(20) {
             for team in 0..3 { self.chart(team); }
+            // At the start they already know which triggers are on, though nothing has
+            // come of those yet.
+            let lights = (t == 0).then(|| { let l = self.lights.clone(); self.foresee(); l });
             for team in 0..3 { if t == 0 || t / 20 % 3 == team as u64 { self.command_side(team); } }
+            if let Some(l) = lights { self.lights = l; }
         }
     }
     /// Enemy tanks close enough to a unit to worry its group.
@@ -572,6 +581,7 @@ impl World {
         if !self.mission.federations[team as usize].commander { return; }
         let mut tasks = std::mem::take(&mut self.ai.tasks[team as usize]);
         if tasks.is_empty() { self.begin(team, &mut tasks); }
+        if std::mem::take(&mut self.ai.stirred[team as usize]) { self.join_patrols(team, &mut tasks); self.plan_ahead(team, &mut tasks); }
         self.review(team, &mut tasks);
         tasks.retain(|t| !t.over);
         self.assign(team, &mut tasks);
@@ -595,9 +605,26 @@ impl World {
         // Buildings near each other are patrolled together.
         let own: Vec<(u32, Vec2)> = self.units.iter().filter(|u| u.team == team && u.class != Class::Vehicle && !u.decorative && toc.patrol > 0).map(|u| (u.id, flat(u.pos))).collect();
         for v in cluster(&own, 2344.0) { tasks.push(self.task(Job::Patrol(v), toc.patrol as f32)); }
+        self.plan_ahead(team, tasks);
+    }
+    /// Sets up patrols for buildings that have only now come into play.
+    fn join_patrols(&mut self, team: u8, tasks: &mut Vec<Task>) {
+        let weight = self.mission.federations[team as usize].tendencies.patrol;
+        let new: Vec<(u32, Vec2)> = self.units.iter().filter(|u| u.team == team && u.class != Class::Vehicle && !u.decorative && weight > 0 && !tasks.iter().any(|t| matches!(&t.job, Job::Patrol(v) if v.contains(&u.id)))).map(|u| (u.id, flat(u.pos))).collect();
+        for (id, at) in new {
+            if let Some(v) = tasks.iter_mut().filter(|t| t.at.distance(at) < 2343.75).find_map(|t| if let Job::Patrol(v) = &mut t.job { (v.len() < 16).then_some(v) } else { None }) { v.push(id); continue; }
+            let mut t = self.task(Job::Patrol(vec![id]), weight as f32);
+            t.at = at;
+            tasks.push(t);
+        }
+    }
+    /// Adds the plans that aren't there yet. One for a group of its own waits until
+    /// that has come into play.
+    fn plan_ahead(&mut self, team: u8, tasks: &mut Vec<Task>) {
         for e in 0..self.mission.orders.len() {
             let o = &self.mission.orders[e];
-            if o.team != team { continue; }
+            if o.team != team || self.ai.begun.contains(&e) || o.group.as_ref().is_some_and(|n| !self.ai.groups.iter().any(|g| g.team == team && g.name == *n)) { continue; }
+            self.ai.begun.insert(e);
             let steps = self.mission.plans.get(&o.plan).cloned().unwrap_or_default();
             // A bare order to destroy something is open to any number of groups.
             let job = match (&o.group, o.trigger.as_str(), &steps[..]) {
@@ -675,7 +702,7 @@ impl World {
         let sum: f32 = tasks.iter().map(|t| t.share).sum();
         if sum > 1.0 { for t in tasks.iter_mut() { t.share /= sum; } }
         // New enemies in sight.
-        for o in 0..self.ai.groups.len() {
+        for o in (0..self.ai.groups.len()).rev() {
             if self.ai.groups[o].team == team || tasks.iter().any(|t| !t.over && t.job == Job::Attack(o)) || !self.out(o).any(|u| self.sees_now(team, u)) { continue; }
             let mut t = self.task(Job::Attack(o), self.worth(team, o));
             t.at = self.leader(o).map_or(Vec2::ZERO, |l| flat(l.pos));
@@ -687,7 +714,7 @@ impl World {
         // it's looked for instead.
         for k in 0..tasks.len() {
             let Job::Attack(o) = tasks[k].job else { continue };
-            if self.time < 1.0 || tasks[k].over || self.ai.groups.iter().any(|g| g.task == tasks[k].id) || self.out(o).any(|u| self.sees_now(team, u)) { continue; }
+            if tasks[k].over || self.ai.groups.iter().any(|g| g.task == tasks[k].id) || self.out(o).any(|u| self.sees_now(team, u)) { continue; }
             tasks[k].over = true;
             if toc.recon == 0 || tasks.iter().any(|t| t.job == Job::Search(o)) { continue; }
             let mut t = self.task(Job::Search(o), toc.recon as f32);
@@ -699,7 +726,7 @@ impl World {
         let taken = |tasks: &[Task], id: u32| tasks.iter().any(|t| !t.over && matches!(&t.job, Job::Raid(v) if v.contains(&id)));
         let mut all: Vec<(u32, Vec2, bool, bool, f32)> = self.units.iter().chain(&self.wrecks).filter(|u| u.team != team && u.class != Class::Vehicle && !u.decorative && self.held(team, u.id).is_some())
             .map(|u| (u.id, flat(u.pos), u.target, self.knows(team, u) && (u.target || self.mission.federations[u.team as usize % 3].regen_buildings.is_none()), toughness(u))).collect();
-        all.sort_by_key(|b| b.0);
+        all.sort_by_key(|b| Reverse(b.0));
         for i in 0..all.len() {
             if !all[i].3 || taken(tasks, all[i].0) { continue; }
             let join = |t: &mut Task, b: &(u32, Vec2, bool, bool, f32)| {
@@ -713,16 +740,17 @@ impl World {
                 if b.2 && t.entry.is_none() { t.weight += 0.5 * toc.target as f32; }
                 true
             };
-            if let Some(t) = tasks.iter_mut().find_map(|t| join(t, &all[i]).then_some(t.id)) {
-                for g in self.ai.groups.iter_mut().filter(|g| g.task == t) { g.told = false; }
-                continue;
-            }
-            let b = all[i];
-            let mut t = self.task(Job::Raid(vec![b.0]), toc.buildings as f32 + if b.2 { 0.5 * toc.target as f32 } else { 0.0 });
-            (t.at, t.need, t.cap, t.siege) = (b.1, 1.0 / (1.0 + b.4), 1.3, true);
+            let k = tasks.iter_mut().position(|t| join(t, &all[i])).unwrap_or_else(|| {
+                let b = all[i];
+                let mut t = self.task(Job::Raid(vec![b.0]), toc.buildings as f32 + if b.2 { 0.5 * toc.target as f32 } else { 0.0 });
+                (t.at, t.need, t.cap, t.siege) = (b.1, 1.0 / (1.0 + b.4), 1.3, true);
+                tasks.push(t);
+                tasks.len() - 1
+            });
             // Whatever is near goes with it, known or not.
-            for b in &all { if b.0 != all[i].0 && !taken(tasks, b.0) { join(&mut t, b); } }
-            tasks.push(t);
+            for b in &all { if !taken(tasks, b.0) { join(&mut tasks[k], b); } }
+            let id = tasks[k].id;
+            for g in self.ai.groups.iter_mut().filter(|g| g.task == id) { g.told = false; }
         }
     }
 
@@ -772,42 +800,45 @@ impl World {
 
     /// Moves groups between tasks for as long as it adds enough to the total score.
     fn assign(&mut self, team: u8, tasks: &mut [Task]) {
-        let own: Vec<usize> = (1..self.ai.groups.len()).filter(|&g| self.ai.groups[g].team == team && self.lives(g)).collect();
+        // Last come, first served: the original goes through everything backwards.
+        let own: Vec<usize> = (1..self.ai.groups.len()).rev().filter(|&g| self.ai.groups[g].team == team && self.lives(g)).collect();
         let idle = tasks[0].weight;
         let named = |t: &Task| t.entry.and_then(|e| { let o = &self.mission.orders[e]; o.group.as_ref().filter(|_| !t.freed || o.fixed).map(|n| (self.ai.groups.iter().position(|g| !t.freed && g.team == team && g.name == *n), o.fixed)) });
         let owners: Vec<_> = tasks.iter().map(named).collect();
         let tanks = |g: usize| self.all().filter(|u| u.tank() && self.ai.groups[g].members.contains(&u.id)).count() as f32;
         // How soon and how well a group could do each task.
         let fit = |g: usize, t: &Task, power: (f32, f32), share: f32| {
-            let Some(l) = self.leader(g) else { return (15.0, 0.15) };
-            let time = (t.far * blocks(flat(l.pos) - t.at) / l.top_speed().max(1.0)).floor().max(15.0);
-            (time, (share * if t.siege { power.1 } else { power.0 } * t.need * (0.75 + (125.0 - time).max(0.0) / 480.0)).max(0.15))
+            let Some(l) = self.leader(g) else { return (15.0, 0.15f32 as f64) };
+            let time = (t.far * blocks(flat(l.pos) - t.at) / l.top_speed().max(1.0)).round_ties_even().max(15.0);
+            let c = (share * if t.siege { power.1 } else { power.0 }) as f64 * (0.75 + (125.0 - time as f64).max(0.0) / 480.0) * t.need as f64;
+            (time, if c < 0.15 { 0.15f32 as f64 } else { c })
         };
         let power: Vec<(f32, f32)> = own.iter().map(|&g| self.might(g)).collect();
-        let odds: Vec<Vec<(f32, f32)>> = tasks.iter().map(|t| own.iter().zip(&power).map(|(&g, &p)| fit(g, t, p, 1.0)).collect()).collect();
+        let odds: Vec<Vec<(f32, f64)>> = tasks.iter().map(|t| own.iter().zip(&power).map(|(&g, &p)| fit(g, t, p, 1.0)).collect()).collect();
         let armed: Vec<bool> = own.iter().map(|&g| tanks(g) > 0.0).collect();
         let count = |g: usize| self.all().filter(|u| self.ai.groups[g].members.contains(&u.id)).count() as f32;
         let size: Vec<f32> = own.iter().map(|&g| count(g)).collect();
-        let player: Vec<Option<((f32, f32), f32)>> = if self.ai.groups[0].team != team || !self.lives(0) { vec![None; tasks.len()] } else {
+        let player: Vec<Option<((f32, f64), f32)>> = if self.ai.groups[0].team != team || !self.lives(0) { vec![None; tasks.len()] } else {
             let (p, n) = (self.might(0), count(0));
             tasks.iter().map(|t| Some((fit(0, t, p, t.share), n))).collect()
         };
         let foes: Vec<f32> = tasks.iter().map(|t| if let Job::Attack(o) = t.job { count(o) } else { 0.0 }).collect();
         // Plans whose own group is gone may take another, if they allow it.
         let taken = |k: usize| owners[k].filter(|(g, fixed)| *fixed || g.is_none_or(|g| self.lives(g)));
-        let score = |k: usize, on: &[usize], but: Option<usize>, and: Option<usize>| -> f32 {
+        // Worked out finely, but kept coarsely, as the original does it. That decides
+        // which of several equals gets the job.
+        const TENTH: f64 = 0.1f32 as f64;
+        let score = |k: usize, on: &[usize], but: Option<usize>, and: Option<usize>| -> f64 {
             let t = &tasks[k];
-            let v = || on.iter().copied().filter(|&g| Some(g) != but).chain(and);
-            let n = v().count() as f32;
-            let heads = || v().map(|i| size[i]).sum::<f32>();
-            match t.job { Job::Idle => return 0.1 * t.weight * heads(), Job::Roam => return 0.2 * t.weight * heads(), _ => {} }
+            let (weight, v) = (t.weight as f64, || on.iter().copied().filter(|&g| Some(g) != but).chain(and));
+            let heads = || v().map(|i| size[i]).sum::<f32>() as f64;
+            match t.job { Job::Idle => return heads() * weight * TENTH, Job::Roam => return heads() * weight * 0.2f32 as f64, _ => {} }
             if let Some((g, _)) = taken(k) { return if g.is_some() && v().any(|i| Some(own[i]) == g) { 3.0 } else { 0.0 }; }
-            let (mut n, mut sum, mut time, mut least, mut mine) = (n, 0.0, 0.0, f32::MAX, 0.0);
-            for (o, tanks) in v().map(|i| (odds[k][i], size[i])).chain(player[k]) { sum += o.1; time += o.0; least = least.min(o.0); mine += tanks; }
-            n += player[k].is_some() as i32 as f32;
+            let (mut n, mut sum, mut time, mut least, mut mine) = (0.0f64, 0.0f32, 0.0f64, f64::MAX, 0.0f32);
+            for (o, tanks) in v().map(|i| (odds[k][i], size[i])).chain(player[k]) { n += 1.0; sum = (o.1 + sum as f64) as f32; time += o.0 as f64; least = least.min(o.0 as f64); mine += tanks; }
             if n == 0.0 { return 0.0; }
-            if let Job::Attack(_) = t.job { if foes[k] == 0.0 { return 0.0; } sum = 0.25 * sum + 0.75 * mine / foes[k]; }
-            t.weight * (sum.min(t.cap) - 0.1 * (n - 1.0) + 2.0 * n / time + 10.0 / least).max(0.0)
+            if let Job::Attack(_) = t.job { if foes[k] == 0.0 { return 0.0; } sum = (0.25 * sum as f64 + 0.75 * mine as f64 / foes[k] as f64) as f32; }
+            (sum.min(t.cap) as f64 - (n - 1.0) * TENTH + 2.0 * n / time + 10.0 / least).max(0.0) * weight
         };
         let bound: Vec<Option<f32>> = own.iter().map(|&g| (0..tasks.len()).filter(|&k| matches!(owners[k], Some((Some(o), _)) if o == g)).map(|k| tasks[k].weight).reduce(f32::max)).collect();
         let allowed = |i: usize, k: usize| {
@@ -824,24 +855,27 @@ impl World {
         for i in 0..own.len() { if at[i] != 0 && !allowed(i, at[i]) { at[i] = 0; } }
         let sorted = |at: &[usize]| { let mut v = vec![vec![]; tasks.len()]; for (i, &k) in at.iter().enumerate() { v[k].push(i); } v };
         for _ in 0..20 {
-            let (mut trial, mut moved, mut gain, mut hole) = (at.clone(), vec![false; own.len()], 0.0, None);
+            let (mut trial, mut moved, mut hole) = (at.clone(), vec![false; own.len()], None);
+            let now: Vec<f32> = { let on = sorted(&trial); (0..tasks.len()).map(|k| score(k, &on[k], None, None) as f32).collect() };
             // A move that doesn't pay by itself may do so once others fill the gap.
             let pays = loop {
                 let on = sorted(&trial);
-                let now: Vec<f32> = (0..tasks.len()).map(|k| score(k, &on[k], None, None)).collect();
+                let leave: Vec<f32> = (0..own.len()).map(|i| if moved[i] { 0.0 } else { let from = trial[i]; (score(from, &on[from], Some(i), None) - now[from] as f64) as f32 }).collect();
                 let mut best: Option<(f32, usize, usize)> = None;
-                let leave: Vec<f32> = (0..own.len()).map(|i| if moved[i] { 0.0 } else { let from = trial[i]; score(from, &on[from], Some(i), None) - now[from] }).collect();
                 for k in (0..tasks.len()).filter(|&k| hole.is_none_or(|h| h == k)) {
+                    let mut most: Option<(f32, usize)> = None;
                     for i in (0..own.len()).filter(|&i| !moved[i] && trial[i] != k) {
                         if !allowed(i, k) { continue; }
-                        let d = leave[i] + score(k, &on[k], None, Some(i)) - now[k];
-                        if best.is_none_or(|b| d > b.0) { best = Some((d, i, k)); }
+                        let d = score(k, &on[k], None, Some(i)) - now[k] as f64 + leave[i] as f64;
+                        if most.is_none_or(|b| d > b.0 as f64) { most = Some((d as f32, i)); }
                     }
+                    if let Some((d, i)) = most && best.is_none_or(|b| d > b.0) { best = Some((d, i, k)); }
                 }
-                let Some((d, i, k)) = best else { break false };
+                let Some((_, i, k)) = best else { break false };
                 hole = Some(trial[i]);
                 (trial[i], moved[i]) = (k, true);
-                gain += d;
+                let on = sorted(&trial);
+                let gain: f64 = (0..tasks.len()).filter(|&k| on[k].iter().any(|&i| moved[i]) || moved.iter().enumerate().any(|(i, m)| *m && at[i] == k)).map(|k| (score(k, &on[k], None, None) - now[k] as f64) as f32 as f64).sum();
                 if gain > 0.05 { break true; }
             };
             if !pays { break; }

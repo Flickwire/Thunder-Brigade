@@ -768,13 +768,17 @@ impl World {
     pub(crate) fn detects(&self, by: &Unit, u: &Unit) -> bool { self.sees(by, u) > 0 }
     /// How well a side sees a unit: 0 not at all, 1 as a contact, 2 fully.
     pub fn known_to(&self, side: u8, id: u32) -> u8 { self.sight.get(&id).map_or(0, |s| s[side as usize % 3]) }
+    /// Whether a unit's own side lets everyone know where it is.
+    pub(crate) fn told(&self, u: &Unit) -> bool {
+        let side = &self.mission.federations[u.team as usize % 3];
+        (side.disclose_targets && u.target) || (side.disclose_buildings && u.class != Class::Vehicle) || (side.disclose_vehicles && u.class == Class::Vehicle)
+    }
     fn look(&mut self) {
         self.units[0].active = self.active_sensors && self.units[0].gear[2] > 0;
         let (mine, range) = (self.units[0].team, REACH * self.units[0].sight);
         let mut sight = HashMap::new();
         for u in &self.units {
-            let side = &self.mission.federations[u.team as usize % 3];
-            let told = (side.disclose_targets && u.target) || (side.disclose_buildings && u.class != Class::Vehicle) || (side.disclose_vehicles && u.class == Class::Vehicle);
+            let told = self.told(u);
             let levels: [u8; 3] = std::array::from_fn(|s| {
                 if u.team as usize == s || told { return 2; }
                 let mut best = self.shown.get(&u.id).is_some_and(|x| x.0 as usize == s && x.1 > self.time) as u8;
@@ -857,6 +861,16 @@ impl World {
         v
     }
 
+    /// Works out which triggers hold right now, without anything coming of it. Those
+    /// that depend on others settle in a few rounds.
+    pub(crate) fn foresee(&mut self) {
+        for _ in 0..4 { for i in 0..self.mission.triggers.len() {
+            let t = &self.mission.triggers[i];
+            let l = Light { on: self.holds(&t.conditions, self.time), since: self.time, ..Default::default() };
+            let name = t.name.clone();
+            self.lights.insert(name, l);
+        } }
+    }
     fn run_triggers(&mut self, ev: &mut Vec<Event>) {
         let mut now = vec![];
         if !self.lights.contains_key("Default") { self.lights.insert("Default".into(), Light { on: true, fired: true, ..Default::default() }); now.push("Default".to_string()); }
@@ -919,6 +933,7 @@ impl World {
                 }
                 self.enter_bases();
                 self.muster();
+                self.ai.stirred = [true; 3];
             }
             _ => {}
         }

@@ -130,6 +130,8 @@ impl Scenario {
         let num = |s: &Section, k: &str| s.get(k).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite());
         let yes = |s: &Section, k: &str| num(s, k).is_some_and(|v| v != 0.0);
 
+        let bases: Vec<&str> = of("Installation").map(|s| s.name.as_str()).collect();
+
         let mut team = 0u8;
         let mut units = vec![];
         let p = find("Player").ok_or("mission has no #Player")?;
@@ -176,8 +178,9 @@ impl Scenario {
                 "Installation" => if let (Some(pos), Some(kind)) = (place(s), s.get("Type")) {
                     units.push(Unit { name: s.name.clone(), kind: kind.into(), team, pos, dir: num(s, "Dir").unwrap_or(0.0), building: true, target: yes(s, "Target"), inactive: yes(s, "Inactive"), destroyed: yes(s, "Destroyed"), decorative: yes(s, "Decorative"), seen: yes(s, "Seen"), ..Default::default() });
                 },
-                // A group may start inside a base instead of at a point.
-                "VehicleGroup" => if let Some((pos, base)) = place(s).map(|p| (p, None)).or_else(|| s.get("Base").map(|b| (Vec2::ZERO, Some(b.to_string())))) {
+                // A group with a base starts inside, even if it says where, too.
+                "VehicleGroup" => if let (at, base) = (place(s), s.get("Base").filter(|b| bases.contains(b)).map(String::from)) && (at.is_some() || s.get("Base").is_some()) {
+                    let (pos, base) = (at.unwrap_or_default(), if at.is_none() { s.get("Base").map(String::from) } else { base });
                     let mut kind = None;
                     let mut n = 0;
                     let mut add = |kind: &str, count: usize| for _ in 0..count.min(64) {

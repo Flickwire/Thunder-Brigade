@@ -37,7 +37,7 @@ fn drafts_keep_and_agree() {
         assert_eq!(t.len(), sc.units.len() + 1, "{f}");
         assert_eq!((t[0].at, t[0].team, &t[0].kind), (sc.player.pos, sc.player.team, &sc.player.kind), "{f}");
         for (t, u) in t[1..].iter().zip(&sc.units) {
-            let at = u.base.as_ref().map_or(u.pos, |b| sc.units.iter().find(|x| x.building && &x.name == b).map_or(Vec2::ZERO, |x| x.pos));
+            let at = u.base.as_ref().filter(|_| u.pos == Vec2::ZERO).map_or(u.pos, |b| sc.units.iter().find(|x| x.building && &x.name == b).map_or(Vec2::ZERO, |x| x.pos));
             assert_eq!((t.what == What::Wingman, t.what == What::Building, &t.kind, t.team, t.at, t.dir, t.target), (u.wingman, u.building, &u.kind, u.team, at, u.dir, u.target), "{f}: {}", u.name);
         }
     };
