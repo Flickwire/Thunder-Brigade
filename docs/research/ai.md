@@ -197,13 +197,16 @@ Firing position search:
 - Outer limit R = max(current distance, building radius + 3072), at most the weapon range. Inner limit r0 = building radius; 64512 gu (1008 m) for a bunker (and if the pilot is nearer than that, R = 86016 gu, 1344 m, before the weapon range limit); at least 15360 with the designator. If r0 >= R, r0 = 0.
 - Rays from the building: bearing toward the pilot, then +-18 degrees, +-36 ... to +-180. On each, distances r = 5120, 7120, 9120 ... up to R. Keep points whose ground lies less than 70 gu below the sight line.
 - cost = (R - r) + r x |angle|; if under 3072, use 6144 - cost (forces a real move).
-- Choose the lowest danger-map value, then the lowest cost. Points at r <= r0 count as worse than any danger. Stop early once a danger-free point is found and angle x R exceeds its cost.
-- Drive there, arrival radius 6144.
+- Going through them in that order (minus before plus), a point replaces the best so far if its danger-map value is lower **or** its cost is lower (0x418623). So a nearer spot wins however dangerous it is, which may not have been meant. Points at r <= r0 count as danger 256. Stop early once the best is danger-free and angle x R exceeds its cost.
+- Drive there, arrival radius 6144. The follower has no way points in the first think step, so it steers for one step before it can arrive (0x42c520), however near the goal is. On arrival the spot is judged again (0x418720), and if it's no good another is looked for at once, with the throttle left as it was. As the best spot is often about 48 m closer, less than the arrival radius, this brings a pilot on bit by bit until it can see.
+- Every 32 ticks, also on the way: if this spot is good, stop here. If it isn't, only a change of weapon starts a new search.
 
 **The aimed section falls** (0x418750): a parked pilot judges its spot again on the next think step, measured to the new aim point, and drives to
 another at once if it is no good. One that is still driving does so when it arrives.
 
 While parked: brake, aim with tolerance = building radius, no random error. Every 32 ticks check again. After **3 shots that hit no object** (or burst within 1024 gu of the muzzle, GUESS), or when the sight line is blocked, search again for a different spot. With the designator it stays put until 2 s after the called missile lands.
+
+A blocked sight line only counts once the pilot faces the aim point (0x4177e0). **Missiles shot down by a satellite** don't count as misses, and the functions that tell a player about it are empty for computer pilots (table at 0x4dbf90). So they call for another, for as long as there is a launcher: the original never gives up either.
 
 ## 2. Group (0x41e480, 0x41cfd0, 0x41eae0)
 

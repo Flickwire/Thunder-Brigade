@@ -73,6 +73,8 @@ struct Pilot {
     /// Way to the goal, how close is close enough, how far the next point was at
     /// first, and when a route that takes thinking about is ready.
     route: Vec<Vec2>, to: Vec2, close: f32, began: f32, ready: u64, there: bool,
+    /// It has a new goal, and moves before it looks whether it's already there.
+    off: bool,
     /// Which edition of the danger map the route is from.
     chart: u32,
     /// The search for a way, while it lasts.
@@ -1019,7 +1021,7 @@ impl World {
         let here = flat(me.pos);
         // A goal that shifts a little, far away, can wait.
         if !p.route.is_empty() && here.distance(to) > 4.0 * p.to.distance(to) { return; }
-        (p.to, p.close, p.there, p.ready, p.quest) = (to, close, false, 0, None);
+        (p.to, p.close, p.there, p.ready, p.quest, p.off) = (to, close, false, 0, None, true);
         let (a, b) = (self.cell_at(here), self.cell_at(to));
         if here.distance(to) <= 640.0 || (a.0 - b.0).abs().max((a.1 - b.1).abs()) <= 1 { p.route = vec![to]; }
         else {
@@ -1042,7 +1044,8 @@ impl World {
         if thinks(p) { c.drive.y = BRAKE; return c; }
         if t.is_multiple_of(32) && p.route.len() > 1 && p.chart != self.ai.danger[me.team as usize].edition { let (to, close) = (p.to, p.close); p.route.clear(); self.go(me, p, to, close); if thinks(p) { c.drive.y = BRAKE; return c; } }
         let next = |p: &mut Pilot, n: usize| { p.route.drain(..n); p.began = p.route.first().map_or(0.0, |w| w.distance(here)); };
-        while let Some(w) = p.route.first() {
+        let off = std::mem::take(&mut p.off);
+        while let Some(w) = p.route.first().filter(|_| !off) {
             if w.distance(here) > self.pass(p) { break; }
             p.there = p.route.len() == 1;
             next(p, 1);
@@ -1346,25 +1349,37 @@ impl World {
             return (self.steer(me, p, t), slot);
         };
         let laser = me.guns[slot].kind == DESIGNATOR;
-        let good = at.distance(me.centre()) <= reach && self.open(at, me.centre());
+        let clear = self.open(at, me.centre());
+        let good = clear && at.distance(me.centre()) <= reach;
         // A missile that has been called for needs watching until it lands.
         let called = laser && self.strikes.iter().any(|s| s.owner == me.id);
-        // When the part it aimed at has fallen it judges its spot again at once.
-        let fell = p.aim != at;
-        if (fell && p.route.is_empty()) || (!called && (start || (p.route.is_empty() && (p.wasted >= 3 || !p.there || t.is_multiple_of(32))))) {
-            p.aim = at;
-            if good && p.wasted < 3 { p.route.clear(); p.there = true; }
-            else { let to = self.stand(me, b, at, reach, laser).unwrap_or(flat(b.pos)); self.go(me, p, to, 96.0); p.wasted = 0; }
+        let seek = |p: &mut Pilot| { let to = self.stand(me, b, at, reach, laser).unwrap_or(flat(b.pos)); self.go(me, p, to, 96.0); p.wasted = 0; };
+        let look = t.is_multiple_of(32) && !called;
+        // When the part it aimed at has fallen, or another weapon is called for, it
+        // judges its spot again at once. Now and then it looks if it can stop here.
+        let anew = start || (p.aim != at && p.route.is_empty()) || (look && p.slot != slot);
+        if anew || look { p.aim = at; }
+        if (anew || look) && good { p.route.clear(); p.there = true; }
+        else if anew { seek(p); }
+        if p.route.is_empty() {
+            c.drive.y = BRAKE;
+            c.aim_rate = point(me, at);
+            let on = me.centre() + forward(me.yaw, me.aim()) * at.distance(me.centre());
+            let aimed = on.distance(at) < b.radius;
+            c.fire = aimed && clear && !called && self.time >= p.sorry;
+            // Facing it with something in the way, or having missed, it tries elsewhere.
+            if p.wasted < 3 && (clear || !aimed) { return (c, slot); }
+            seek(p);
         }
-        if !p.route.is_empty() { return (self.steer(me, p, t), slot); }
-        c.drive.y = BRAKE;
-        c.aim_rate = point(me, at);
-        let on = me.centre() + forward(me.yaw, me.aim()) * at.distance(me.centre());
-        c.fire = good && !called && on.distance(at) < b.radius && self.time >= p.sorry;
+        c = self.steer(me, p, t);
+        // A spot that turns out no good leads to the next without slowing down, so
+        // near ones bring it on bit by bit until it can see.
+        if p.route.is_empty() && p.there && p.quest.is_none() && !good { p.aim = at; seek(p); (c.drive, c.aim_rate) = (p.drive, p.turn); }
         (c, slot)
     }
-    /// The best place to shoot at a building from: out of other bunkers' reach
-    /// first, then near.
+    /// The best place to shoot at a building from: safer than the last one looked at
+    /// that was any good, or nearer. The original means to put safety first, but
+    /// lets a nearer spot win however dangerous it is.
     fn stand(&self, me: &Unit, b: &Unit, at: Vec3, reach: f32, laser: bool) -> Option<Vec2> {
         let c = flat(at);
         let to = flat(me.pos) - c;
@@ -1374,10 +1389,10 @@ impl World {
         if laser { near = near.max(240.0); }
         let most = if bunker && far < near { 1344.0 } else { far.max(b.radius + 48.0) }.min(reach);
         if near >= most { near = 0.0; }
-        let mut best: Option<((bool, u32), f32, Vec2)> = None;
+        let mut best: Option<(u32, f32, Vec2)> = None;
         for k in 0..20 {
-            let angle = ((k + 1) / 2) as f32 * 18f32.to_radians() * if k % 2 == 1 { 1.0 } else { -1.0 };
-            if best.is_some_and(|b| b.0 == (false, 0) && angle.abs() * most > b.1) { break; }
+            let angle = ((k + 1) / 2) as f32 * 18f32.to_radians() * if k % 2 == 1 { -1.0 } else { 1.0 };
+            if best.is_some_and(|b| b.0 == 0 && k % 2 == 1 && angle.abs() * most > b.1) { break; }
             let dir = Vec2::from_angle(angle).rotate(to / far);
             // Walks outward, keeping the steepest line to the ground so far.
             let (mut rise, mut r) = (f32::MIN, 17.5);
@@ -1388,8 +1403,8 @@ impl World {
                     let cost = most - r + r * angle.abs();
                     // Another place means somewhere else.
                     let cost = if cost < 48.0 { 96.0 - cost } else { cost };
-                    let key = (r <= near, self.danger(me.team, self.cell_at(p)));
-                    if best.is_none_or(|b| key < b.0 || (key == b.0 && cost < b.1)) { best = Some((key, cost, p)); }
+                    let danger = if r <= near { 256 } else { self.danger(me.team, self.cell_at(p)) };
+                    if best.is_none_or(|b| danger < b.0 || cost < b.1) { best = Some((danger, cost, p)); }
                 }
                 rise = rise.max(ground / r);
                 r += 31.25;
@@ -1780,5 +1795,20 @@ mod tests {
         // Saved again, both must read the same but for the order of sets.
         let look = |w: &World| (w.units.clone().into_iter().map(|u| serde_json::to_string(&u).unwrap()).collect::<Vec<_>>(), serde_json::to_string(&w.ai).unwrap(), w.seed);
         assert_eq!(look(&a), look(&b));
+    }
+    /// A better spot is often nearer than what counts as arrived. The way there still
+    /// has to begin, or a tank that can't see its target would stay put for ever.
+    #[test]
+    fn even_a_near_goal_is_set_out_for() {
+        let mut w = world("");
+        w.units[0].yaw = 0.0;
+        let me = w.units[0].clone();
+        let to = flat(me.pos) + nose(me.yaw) * 50.0;
+        let mut p = Pilot::default();
+        w.go(&me, &mut p, to, 96.0);
+        let c = w.steer(&me, &mut p, 1);
+        assert!(c.drive.y == 1.0 && !p.route.is_empty() && !p.there);
+        w.steer(&me, &mut p, 2);
+        assert!(p.route.is_empty() && p.there);
     }
 }
