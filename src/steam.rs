@@ -14,7 +14,7 @@ const ACTIONS: &str = include_str!("steam/actions.vdf");
 const LAYOUT: &str = include_str!("steam/layout.vdf");
 
 const STICKS: [&CStr; 2] = [c"drive", c"aim"];
-const BUTTONS: [&CStr; 15] = [c"fire", c"precise_aim", c"climb", c"descend", c"next_target", c"weapon_previous", c"weapon_next", c"camera", c"pause", c"finish", c"sensors", c"fire_at_will", c"group_fire", c"cover_me", c"cease_fire"];
+const BUTTONS: [&CStr; 16] = [c"fire", c"precise_aim", c"climb", c"descend", c"next_target", c"weapon_previous", c"weapon_next", c"camera", c"pause", c"finish", c"sensors", c"map", c"fire_at_will", c"group_fire", c"cover_me", c"cease_fire"];
 
 /// The library's own names for these have no padding, so neither do ours.
 #[repr(C, packed)]
@@ -51,7 +51,7 @@ api! {
     rumble = c"SteamAPI_ISteamInput_TriggerVibration": (Input, u64, u16, u16);
 }
 
-pub struct Steam { api: Api, input: Input, set: u64, sticks: [u64; 2], buttons: [u64; 15], pads: Vec<u64>, still: Option<Instant> }
+pub struct Steam { api: Api, input: Input, set: u64, sticks: [u64; 2], buttons: [u64; 16], pads: Vec<u64>, still: Option<Instant> }
 
 impl Steam {
     /// Must run before anything starts a thread, as it changes the environment.
@@ -77,7 +77,7 @@ impl Steam {
         if unsafe { (api.init)(why.as_mut_ptr()) } != 0 { return Err(unsafe { CStr::from_ptr(why.as_ptr()) }.to_string_lossy().into_owned()); }
         // SAFETY, from here on: `input` stays valid until shutdown, in `drop`.
         let input = unsafe { (api.input)() };
-        let s = Self { api, input, set: 0, sticks: [0; 2], buttons: [0; 15], pads: vec![], still: None };
+        let s = Self { api, input, set: 0, sticks: [0; 2], buttons: [0; 16], pads: vec![], still: None };
         if input.is_null() || !unsafe { (s.api.input_init)(input, false) } { return Err("this version of Steam doesn't have them".into()); }
         let manifest = write_files(&crate::data_dir().join("steam")).map_err(|e| e.to_string())?;
         if !unsafe { (s.api.manifest)(input, path(&manifest)?.as_ptr()) } { return Err("Steam didn't accept the list of actions".into()); }
@@ -105,8 +105,8 @@ impl Steam {
             if self.pads.is_empty() { return None; }
             // Steam has already applied the player's own deadzone.
             let [left, right] = self.sticks.map(|a| deadzone(self.pads.iter().map(|&p| { let s = (api.stick)(input, p, a); vec2(s.x, s.y) }).sum::<Vec2>(), 0.04));
-            let [fire, precise, climb, descend, target, prev, next, camera, pause, restart, sensors, dpad @ ..] = self.buttons.map(|a| self.pads.iter().any(|&p| (api.button)(input, p, a).down));
-            Some(PadState { left, right, rt: fire as u8 as f32, lt: precise as u8 as f32, climb, descend, target, prev, next, camera, pause, restart, sensors, dpad, ..Default::default() })
+            let [fire, precise, climb, descend, target, prev, next, camera, pause, restart, sensors, map, dpad @ ..] = self.buttons.map(|a| self.pads.iter().any(|&p| (api.button)(input, p, a).down));
+            Some(PadState { left, right, rt: fire as u8 as f32, lt: precise as u8 as f32, climb, descend, target, prev, next, camera, pause, restart, sensors, map, dpad })
         }
     }
 
