@@ -89,6 +89,8 @@ pub struct Unit {
     level: f32,
     /// Counts down after a collision, while thrust is off.
     stall: f32,
+    /// The last vehicle it ran into.
+    met: u32,
     /// What the bubble last felt: the push up, the slope sideways and the rise ahead.
     felt: Vec3,
     /// Where a turret points: turned from the building, and raised.
@@ -114,7 +116,7 @@ impl Default for Unit {
             pos: Vec3::ZERO, home: Vec3::ZERO, vel: Vec3::ZERO, yaw: 0.0, pitch: 0.0, roll: 0.0, radius: 9.0,
             armour: [0.0; 4], plate: 0.0, renew: 0.0, rest: [0.0; 4], gear: [0; 4], fitted: [0; 4], inner: 0.0, limit: 0.0, dead: false, sections: vec![],
             speed: 40.0, guns: vec![], slot: 0, since_shot: 60.0, ammo: [0; 4], energy: 0.0, battery: 0.0, net: 0.0, sight: 0.0, stealth: 1.0, active: true,
-            pressed: Vec2::ZERO, spin: Vec2::ZERO, level: 60.0, stall: 0.0, felt: Vec3::ZERO, barrel: Vec2::ZERO, boxes: vec![], hubs: vec![], mounts: vec![], shots: 0, leaving: 0.0, dock: None, hurt_by: None,
+            pressed: Vec2::ZERO, spin: Vec2::ZERO, level: 60.0, stall: 0.0, met: 0, felt: Vec3::ZERO, barrel: Vec2::ZERO, boxes: vec![], hubs: vec![], mounts: vec![], shots: 0, leaving: 0.0, dock: None, hurt_by: None,
         }
     }
 }
@@ -746,8 +748,13 @@ impl World {
     /// Whether the ground leaves a clear line between two units.
     pub(crate) fn clear(&self, a: &Unit, b: &Unit) -> bool { self.open(a.pos + Vec3::Y * a.radius * 0.5, b.pos + Vec3::Y * b.radius * 0.5) }
     pub(crate) fn open(&self, a: Vec3, b: Vec3) -> bool {
-        let n = (a.distance(b) / 46.875).ceil().max(1.0);
-        (1..=n as u32).all(|i| { let p = a.lerp(b, i as f32 / n); p.y > self.terrain.rough(p.x, p.z) })
+        self.sighted(a, b, 46.875)
+    }
+    /// Whether no hill stands between two points, looking every so many metres.
+    pub(crate) fn sighted(&self, a: Vec3, b: Vec3, step: f32) -> bool {
+        let (d, way) = (a.distance(b), (b - a).normalize_or(Vec3::X) * step);
+        let above = |p: Vec3| p.y > self.terrain.rough(p.x, p.z);
+        (0..(d / step).ceil().max(1.0) as u32).all(|i| above(a + way * i as f32)) && above(b)
     }
     /// How well one unit makes out another. Something that scans gives itself away
     /// through hills; the rest must be in the open.
@@ -1380,8 +1387,9 @@ impl World {
             let n = (vec3(b.pos.x - a.pos.x, 0.0, b.pos.z - a.pos.z)).normalize_or(Vec3::X);
             let push = ((a.vel - b.vel).dot(n) * 1.3).max(4.7);
             if a.stall <= 0.0 { ev.push(Event::Crash((push / 122.0).min(1.0), if i == 0 { a.pos } else { (a.pos + b.pos) / 2.0 })); }
-            for (k, sign) in [(i, -1.0), (j, 1.0)] {
+            for (k, sign, other) in [(i, -1.0, b.id), (j, 1.0, a.id)] {
                 let u = &mut self.units[k];
+                u.met = other;
                 if u.stall > 1.0 { u.pos += n * sign * 2.0 * DT; continue; }
                 u.vel += n * sign * push;
                 (u.vel.y, u.stall) = (0.0, 1.1);

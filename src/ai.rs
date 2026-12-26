@@ -75,6 +75,8 @@ struct Pilot {
     route: Vec<Vec2>, to: Vec2, close: f32, began: f32, ready: u64, there: bool,
     /// It has a new goal, and moves before it looks whether it's already there.
     off: bool,
+    /// The goal has shifted to here, which can wait until it matters.
+    next: Option<Vec2>,
     /// Which edition of the danger map the route is from.
     chart: u32,
     /// The search for a way, while it lasts.
@@ -135,7 +137,6 @@ fn apart(a: &Unit, b: &Unit) -> f32 { (a.pos - b.pos).abs().element_sum() - a.ra
 // ---- Where the pilots meet the rest of the game ------------------------------
 
 fn armed(u: &Unit, kind: usize) -> Option<usize> { (0..u.guns.len()).find(|&s| u.guns[s].kind == kind && u.usable(s)) }
-fn ready(u: &Unit) -> bool { u.gun().is_none_or(|g| u.since_shot >= g.reload) }
 /// How much a building can take, for judging what it needs.
 fn toughness(u: &Unit) -> f32 { building(&u.kind).1 }
 /// Whether tanks can still land there.
@@ -1019,8 +1020,9 @@ impl World {
 
     fn go(&self, me: &Unit, p: &mut Pilot, to: Vec2, close: f32) {
         let here = flat(me.pos);
-        // A goal that shifts a little, far away, can wait.
-        if !p.route.is_empty() && here.distance(to) > 4.0 * p.to.distance(to) { return; }
+        // A goal that shifts a little, far away, can wait until it's nearer.
+        if !p.route.is_empty() && here.distance(to) >= 4.0 * p.to.distance(to) { p.next = Some(to); return; }
+        p.next = None;
         (p.to, p.close, p.there, p.ready, p.quest, p.off) = (to, close, false, 0, None, true);
         let (a, b) = (self.cell_at(here), self.cell_at(to));
         if here.distance(to) <= 640.0 || (a.0 - b.0).abs().max((a.1 - b.1).abs()) <= 1 { p.route = vec![to]; }
@@ -1039,6 +1041,7 @@ impl World {
     fn steer(&self, me: &Unit, p: &mut Pilot, t: u64) -> Intent {
         let here = flat(me.pos);
         let mut c = Intent::default();
+        if let Some(n) = p.next && here.distance(n) < 4.0 * p.to.distance(n) { p.route.clear(); let close = p.close; self.go(me, p, n, close); }
         self.ponder(p, false);
         let thinks = |p: &Pilot| p.quest.is_some() || self.tick / TICK < p.ready;
         if thinks(p) { c.drive.y = BRAKE; return c; }
@@ -1047,13 +1050,15 @@ impl World {
         let off = std::mem::take(&mut p.off);
         while let Some(w) = p.route.first().filter(|_| !off) {
             if w.distance(here) > self.pass(p) { break; }
+            // At the old goal, it goes on to where that has shifted.
+            if p.route.len() == 1 && let Some(n) = p.next { p.route.clear(); let close = p.close; self.go(me, p, n, close); p.off = false; break; }
             p.there = p.route.len() == 1;
             next(p, 1);
         }
         // Cuts corners when that still passes near enough to every point.
         if p.route.len() > 1 && t.is_multiple_of(8) && let Some(k) = [2, 1].into_iter().find(|&k| k < p.route.len() && self.sweeps(me, &p.route[..=k])) { next(p, k); }
-        // Past it and drawing away: on to the next.
-        if p.route.first().is_some_and(|w| w.distance(here) > p.began + self.pass(p)) { next(p, 1); }
+        // Past it and drawing away: on to the next, or back to the goal.
+        if p.route.first().is_some_and(|w| w.distance(here) > p.began + self.pass(p)) { let last = p.route.len() == 1; next(p, !last as usize); }
         let Some(&w) = p.route.first() else { return c };
         let d = w - here;
         if let Some(turn) = veer(d, flat(me.vel), me.yaw, me.top_speed(), self.pass(p)) { (c.drive.y, c.aim_rate.x) = (1.0, turn); }
@@ -1085,6 +1090,15 @@ impl World {
     /// lower for the player's side.
     fn skill(&self, u: &Unit) -> i32 { let by = [-5, -3, 0, 2, 5][self.difficulty]; u.skill + if u.team == self.units[0].team { -by } else { by } }
 
+    /// Whether a wingman is about to run into another of the player's group.
+    fn crowded(&self, me: &Unit) -> bool {
+        me.wingman && flat(me.vel).length() > 15.6 && self.out(0).any(|o| {
+            let (d, v) = (flat(o.pos - me.pos), flat(o.vel - me.vel));
+            let when = (-d.dot(v) / v.length_squared().max(1e-3)).clamp(0.0, 80.0);
+            o.id != me.id && v.length() >= 15.6 && (d + v * when).length() < me.radius + o.radius
+        })
+    }
+
     /// The controls for one vehicle, its target, and its weapon.
     pub(super) fn think(&mut self, i: usize) -> (Intent, Option<u32>, usize) {
         let u = &self.units[i];
@@ -1100,6 +1114,9 @@ impl World {
         let out = if self.tick % TICK == 1 && t.is_multiple_of(4) { self.decide(i, &mut p, t) }
             // The trigger is let go, all else stays as it was.
             else { (Intent { drive: p.drive, aim_rate: p.turn, lift: p.lift, ..Default::default() }, None, if p.since == 0 { slot } else { p.slot }) };
+        let mut out = out;
+        // Wingmen climb out of each other's way, and look out for that all the time.
+        if self.tick % TICK == 1 && self.crowded(&self.units[i]) { (p.lift, p.turn) = (1.0, Vec2::ZERO); (out.0.lift, out.0.aim_rate) = (1.0, Vec2::ZERO); }
         let u = &mut self.units[i];
         // Quiet unless attacking or on watch; the clumsiest never think of it.
         u.active = u.gear[2] > 0 && (u.skill <= -7 || p.state == State::Charge || matches!(p.duty, Duty::Sentry(_)));
@@ -1117,7 +1134,7 @@ impl World {
 
     /// What a pilot may pick from, and whether it's time for buildings.
     fn contacts(&self, me: &Unit, p: &Pilot) -> (Vec<Contact>, bool) {
-        let look = |id: u32, weight: f32| self.held(me.team, id).map(|f| Contact { id, weight, cells: flat(f.pos).distance(flat(me.pos)) / CELL, clear: self.clear(me, f), building: f.class != Class::Vehicle });
+        let look = |id: u32, weight: f32| self.held(me.team, id).map(|f| Contact { id, weight, cells: flat(f.pos).distance(flat(me.pos)) / CELL, clear: self.spots(me, f), building: f.class != Class::Vehicle });
         let mut v: Vec<Contact> = if matches!(p.duty, Duty::Wait | Duty::Go(_) | Duty::Land(_)) { vec![] } else { self.marks(p.group).into_iter().filter_map(|m| look(m.0, m.1)).collect() };
         let siege = match p.duty {
             Duty::Fight | Duty::Close => v.iter().any(|c| c.building) && !v.iter().any(|c| !c.building && c.clear && c.cells < 30.0),
@@ -1145,6 +1162,9 @@ impl World {
         (v, siege)
     }
 
+    /// Whether no hill stands between a pilot and something it knows of.
+    fn spots(&self, me: &Unit, f: &Unit) -> bool { if f.class == Class::Vehicle { self.open(me.pos, f.pos) } else { self.clear(me, f) } }
+
     /// The state that scores best, and its target.
     fn choose(&self, me: &Unit, p: &Pilot) -> (State, Option<u32>) {
         let (list, siege) = self.contacts(me, p);
@@ -1162,7 +1182,7 @@ impl World {
         } else if let Duty::Go(_) = p.duty { put(State::Move, 1.0, None); }
         match p.duty {
             Duty::Land(_) => put(State::Land, 1.0, None),
-            Duty::Close => if let Some((at, wide)) = self.objective(p.group) { put(State::Stay, drift(flat(at), wide), None); },
+            Duty::Close => if let Some((at, wide)) = self.objective(p.group) { put(State::Stay, 0.3 + (at.distance(me.pos) - wide) / 1333.3, None); },
             Duty::There(_) => put(State::There, 2.0, None),
             Duty::Sentry(at) => put(State::There, drift(at, 0.0), None),
             Duty::Attack(id) if list.first().is_none_or(|c| c.id != id) => put(State::Approach, 2.0, Some(id)),
@@ -1202,14 +1222,15 @@ impl World {
         if t.is_multiple_of(16) && p.duty != Duty::Close { for f in self.close_to(&self.units[i]) { self.provoke(p.group, f); } }
         let me = &self.units[i];
         let duty = self.duty(me, p);
-        if duty != p.duty { (p.duty, p.fresh) = (duty, true); }
+        // Becoming a sentry on arrival isn't a new order.
+        let same = matches!((p.duty, duty), (Duty::There(a), Duty::Sentry(b)) if a == b);
+        if duty != p.duty { (p.duty, p.fresh) = (duty, p.fresh || !same); }
         let mut start = false;
-        if t.is_multiple_of(16) || std::mem::take(&mut p.fresh) || p.since == 0 {
+        let fresh = std::mem::take(&mut p.fresh) || p.since == 0;
+        if t.is_multiple_of(16) || fresh {
             let (state, foe) = self.choose(me, p);
-            if state != p.state || foe != p.foe || p.since == 0 {
-                (start, p.wasted) = (true, 0);
-                if !matches!((state, p.state), (State::Charge | State::BackOff | State::Flee, State::Charge | State::BackOff | State::Flee)) { p.route.clear(); p.there = false; }
-            }
+            // Another target alone isn't a new start.
+            if state != p.state || fresh { (start, p.wasted, p.there, p.next) = (true, 0, false, None); p.route.clear(); }
             if state != p.state || p.since == 0 { p.since = now; }
             (p.state, p.foe) = (state, foe);
         }
@@ -1218,6 +1239,8 @@ impl World {
         let s = self.skill(me);
         let foe = p.foe.and_then(|id| self.held(me.team, id));
         let (mut c, mut slot, mut lock, mut arrived) = (Intent::default(), me.slot, None, false);
+        // Stands in formation; takes aim, which leaves no time to dodge.
+        let (mut parked, mut aiming) = (false, false);
         // Travels go wrong only when the way runs out short of the goal.
         let lost = |p: &Pilot| p.route.is_empty() && !p.there;
         match (p.state, foe) {
@@ -1229,11 +1252,14 @@ impl World {
                 let place = flat(l.pos) + off;
                 let gap = place.distance(flat(me.pos));
                 let (pace, near) = (l.vel.length() / 15.6, gap.min(l.pos.distance(me.pos)) / 320.0);
-                if pace < 1.0 && pace + near < 1.0 { c.drive.y = BRAKE; p.route.clear(); }
-                else {
-                    if start || t.is_multiple_of(16) || lost(p) { let ahead = (gap / me.top_speed()).clamp(1.5, 30.0); self.go(me, p, place + flat(l.vel) * ahead, 0.11); }
-                    c = self.steer(me, p, t);
-                }
+                let keep = |p: &mut Pilot| {
+                    if pace < 1.0 && pace + near < 1.0 { p.route.clear(); return; }
+                    let ahead = (gap / me.top_speed()).clamp(1.5, 30.0);
+                    self.go(me, p, place + flat(l.vel) * ahead, 0.11);
+                };
+                if start || t.is_multiple_of(16) { keep(p); }
+                parked = p.route.is_empty();
+                if parked { c.drive.y = BRAKE; } else { c = self.steer(me, p, t); if p.route.is_empty() { keep(p); } }
             },
             (State::Move, _) => if let Duty::Go(to) = p.duty {
                 if p.to != to { p.route.clear(); p.there = false; }
@@ -1247,64 +1273,60 @@ impl World {
                         let k = self.ai.groups[p.group].members.iter().position(|m| *m == id).unwrap_or(0);
                         (self.objective(p.group).map(|o| flat(o.0) + Vec2::X * (109.0 + 31.0 * k as f32)), 96.0, 64)
                     }
-                    (_, Duty::There(at) | Duty::Sentry(at)) => (Some(at), 96.0, 64),
+                    (_, Duty::There(at) | Duty::Sentry(at)) => (Some(at), 96.0, u64::MAX),
                     _ => (foe.map(|f| flat(f.pos)), 96.0, 128),
                 };
                 if let Some(to) = to {
-                    let away = !p.there || to.distance(flat(me.pos)) > close;
-                    if start || lost(p) || (t.is_multiple_of(every) && away) { self.go(me, p, to, close); }
+                    if start || lost(p) || (every < u64::MAX && t.is_multiple_of(every)) { self.go(me, p, to, close); }
                     c = self.steer(me, p, t);
+                    // Someone sent to a point keeps making for it, and so moves about there.
+                    if p.state == State::There && p.route.is_empty() { self.go(me, p, to, close); }
                 }
             }
-            (State::Raze, Some(b)) => (c, slot) = self.besiege(me, b, p, t, start),
+            (State::Raze, Some(b)) => (c, slot, aiming) = self.besiege(me, b, p, t, start),
             (State::Charge | State::BackOff, Some(f)) => {
                 let (turn, gun, fire) = self.duel(me, f, p);
                 (c.aim_rate, c.fire) = (turn, fire);
                 if let Some(g) = gun { slot = g; }
+                aiming = p.state == State::Charge && gun.is_some();
                 c.drive.y = -1.0;
                 if p.state == State::Charge {
                     // Holds 128 metres, judged by where both will be in two seconds.
-                    let to = flat(f.pos + f.vel * 2.0 - me.pos - me.vel * 2.0);
+                    let to = f.pos + f.vel * 2.0 - me.pos - me.vel * 2.0;
                     let d = to.length().max(1.0);
-                    c.drive.y = (nose(me.yaw).dot(to) * (d - 128.0) / d / 48.0).clamp(-1.0, 1.0);
-                } else if t.is_multiple_of(16) && s >= 0 && !(c.fire && ready(me)) && let Some(m) = armed(me, MINE) { (slot, c.fire) = (m, true); }
+                    c.drive.y = (forward(me.yaw, me.aim()).dot(to) * (d - 128.0) / d / 48.0).clamp(-1.0, 1.0);
+                } else if t.is_multiple_of(16) && s >= 0 && let Some(m) = armed(me, MINE) { (slot, c.fire) = (m, true); }
             }
             (State::Flee, Some(f)) => {
-                c.aim_rate.x = point(me, me.centre() * 2.0 - f.centre()).x;
+                c.aim_rate = point(me, me.centre() * 2.0 - f.centre());
                 c.drive.y = 1.0;
                 if s >= -5 && f.pos.distance(me.pos) < 400.0 && let Some(m) = armed(me, MINE) { (slot, c.fire) = (m, true); }
             }
             _ => {}
         }
-        let aiming = matches!(p.state, State::Charge | State::BackOff) || (p.state == State::Raze && p.route.is_empty());
-        let travels = matches!(p.state, State::Follow | State::Move | State::Stay | State::Approach) || matches!(p.duty, Duty::There(_)) && p.state == State::There;
-        let fires = c.fire && ready(me);
+        let travels = matches!(p.state, State::Move | State::Stay | State::Approach) || (p.state == State::Follow && !parked) || matches!(p.duty, Duty::There(_)) && p.state == State::There;
         // Mines for whoever is on its tail.
-        if travels && t.is_multiple_of(16) && !fires && let Some(m) = armed(me, MINE) && self.marks(p.group).iter().filter_map(|m| self.unit(m.0)).any(|f| {
-            let d = me.pos - f.pos;
+        if travels && t.is_multiple_of(16) && !c.fire && let Some(m) = armed(me, MINE) && self.marks(p.group).iter().filter_map(|m| self.unit(m.0)).any(|f| {
+            let d = flat(me.pos - f.pos);
             let n = d.normalize_or_zero();
-            d.length() < 400.0 && f.vel.dot(n) >= 23.4 && me.vel.dot(n) >= 23.4
+            d.length() <= 400.0 && flat(f.vel).dot(n) >= 23.4 && flat(me.vel).dot(n) >= 23.4
         }) { (slot, c.fire) = (m, true); }
         // A guided missile at anything that wanders into view, whatever it's doing.
-        else if t.is_multiple_of(16) && !fires && p.duty != Duty::Wing(Command::CeaseFire) && (p.state != State::Wait || self.ai.groups[p.group].fights)
+        else if t.is_multiple_of(16) && !c.fire && p.duty != Duty::Wing(Command::CeaseFire) && (p.state != State::Wait || self.ai.groups[p.group].fights)
             && let Some(m) = armed(me, MISSILE) && me.ammo[m] > 6 && let Some(f) = self.units.iter().filter(|f| f.team != me.team && f.class == Class::Vehicle && !f.stealthy())
-                .filter(|f| { let d = f.centre() - me.centre(); d.length() < 640.0 && d.normalize_or_zero().dot(forward(me.yaw, me.aim())) > 0.866 && self.clear(me, f) }).min_by(|a, b| a.pos.distance(me.pos).total_cmp(&b.pos.distance(me.pos))) { (slot, c.fire, lock) = (m, true, Some(f.id)); }
-        // Dodges, but never while taking aim.
-        let sway = |n: u64| if (t / n).is_multiple_of(2) { 1.0 } else { -1.0 };
-        if aiming {}
-        else if s >= -3 && self.time < p.weave { c.drive.x = sway(64); }
-        else if s >= 3 && !me.stealthy() && self.inbound(id).is_some_and(|s| s < 3.0) {
+                .filter(|f| { let d = f.centre() - me.centre(); d.length() < 640.0 && d.normalize_or_zero().dot(forward(me.yaw, me.aim())) > 0.866 && self.open(me.pos, f.pos) }).min_by(|a, b| a.pos.distance(me.pos).total_cmp(&b.pos.distance(me.pos))) { (slot, c.fire, lock) = (m, true, Some(f.id)); }
+        // Weaves after a mine whatever it's doing, but dodges missiles only when it
+        // isn't taking aim.
+        let sway = |n: u64| if (t / n).is_multiple_of(2) { -1.0 } else { 1.0 };
+        if s >= -3 && self.time < p.weave { c.drive.x = sway(64); }
+        else if !aiming && s >= 3 && !me.stealthy() && self.inbound(id).is_some_and(|s| s < 3.0) {
             c.drive.x = sway(64);
             if t % 128 < 32 { c.lift = 1.0; } else { (c.drive.y, c.aim_rate.x) = (1.0, sway(32)); }
         }
-        // Climbs out of the way of others.
-        let meets = |o: &Unit| {
-            let (d, v) = (o.pos - me.pos, o.vel - me.vel);
-            let when = (-d.dot(v) / v.length_squared().max(1e-3)).clamp(0.0, 80.0);
-            v.length() >= 15.6 && (d + v * when).length() < me.radius + o.radius
-        };
-        if self.units.iter().any(|o| o.id > id && o.class == Class::Vehicle && o.pos.distance(me.pos) < me.radius + o.radius + 0.5) { c.lift = 1.0; }
-        if me.wingman && me.vel.length() > 15.6 && self.out(0).any(|o| o.id != id && meets(o)) { (c.lift, c.aim_rate.x) = (1.0, 0.0); }
+        // Climbs off whatever it has just run into; one of the two does.
+        if me.stall > 0.1 && id < me.met { c.lift = 1.0; }
+        // Climbing leaves the guns where they are.
+        if c.lift != 0.0 { c.aim_rate.y = 0.0; }
 
         (p.drive, p.turn, p.lift, p.slot) = (c.drive, c.aim_rate, c.lift, slot);
         if arrived { self.ai.groups[p.group].arrived = true; }
@@ -1316,15 +1338,17 @@ impl World {
         let to = f.centre() - me.centre();
         let d = to.length();
         // The first that reaches: plasma, rockets, rail gun, missiles.
-        let gun = armed(me, PLASMA).filter(|&s| d < 0.8 * me.guns[s].range).or(armed(me, ROCKETS).filter(|_| d < 480.0)).or(armed(me, RAIL).filter(|_| d < 480.0)).or(armed(me, MISSILE).filter(|_| d < 1600.0));
+        let gun = armed(me, PLASMA).filter(|&s| d <= 0.8 * me.guns[s].range).or(armed(me, ROCKETS).filter(|_| d < 480.0)).or(armed(me, RAIL).filter(|_| d < 480.0)).or(armed(me, MISSILE).filter(|_| d < 1600.0));
+        // With nothing that reaches, it doesn't take aim either.
+        if gun.is_none() { return (Vec2::ZERO, None, false); }
         let mut at = f.centre();
         // Nobody leads a target, but for a missile that can't follow it.
         if let Some(g) = gun.map(|s| &me.guns[s]) && g.kind == MISSILE && f.stealthy() && self.skill(me) >= 0 { at += f.vel * g.time(d, self.fastest); }
         let wide = self.spread(me, f);
-        if to.x.abs() < to.z.abs() { at.x += p.error.x * wide } else { at.z += p.error.x * wide }
+        if to.x.abs() <= to.z.abs() { at.x += p.error.x * wide } else { at.z += p.error.x * wide }
         at.y += p.error.y * wide;
         let on = me.centre() + forward(me.yaw, me.aim()) * d;
-        (point(me, at), gun, gun.is_some() && on.distance(at) < f.radius + wide && self.time >= p.sorry && self.clear(me, f))
+        (point(me, at), gun, on.distance(at) < f.radius + wide && self.time >= p.sorry && self.sighted(me.pos, f.pos, 31.25))
     }
     /// The most a pilot's aim can be off: a degree and three ticks of movement for
     /// an average one, nothing for a perfect one.
@@ -1340,17 +1364,16 @@ impl World {
             .or(plasma.filter(|_| b.class != Class::Turret)).or(armed(me, MISSILE).map(|s| (s, 1440.0))).or(plasma)
     }
     /// Finds a spot to shoot at a building from, and does so.
-    fn besiege(&self, me: &Unit, b: &Unit, p: &mut Pilot, t: u64, start: bool) -> (Intent, usize) {
+    fn besiege(&self, me: &Unit, b: &Unit, p: &mut Pilot, t: u64, start: bool) -> (Intent, usize, bool) {
         let mut c = Intent::default();
-        let Some((slot, reach)) = self.breach(me, b) else { return (c, me.slot) };
+        let Some((slot, reach)) = self.breach(me, b) else { return (c, me.slot, false) };
         // With nothing left standing, it makes for the spot to see for itself.
         let Some(at) = b.bullseye() else {
             if start || (p.route.is_empty() && !p.there) { self.go(me, p, flat(b.pos), 96.0); }
-            return (self.steer(me, p, t), slot);
+            return (self.steer(me, p, t), slot, false);
         };
         let laser = me.guns[slot].kind == DESIGNATOR;
-        let clear = self.open(at, me.centre());
-        let good = clear && at.distance(me.centre()) <= reach;
+        let good = at.distance(me.centre()) <= reach && self.open(me.centre(), at);
         // A missile that has been called for needs watching until it lands.
         let called = laser && self.strikes.iter().any(|s| s.owner == me.id);
         let seek = |p: &mut Pilot| { let to = self.stand(me, b, at, reach, laser).unwrap_or(flat(b.pos)); self.go(me, p, to, 96.0); p.wasted = 0; };
@@ -1366,16 +1389,15 @@ impl World {
             c.aim_rate = point(me, at);
             let on = me.centre() + forward(me.yaw, me.aim()) * at.distance(me.centre());
             let aimed = on.distance(at) < b.radius;
+            let clear = !aimed || self.sighted(me.centre(), at, 31.25);
             c.fire = aimed && clear && !called && self.time >= p.sorry;
             // Facing it with something in the way, or having missed, it tries elsewhere.
-            if p.wasted < 3 && (clear || !aimed) { return (c, slot); }
+            if p.wasted < 3 && clear { return (c, slot, true); }
             seek(p);
         }
-        c = self.steer(me, p, t);
-        // A spot that turns out no good leads to the next without slowing down, so
-        // near ones bring it on bit by bit until it can see.
-        if p.route.is_empty() && p.there && p.quest.is_none() && !good { p.aim = at; seek(p); (c.drive, c.aim_rate) = (p.drive, p.turn); }
-        (c, slot)
+        // A near spot is reached in a step or two, and if it's no good leads to the
+        // next, which brings the pilot on bit by bit until it can see.
+        (self.steer(me, p, t), slot, false)
     }
     /// The best place to shoot at a building from: safer than the last one looked at
     /// that was any good, or nearer. The original means to put safety first, but
@@ -1595,9 +1617,10 @@ mod tests {
         let mut w = world("#Wingmen\nTank=UTB\nName=A\nTank=UTB\nName=B\n");
         let go = Intent { drive: vec2(0.0, 0.5), ..Default::default() };
         let (mut worst, mut mean) = (0.0f32, 0.0);
-        for k in 0..(50.0 / DT) as usize {
+        for k in 0..(75.0 / DT) as usize {
             w.step(&go);
-            if k as f32 * DT < 20.0 { continue; }
+            // They cross and may knock each other back on the way to their places.
+            if k as f32 * DT < 45.0 { continue; }
             for (i, side) in [(1, 1.0), (2, -1.0)] {
                 let p = w.player();
                 let gap = flat(w.units[i].pos - p.pos - (right(p.yaw) * side - forward(p.yaw, 0.0)) * SPACING).length();
@@ -1795,6 +1818,47 @@ mod tests {
         // Saved again, both must read the same but for the order of sets.
         let look = |w: &World| (w.units.clone().into_iter().map(|u| serde_json::to_string(&u).unwrap()).collect::<Vec<_>>(), serde_json::to_string(&w.ai).unwrap(), w.seed);
         assert_eq!(look(&a), look(&b));
+    }
+    #[test]
+    fn a_far_goal_that_shifts_a_little_waits_until_it_is_near() {
+        let w = world("#Wingmen\nTank=UTB\nName=A\n");
+        let mut me = w.units[1].clone();
+        let mut p = Pilot::default();
+        let (to, moved) = (flat(me.pos) + vec2(0.0, -800.0), flat(me.pos) + vec2(40.0, -800.0));
+        w.go(&me, &mut p, to, 10.0);
+        w.go(&me, &mut p, moved, 10.0);
+        assert!(p.to == to && p.next == Some(moved));
+        w.steer(&me, &mut p, 1);
+        assert!(p.to == to);
+        // Within four times the shift, it makes for the new place.
+        (me.pos.x, me.pos.z) = (to.x, to.y + 150.0);
+        w.steer(&me, &mut p, 2);
+        assert!(p.to == moved && p.next.is_none());
+    }
+    #[test]
+    fn with_nothing_that_reaches_a_pilot_does_not_take_aim() {
+        let w = world("#Federation 1\n#VehicleGroup F\nCoords=20000,60000\nTankType=MTD\nNumber=1\n");
+        let (mut me, mut foe) = (w.units[0].clone(), w.units[1].clone());
+        foe.pos = me.pos + vec3(100.0, 0.0, -100.0);
+        let p = Pilot::default();
+        let (turn, gun, _) = w.duel(&me, &foe, &p);
+        assert!(gun.is_some() && turn.x != 0.0);
+        me.ammo = [0; 4];
+        foe.pos = me.pos + vec3(3000.0, 0.0, -3000.0);
+        assert_eq!(w.duel(&me, &foe, &p), (Vec2::ZERO, None, false));
+    }
+    #[test]
+    fn a_pilot_climbs_off_what_it_ran_into() {
+        let mut w = world("#Wingmen\nTank=UTB\nName=A\nTank=UTB\nName=B\n");
+        run(&mut w, 2.0);
+        let (a, b) = (w.units[1].id, w.units[2].id);
+        for (i, met) in [(1, b), (2, a)] { (w.units[i].stall, w.units[i].met) = (1.0, met); }
+        for i in [1, 2] {
+            let mut p = w.ai.pilots[&w.units[i].id].clone();
+            let c = w.decide(i, &mut p, 4).0;
+            assert_eq!(c.lift, if a.min(b) == w.units[i].id { 1.0 } else { 0.0 });
+            assert!(c.lift == 0.0 || c.aim_rate.y == 0.0);
+        }
     }
     /// A better spot is often nearer than what counts as arrived. The way there still
     /// has to begin, or a tank that can't see its target would stay put for ever.

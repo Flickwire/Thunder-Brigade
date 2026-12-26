@@ -178,6 +178,8 @@ A speed factor of 0.8 is set for leaders with followers (0x4191c0), but nothing 
 - If the tank gets further from the way point than when it started plus one radius, the way point list is cleared and refilled from the rest of the route.
 - The only hill avoidance is the slope cost. There is no avoidance of moving tanks except below.
 
+**A goal that shifts** (0x42bed0, 0x42c520) by less than a quarter of its distance is kept for later. It is taken up once the tank is within four times the shift, or when it reaches the old goal.
+
 **Arrival** (0x42bc50, 0x41abc0, 0x434460): within the radius of the last way point the autopilot is switched off and all controls are let go. The tank **coasts**; it does not brake.
 
 **Braking** (searching, way point off the nose, parked) is a throttle value of -10, which the handling code turns into velocity x 0.89 that tick in place of thrust; strafing still applies (0x42cc10, 0x437590).
@@ -198,11 +200,11 @@ Firing position search:
 - Rays from the building: bearing toward the pilot, then +-18 degrees, +-36 ... to +-180. On each, distances r = 5120, 7120, 9120 ... up to R. Keep points whose ground lies less than 70 gu below the sight line.
 - cost = (R - r) + r x |angle|; if under 3072, use 6144 - cost (forces a real move).
 - Going through them in that order (minus before plus), a point replaces the best so far if its danger-map value is lower **or** its cost is lower (0x418623). So a nearer spot wins however dangerous it is, which may not have been meant. Points at r <= r0 count as danger 256. Stop early once the best is danger-free and angle x R exceeds its cost.
-- Drive there, arrival radius 6144. The follower has no way points in the first think step, so it steers for one step before it can arrive (0x42c520), however near the goal is. On arrival the spot is judged again (0x418720), and if it's no good another is looked for at once, with the throttle left as it was. As the best spot is often about 48 m closer, less than the arrival radius, this brings a pilot on bit by bit until it can see.
+- Drive there, arrival radius 6144. The follower has no way points in the first think step, so it steers for one step before it can arrive (0x42c520), however near the goal is. On arrival the controls are let go; there is nothing to call at that point (0x418720 only runs when the state starts). At the next think step it brakes and aims, and if it's lined up but can't see, looks for another spot and sets off in the same step. As the best spot is often about 48 m closer, less than the arrival radius, this brings a pilot on bit by bit until it can see.
 - Every 32 ticks, also on the way: if this spot is good, stop here. If it isn't, only a change of weapon starts a new search.
 
 **The aimed section falls** (0x418750): a parked pilot judges its spot again on the next think step, measured to the new aim point, and drives to
-another at once if it is no good. One that is still driving does so when it arrives.
+another at once if it is no good. One that is still driving does so in the step after it arrives.
 
 While parked: brake, aim with tolerance = building radius, no random error. Every 32 ticks check again. After **3 shots that hit no object** (or burst within 1024 gu of the muzzle, GUESS), or when the sight line is blocked, search again for a different spot. With the designator it stays put until 2 s after the called missile lands.
 
@@ -333,7 +335,7 @@ There is no burst or pause logic: it fires at each think step the weapon allows.
 ### 3.4 Missiles
 
 - Fired as slot 2 in CHARGE, they carry **no lock** and fly straight.
-- **Opportunity shot** (0x41abc0), every 16 ticks, the only guided use: it did not fire this step; has **more than 6** missiles; order is not Cease fire; not in WAIT unless the group fights back. Any enemy object within 40960 gu (640 m), within **30 degrees** of the nose, that can be homed on, with a clear sight line. This works in every state, also while travelling or waiting.
+- **Opportunity shot** (0x41abc0), every 16 ticks, the only guided use: it did not fire this step; has **more than 6** missiles; order is not Cease fire; not in WAIT unless the group fights back. Any enemy object within 40960 gu (640 m), within **30 degrees** of the nose, that can be homed on, with a clear sight line. This works in every state, also while travelling or waiting. It takes the first one its search of the area comes across, not the nearest (ours takes the nearest). The search also covers a second kind of object besides vehicles; which one is not known.
 
 ### 3.5 Dodging
 
